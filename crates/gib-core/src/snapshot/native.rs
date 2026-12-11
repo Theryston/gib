@@ -39,6 +39,19 @@ impl NativeString {
         Self::Text(value.to_string_lossy().into_owned())
     }
 
+    // A prefix key whose byte order matches the derived name order.
+    pub(super) fn ordering_key(&self) -> Vec<u8> {
+        match self {
+            Self::Text(value) => [vec![0], value.as_bytes().to_vec()].concat(),
+            Self::Native(NativeEncoding::UnixBytes(value)) => {
+                [vec![1], value.as_bytes().to_vec()].concat()
+            }
+            Self::Native(NativeEncoding::WindowsWide(value)) => std::iter::once(2)
+                .chain(value.iter().flat_map(|unit| unit.to_be_bytes()))
+                .collect(),
+        }
+    }
+
     pub(super) fn to_os(&self) -> Result<OsString, SnapshotError> {
         let invalid = || SnapshotError::Integrity("unrepresentable native path".to_owned());
         match self {

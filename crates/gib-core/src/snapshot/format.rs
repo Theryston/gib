@@ -60,7 +60,7 @@ impl From<Digest> for String {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct RelativePath(Vec<NativeString>);
 
@@ -82,6 +82,29 @@ impl RelativePath {
 
     pub(super) fn starts_with(&self, other: &Self) -> bool {
         self.0.starts_with(&other.0)
+    }
+
+    pub(super) fn components(&self) -> &[NativeString] {
+        &self.0
+    }
+
+    pub(super) fn child(&self, name: NativeString) -> Self {
+        let mut path = self.clone();
+        path.0.push(name);
+        path
+    }
+
+    pub(super) fn split_parent(mut self) -> Result<(Self, NativeString), SnapshotError> {
+        let name = self
+            .0
+            .pop()
+            .ok_or_else(|| SnapshotError::Integrity("empty tree entry path".to_owned()))?;
+        Ok((self, name))
+    }
+
+    pub(super) fn has_parent(&self, directory: Option<&Self>) -> bool {
+        let (_, parent) = self.0.split_last().expect("tree entry paths are nonempty");
+        parent == directory.map_or(&[][..], |path| path.0.as_slice())
     }
 
     pub(super) fn to_path(&self) -> Result<PathBuf, SnapshotError> {
@@ -163,7 +186,7 @@ pub(super) struct TreeEntry {
     pub metadata: EntryMetadata,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub(super) enum EntryKind {
     Directory,
@@ -177,6 +200,32 @@ pub(super) enum EntryKind {
         #[serde(default)]
         directory: bool,
     },
+}
+
+impl EntryKind {
+    pub(super) fn same_revision(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Directory, Self::Directory) => true,
+            (
+                Self::File {
+                    content, length, ..
+                },
+                Self::File {
+                    content: old_content,
+                    length: old_length,
+                    ..
+                },
+            ) => content == old_content && length == old_length,
+            (
+                Self::Symlink { target, directory },
+                Self::Symlink {
+                    target: old_target,
+                    directory: old_directory,
+                },
+            ) => target == old_target && directory == old_directory,
+            _ => false,
+        }
+    }
 }
 
 pub(super) type Locator = BTreeMap<Digest, Record>;
@@ -222,9 +271,48 @@ pub(super) struct ChangeRecord {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub(super) enum TreeChange {
-    Initial { tree: Digest },
+    Initial {
+        tree: Digest,
+    },
     Unchanged,
-    Compare { before: Digest, after: Digest },
+    Compare {
+        before: Digest,
+        after: Digest,
+    },
+    Delta {
+        before: Digest,
+        after: Digest,
+        paths: Vec<PathChange>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PathChange {
+    pub path: RelativePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ChangedEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<ChangedEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub(super) enum ChangedEntry {
+    Directory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        children: Option<Digest>,
+    },
+    File,
+    Symlink,
+}
+
+impl ChangedEntry {
+    pub(super) fn children(&self) -> Option<Digest> {
+        match self {
+            Self::Directory { children } => *children,
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn object_key(kind: &str, digest: Digest) -> String {

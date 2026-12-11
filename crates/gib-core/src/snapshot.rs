@@ -1,13 +1,19 @@
 mod codec;
 mod format;
+mod history;
 mod locator;
 mod native;
 mod pack;
 mod publication;
 mod source;
 mod target;
+mod tree;
 mod tuning;
 
+pub use history::{
+    DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreReference,
+    SnapshotDirectory, list_directory,
+};
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
 use std::collections::BTreeSet;
@@ -541,10 +547,9 @@ pub async fn backup_with_progress(
         None => None,
     };
     let predecessor = match &previous_snapshot {
-        Some(manifest) if reuse_cache && cache_directory.is_some() => Some((
-            manifest.id,
-            format::load_object(&storage, format::TREE, manifest.tree).await?,
-        )),
+        Some(manifest) if reuse_cache && cache_directory.is_some() => {
+            Some((manifest.id, tree::load(&storage, manifest.tree).await?))
+        }
         _ => None,
     };
     let repository_id = repository.id();
@@ -616,7 +621,7 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
         .transpose()?;
     let repository = Repository::open(storage.clone()).await?;
     let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
-    let tree = format::load_object(&storage, format::TREE, manifest.tree).await?;
+    let tree = tree::load(&storage, manifest.tree).await?;
     let mut locator = locator::Reader::open(&storage, Some(manifest.locator)).await?;
     let applied =
         target::restore(&storage, &target, tree, &mut locator, selected, overwrite).await?;
