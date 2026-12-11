@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
-use super::format::{self, ChangeRecord, Digest, Manifest};
+use super::format::{self, ChangeRecord, Digest, EntryKind, Locator, Manifest};
 use super::source::Captured;
 use super::{BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId, locator, tree};
 use crate::storage::CreateOutcome;
@@ -28,6 +30,7 @@ pub(super) struct Published {
     pub warnings: Vec<BackupWarning>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn publish(
     storage: &Storage,
     repository_id: RepositoryId,
@@ -36,6 +39,10 @@ pub(super) async fn publish(
     captured: Captured,
     provenance: super::Provenance,
     progress: &mut Progress<impl FnMut(super::BackupProgress)>,
+    work: &mut super::pending::Work<'_>,
+    mut staged_records: Locator,
+    damaged_packs: BTreeSet<Digest>,
+    cancellation: &super::BackupCancellation,
 ) -> Result<Published, SnapshotError> {
     let sequence = next_generation(previous.as_ref().map_or(0, |previous| previous.sequence))?;
     let mut random = [0; 16];
@@ -43,15 +50,43 @@ pub(super) async fn publish(
         .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
     let id = SnapshotId(uuid::Builder::from_random_bytes(random).into_uuid());
 
-    let index =
+    let mut index =
         locator::Reader::open(storage, before.as_ref().map(|manifest| manifest.locator)).await?;
-    let (additions, mut transfer) = captured
-        .pack
-        .seal(storage, &index, |written| {
-            progress.uploaded(written);
-        })
+    let mut additions = Locator::new();
+    if !staged_records.is_empty() {
+        for entry in &captured.tree.entries {
+            if let EntryKind::File { chunks, .. } = &entry.kind {
+                for chunk in chunks {
+                    if let Some(record) = staged_records.remove(chunk)
+                        && index.get(*chunk).await?.is_none()
+                    {
+                        additions.insert(*chunk, record);
+                    }
+                }
+            }
+        }
+    }
+    let mut metadata_bytes = 0;
+    work.save_files(&captured.tree, &captured.fingerprints, &mut metadata_bytes)
         .await?;
+    let (sealed_packs, mut transfer) = captured
+        .pack
+        .seal(
+            storage,
+            &index,
+            &additions,
+            !damaged_packs.is_empty(),
+            cancellation,
+            provenance.operation,
+            work,
+            |written| progress.uploaded(written),
+        )
+        .await?;
+    transfer.uploaded_bytes += metadata_bytes;
+    cancellation.check(Some(provenance.operation))?;
     progress.phase(BackupPhase::Publishing);
+    cancellation.check(Some(provenance.operation))?;
+    additions.extend(sealed_packs);
     let (tree, change) = tree::stage(
         storage,
         captured.tree,
@@ -101,6 +136,7 @@ pub(super) async fn publish(
     let bytes = format::encode(&generation)?;
     let sealed = [Digest::of(&bytes).as_bytes().as_slice(), &bytes].concat();
     let key = generation_key(sequence);
+    cancellation.check(Some(provenance.operation))?;
     match storage
         .backend
         .create_if_absent(&key, &sealed)
@@ -122,7 +158,9 @@ pub(super) async fn publish(
                 warnings: captured.warnings,
             })
         }
-        CreateOutcome::AlreadyExists => Err(SnapshotError::PublicationConflict),
+        CreateOutcome::AlreadyExists => Err(SnapshotError::PublicationConflict {
+            operation_id: provenance.operation,
+        }),
     }
 }
 

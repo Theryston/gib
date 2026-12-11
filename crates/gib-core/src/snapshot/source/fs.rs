@@ -8,13 +8,13 @@ use crate::snapshot::UnsupportedSourceType;
 use crate::snapshot::native::{EntryMetadata, Permissions, Timestamp};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Identity {
+pub(in crate::snapshot) struct Identity {
     volume: u64,
     file: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Fingerprint {
+pub(in crate::snapshot) struct Fingerprint {
     pub identity: Option<Identity>,
     pub length: u64,
     pub modified: Option<Timestamp>,
@@ -24,7 +24,7 @@ pub(super) struct Fingerprint {
 }
 
 impl Fingerprint {
-    pub(super) fn is_trustworthy(&self) -> bool {
+    pub(in crate::snapshot) fn is_trustworthy(&self) -> bool {
         // A coarse change time cannot rule out two writes inside one timestamp tick.
         self.identity.is_some_and(|identity| identity.file != 0)
             && self.modified.is_some()

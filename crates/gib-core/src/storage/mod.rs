@@ -70,9 +70,38 @@ pub(crate) enum CreateOutcome {
 pub(crate) const TRANSFER_BUFFER: usize = 32 * 1024;
 pub(crate) const TRANSFER_RESERVATION: usize = 4 * TRANSFER_BUFFER;
 
+pub(crate) enum OperationLock {
+    Acquired(Option<std::fs::File>),
+    Busy,
+}
+
 /// Operations against object keys relative to the configured location.
 #[async_trait]
 pub(crate) trait StorageBackend: Send + Sync {
+    /// Lists object keys under a repository-relative prefix.
+    async fn list_keys(&self, _prefix: &str) -> io::Result<Vec<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Object listing is unavailable",
+        ))
+    }
+
+    /// Removes a repository object after its operation has committed.
+    async fn remove_object(&self, _key: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// A guard held while a Local operation is running. Remote implementations
+    /// can supply a backend-specific ownership mechanism.
+    async fn try_lock_operation(&self, _id: &str) -> io::Result<OperationLock> {
+        Ok(OperationLock::Acquired(None))
+    }
+
+    /// Inspects ownership without changing repository state.
+    async fn operation_is_active(&self, _id: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Returns a label suitable for user-facing errors and diagnostics.
     fn location(&self) -> &str;
 

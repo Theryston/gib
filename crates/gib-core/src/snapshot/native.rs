@@ -80,7 +80,6 @@ pub(super) struct Timestamp {
 }
 
 impl Timestamp {
-    #[cfg(not(unix))]
     pub(super) fn from_system(time: SystemTime) -> Option<Self> {
         let (seconds, nanos) = match time.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(duration) => (i128::from(duration.as_secs()), duration.subsec_nanos()),
