@@ -6,7 +6,7 @@
 
 mod author;
 mod repository;
-mod storage;
+pub mod storage;
 
 pub use author::{AuthorError, validate_author};
 pub use repository::{Repository, RepositoryError, RepositoryId};

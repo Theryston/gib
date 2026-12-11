@@ -118,6 +118,182 @@ fn nonterminal_stdin_disables_color_when_output_is_a_terminal() {
     }
 }
 
+#[test]
+fn corrects_a_missing_local_storage_path_in_the_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("backups")).unwrap();
+    let mut terminal = Terminal::spawn_with(home.path(), &["storage", "add"], |command| {
+        command.current_dir(home.path());
+    });
+
+    terminal.wait_for("Storage name");
+    terminal.send("Casa\r");
+    terminal.wait_for("Storage type");
+    terminal.send("local\r");
+    terminal.wait_for("Local directory");
+    terminal.send("backup\r");
+    terminal.wait_for("could not read the Local directory");
+    terminal.send("s\r");
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+}
+
+#[test]
+fn json_storage_requires_the_path_even_in_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "--mode=json",
+            "storage",
+            "add",
+            "--name",
+            "Casa",
+            "--type",
+            "local",
+        ],
+    );
+
+    assert_eq!(terminal.finish().code(), Some(2));
+    let response: Value = serde_json::from_slice(&terminal.output).unwrap();
+    assert_eq!(response["type"], "error");
+    assert!(
+        response["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--path")
+    );
+    assert!(!home.path().join(".gib").exists());
+}
+
+#[path = "../../gib-core/tests/support/webdav.rs"]
+mod webdav;
+
+#[test]
+fn corrects_an_empty_webdav_password_without_echoing_it() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start(|request| {
+        assert_eq!(request.method, "PROPFIND");
+        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
+        assert!(
+            std::str::from_utf8(&request.body)
+                .unwrap()
+                .contains("propfind")
+        );
+        Reply::new("207 Multi-Status", collection_xml(&request.path))
+    });
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "--name",
+            "casa",
+            "--type",
+            "webdav",
+            "--url",
+            &server.url("/vault/"),
+            "--username",
+            USERNAME,
+        ],
+    );
+
+    terminal.wait_for("WebDAV password");
+    terminal.send("\r");
+    terminal.wait_for("expected a nonempty WebDAV password");
+    terminal.send(&format!("{PASSWORD}\r"));
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(PASSWORD));
+    assert_eq!(server.stop().len(), 1);
+}
+
+#[test]
+fn retries_a_prompted_webdav_password_after_the_server_rejects_it() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let rejected = "previous-app-password";
+    let server = Server::start(move |request| {
+        assert_eq!(request.path, "/vault/");
+        if request.header("Authorization") == Some(BASIC_AUTH) {
+            Reply::new("207 Multi-Status", collection_xml(&request.path))
+        } else {
+            Reply::new("401 Unauthorized", rejected)
+        }
+    });
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "-n",
+            "casa",
+            "-t",
+            "webdav",
+            "--url",
+            &server.url("/vault/"),
+            "--username",
+            USERNAME,
+        ],
+    );
+    terminal.wait_for("WebDAV password");
+    terminal.send(&format!("{rejected}\r"));
+    terminal.wait_for("401");
+    terminal.wait_for_after("401", "WebDAV password");
+    terminal.send(&format!("{PASSWORD}\r"));
+
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(rejected));
+    assert!(!terminal.output().contains(PASSWORD));
+    assert_eq!(server.stop().len(), 2);
+}
+
+#[test]
+fn retries_a_prompted_webdav_url_after_collection_probe_failure() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start(|request| {
+        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
+        if request.path == "/vault/" {
+            Reply::new("207 Multi-Status", collection_xml(&request.path))
+        } else {
+            Reply::new("404 Not Found", PASSWORD)
+        }
+    });
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "-n",
+            "casa",
+            "-t",
+            "webdav",
+            "--username",
+            USERNAME,
+            "--password",
+            PASSWORD,
+        ],
+    );
+    terminal.wait_for("WebDAV collection URL");
+    terminal.send(&format!("{}\r", server.url("/missing/")));
+    terminal.wait_for_after("404", "WebDAV collection URL");
+    terminal.send(&format!("{}\r", server.url("/vault/")));
+
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(PASSWORD));
+    let requests = server.stop();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/missing/");
+    assert_eq!(requests[1].path, "/vault/");
+}
+
 struct Terminal {
     child: Child,
     master: File,
@@ -175,15 +351,19 @@ impl Terminal {
     }
 
     fn wait_for(&mut self, message: &str) {
+        self.wait_for_after("", message);
+    }
+
+    fn wait_for_after(&mut self, previous: &str, message: &str) {
         let contains = |bytes: &[u8]| {
-            bytes
-                .windows(message.len())
-                .any(|window| window == message.as_bytes())
+            let text = String::from_utf8_lossy(bytes);
+            text.split_once(previous)
+                .is_some_and(|(_, after)| after.contains(message))
         };
         while !contains(&self.output) && self.read() {}
         assert!(
             contains(&self.output),
-            "expected {message:?} in {:?}",
+            "expected {message:?} after {previous:?} in {:?}",
             self.output()
         );
     }
@@ -235,4 +415,42 @@ impl Drop for Terminal {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[path = "../../gib-core/tests/support/s3.rs"]
+mod s3;
+
+#[test]
+fn prompts_for_the_s3_secret_without_echo_and_retries_empty_input() {
+    let server = s3::S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "--name",
+            "Casa",
+            "--type",
+            "s3",
+            "--region",
+            s3::REGION,
+            "--bucket",
+            s3::BUCKET,
+            "--access-key",
+            s3::ACCESS_KEY,
+            "--endpoint",
+            &server.endpoint,
+        ],
+    );
+
+    terminal.wait_for("S3 secret key");
+    terminal.send("\r");
+    terminal.wait_for("expected a nonempty S3 secret key");
+    terminal.send(&format!("{}\r", s3::SECRET_KEY));
+
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(s3::SECRET_KEY));
+    assert!(!server.bucket.lock().unwrap().requests.is_empty());
 }

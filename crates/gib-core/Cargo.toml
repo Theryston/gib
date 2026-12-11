@@ -7,13 +7,24 @@ repository.workspace = true
 readme.workspace = true
 description = "The Rust library for Gib repositories"
 
+[features]
+s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:reqwest", "dep:roxmltree"]
+webdav = ["dep:percent-encoding", "dep:reqwest", "dep:roxmltree"]
+
 [dependencies]
 async-trait = "0.1"
+aws-credential-types = { version = "1", optional = true }
+aws-sigv4 = { version = "1", optional = true, default-features = false, features = ["sign-http", "http1"] }
 email_address = { version = "0.2", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
+percent-encoding = { version = "2", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
+roxmltree = { version = "0.21", optional = true }
 tempfile.workspace = true
 tokio.workspace = true
 uuid = "1"
 
 [dev-dependencies]
+hmac = "0.13"
+sha2 = "0.11"
 tokio = { workspace = true, features = ["macros"] }

@@ -1,6 +1,8 @@
 mod command;
 mod mode;
 mod preferences;
+mod storage_command;
+mod storage_preferences;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -11,6 +13,7 @@ use mode::{Mode, ModeSelection, no_color};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
+    let includes_sensitive_arguments = storage_command::uses_sensitive_options(&args);
     let ModeSelection {
         mode,
         repeated,
@@ -22,7 +25,8 @@ fn main() -> ExitCode {
         .arg_required_else_help(true)
         .arg(Mode::argument())
         .subcommand(command::config_command())
-        .subcommand(command::whoami_command());
+        .subcommand(command::whoami_command())
+        .subcommand(storage_command::command());
     if mode == Mode::Json
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()
@@ -61,6 +65,11 @@ fn main() -> ExitCode {
 
     match parsed {
         Ok(matches) => dispatch(mode, matches, &mut cli),
+        Err(diagnostic) if includes_sensitive_arguments && diagnostic.use_stderr() => mode
+            .present_command_result(Err(command::CommandError::Usage(
+                "invalid command arguments. See 'gib storage add --help' for accepted options"
+                    .to_owned(),
+            ))),
         Err(diagnostic) => mode.present_parser_result(diagnostic),
     }
 }

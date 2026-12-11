@@ -1,4 +1,21 @@
+#[cfg(any(feature = "s3", feature = "webdav"))]
+mod http;
 mod local;
+mod registration;
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "webdav")]
+mod webdav;
+
+pub use registration::{
+    StorageRegistration, StorageRegistrationError, StorageRegistry, StorageSettings,
+    ValidatedStorage, canonical_storage_name,
+};
+
+#[cfg(feature = "s3")]
+pub use s3::S3Settings;
+#[cfg(feature = "webdav")]
+pub use webdav::WebDavSettings;
 
 use std::fmt;
 use std::io;

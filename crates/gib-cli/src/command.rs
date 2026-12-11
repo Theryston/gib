@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Arg, ArgMatches, Command};
+use gib_core::storage::{StorageRegistration, StorageRegistrationError};
 use gib_core::validate_author;
 
 use crate::mode::Mode;
@@ -52,6 +53,7 @@ pub(crate) fn run(
         "whoami" => Ok(CommandOutput::Author {
             author: Preferences::discover()?.author()?,
         }),
+        "storage" => crate::storage_command::run(mode, matches),
         _ => unreachable!("unknown parsed command: {name}"),
     }
 }
@@ -59,12 +61,16 @@ pub(crate) fn run(
 pub(crate) enum CommandOutput {
     AuthorSaved { author: String, path: PathBuf },
     Author { author: Option<String> },
+    StorageAdded(StorageRegistration),
+    StorageList(Vec<StorageRegistration>),
+    StorageRemoved { name: String },
 }
 
 pub(crate) enum CommandError {
     Usage(String),
     Prompt(inquire::InquireError),
     Preferences(PreferencesError),
+    Storage(StorageRegistrationError),
 }
 
 impl CommandError {
@@ -73,6 +79,7 @@ impl CommandError {
             Self::Usage(_) => "cli_error",
             Self::Prompt(_) => "prompt_error",
             Self::Preferences(_) => "preferences_error",
+            Self::Storage(_) => "storage_error",
         }
     }
 
@@ -80,7 +87,7 @@ impl CommandError {
         match self {
             Self::Usage(_) => ExitCode::from(2),
             Self::Prompt(_) => ExitCode::FAILURE,
-            Self::Preferences(_) => ExitCode::FAILURE,
+            Self::Preferences(_) | Self::Storage(_) => ExitCode::FAILURE,
         }
     }
 }
@@ -91,6 +98,7 @@ impl fmt::Display for CommandError {
             Self::Usage(message) => formatter.write_str(message),
             Self::Prompt(error) => write!(formatter, "{error}"),
             Self::Preferences(error) => error.fmt(formatter),
+            Self::Storage(error) => error.fmt(formatter),
         }
     }
 }
@@ -98,5 +106,11 @@ impl fmt::Display for CommandError {
 impl From<PreferencesError> for CommandError {
     fn from(error: PreferencesError) -> Self {
         Self::Preferences(error)
+    }
+}
+
+impl From<StorageRegistrationError> for CommandError {
+    fn from(error: StorageRegistrationError) -> Self {
+        Self::Storage(error)
     }
 }

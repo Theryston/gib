@@ -1,7 +1,8 @@
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::io::{self, Cursor, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use gib_core::validate_author;
@@ -43,17 +44,78 @@ impl Preferences {
     }
 
     pub(crate) fn save_author(&self, author: &str) -> Result<(), PreferencesError> {
-        let mut document = self.read_document()?.unwrap_or_default();
-        let mut replacement = Value::from(author);
-        if let Some(previous) = document.get(AUTHOR).and_then(Item::as_value) {
-            *replacement.decor_mut() = previous.decor().clone();
-        }
-        document[AUTHOR] = Item::Value(replacement);
+        self.edit_document(false, |document| {
+            let mut replacement = Value::from(author);
+            if let Some(previous) = document.get(AUTHOR).and_then(Item::as_value) {
+                *replacement.decor_mut() = previous.decor().clone();
+            }
+            document[AUTHOR] = Item::Value(replacement);
+            Ok(())
+        })
+    }
 
-        self.stage_document(&document)?
-            .persist(&self.path)
+    pub(crate) fn edit_document<T, E: From<PreferencesError>>(
+        &self,
+        include_legacy_author: bool,
+        edit: impl FnOnce(&mut DocumentMut) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let target = self.edit_target()?;
+        let directory = target.parent().expect("preferences path has a parent");
+        let mut lock_name = OsString::from(".");
+        lock_name.push(
+            target
+                .file_name()
+                .expect("preferences path has a file name"),
+        );
+        lock_name.push(".lock");
+        let lock = (|| {
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(directory.join(lock_name))?;
+            lock.lock()?;
+            Ok::<_, io::Error>(lock)
+        })()
+        .map_err(|error| file_error(&self.path, "lock", error))?;
+
+        if self.edit_target()? != target {
+            return Err(file_error(&self.path, "edit", "preferences path changed").into());
+        }
+        let mut document = match self.read_document_at(&target)? {
+            Some(document) => document,
+            None if include_legacy_author => self.legacy_document()?.unwrap_or_default(),
+            None => DocumentMut::new(),
+        };
+        let result = edit(&mut document)?;
+        self.stage_document(directory, &document)?
+            .persist(target)
             .map_err(|error| file_error(&self.path, "write", error.error))?;
-        Ok(())
+        drop(lock);
+        Ok(result)
+    }
+
+    // Follow an existing symlink before locking and staging so aliases of the
+    // same preferences share one lock and are never replaced by an edit.
+    fn edit_target(&self) -> Result<PathBuf, PreferencesError> {
+        if is_existing_preference_file(&self.path)? {
+            return self
+                .path
+                .canonicalize()
+                .map_err(|error| file_error(&self.path, "resolve", error));
+        }
+        let directory = self.path.parent().expect("preferences path has a parent");
+        fs::create_dir_all(directory).map_err(|error| file_error(&self.path, "write", error))?;
+        directory
+            .canonicalize()
+            .map(|directory| {
+                directory.join(
+                    self.path
+                        .file_name()
+                        .expect("preferences path has a file name"),
+                )
+            })
+            .map_err(|error| file_error(&self.path, "resolve", error))
     }
 
     fn read_or_migrate_document(&self) -> Result<DocumentMut, PreferencesError> {
@@ -71,9 +133,26 @@ impl Preferences {
     }
 
     fn migrate_legacy_author(&self) -> Result<(), PreferencesError> {
+        let Some(document) = self.legacy_document()? else {
+            return Ok(());
+        };
+        match self
+            .stage_document(
+                self.path.parent().expect("preferences path has a parent"),
+                &document,
+            )?
+            .persist_noclobber(&self.path)
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(file_error(&self.path, "write", error.error)),
+        }
+    }
+
+    fn legacy_document(&self) -> Result<Option<DocumentMut>, PreferencesError> {
         let legacy_path = self.path.with_file_name("config.msgpack");
         if !is_existing_preference_file(&legacy_path)? {
-            return Ok(());
+            return Ok(None);
         }
 
         let contents =
@@ -94,31 +173,59 @@ impl Preferences {
 
         let mut document = DocumentMut::new();
         document[AUTHOR] = Item::Value(Value::from(author));
-        match self
-            .stage_document(&document)?
-            .persist_noclobber(&self.path)
-        {
-            Ok(_) => Ok(()),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(file_error(&self.path, "write", error.error)),
-        }
+        Ok(Some(document))
     }
 
-    fn read_document(&self) -> Result<Option<DocumentMut>, PreferencesError> {
-        if !is_existing_preference_file(&self.path)? {
+    pub(crate) fn read_document(&self) -> Result<Option<DocumentMut>, PreferencesError> {
+        self.read_document_at(&self.path)
+    }
+
+    fn read_document_at(&self, path: &Path) -> Result<Option<DocumentMut>, PreferencesError> {
+        if !is_existing_preference_file(path)? {
             return Ok(None);
         }
 
-        let contents = fs::read_to_string(&self.path)
+        let mut file = File::open(path).map_err(|error| file_error(&self.path, "read", error))?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
             .map_err(|error| file_error(&self.path, "read", error))?;
-        contents
+        let document = contents
             .parse()
-            .map(Some)
-            .map_err(|error| file_error(&self.path, "parse", error))
+            .map_err(|_| file_error(&self.path, "parse", "invalid TOML syntax"))?;
+        #[cfg(unix)]
+        self.check_credential_permissions(&file, &document)?;
+        Ok(Some(document))
     }
 
-    fn stage_document(&self, document: &DocumentMut) -> Result<NamedTempFile, PreferencesError> {
-        let directory = self.path.parent().expect("preferences path has a parent");
+    #[cfg(unix)]
+    fn check_credential_permissions(
+        &self,
+        file: &File,
+        document: &DocumentMut,
+    ) -> Result<(), PreferencesError> {
+        use std::os::unix::fs::MetadataExt;
+
+        if !crate::storage_preferences::contains_credentials(document) {
+            return Ok(());
+        }
+        let metadata = file
+            .metadata()
+            .map_err(|error| file_error(&self.path, "inspect", error))?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(file_error(
+                &self.path,
+                "read",
+                "storage credentials require a file owned by your user with owner-only permissions (chmod 600)",
+            ));
+        }
+        Ok(())
+    }
+
+    fn stage_document(
+        &self,
+        directory: &Path,
+        document: &DocumentMut,
+    ) -> Result<NamedTempFile, PreferencesError> {
         let staged = (|| {
             fs::create_dir_all(directory)?;
             let mut file = NamedTempFile::new_in(directory)?;
