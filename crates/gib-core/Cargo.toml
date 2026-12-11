@@ -12,6 +12,10 @@ s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:
 webdav = ["dep:percent-encoding", "dep:reqwest", "dep:roxmltree", "dep:tokio-util", "reqwest/stream", "tokio/fs", "tokio/io-util", "tokio/time"]
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false }
+hmac = "0.13"
+zeroize = "1"
 async-trait = "0.1"
 aws-credential-types = { version = "1", optional = true }
 aws-sigv4 = { version = "1", optional = true, default-features = false, features = ["sign-http", "http1"] }
@@ -39,5 +43,4 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
-hmac = "0.13"
 tokio = { workspace = true, features = ["macros"] }

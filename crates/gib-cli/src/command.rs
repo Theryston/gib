@@ -4,7 +4,9 @@ use std::process::ExitCode;
 
 use clap::{Arg, ArgMatches, Command};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError};
-use gib_core::{BackupOutcome, PendingBackups, RestoreOutcome, SnapshotError, validate_author};
+use gib_core::{
+    BackupOutcome, PendingBackups, RepositoryError, RestoreOutcome, SnapshotError, validate_author,
+};
 
 use crate::mode::Mode;
 use crate::preferences::{Preferences, PreferencesError};
@@ -54,7 +56,7 @@ pub(crate) fn run(
             author: Preferences::discover()?.author()?,
         }),
         "backup" => crate::snapshot_command::backup(mode, matches),
-        "restore" => crate::snapshot_command::restore(matches),
+        "restore" => crate::snapshot_command::restore(mode, matches),
         "storage" => crate::storage_command::run(mode, matches),
         _ => unreachable!("unknown parsed command: {name}"),
     }
@@ -99,7 +101,14 @@ impl CommandError {
         match self {
             Self::Usage(_) | Self::ProjectConfig(_) => ExitCode::from(2),
             Self::Snapshot(SnapshotError::BackupCanceled { .. }) => ExitCode::from(130),
-            Self::Snapshot(SnapshotError::ConflictingBackupOption(_)) => ExitCode::from(2),
+            Self::Snapshot(
+                SnapshotError::ConflictingBackupOption(_)
+                | SnapshotError::Repository(
+                    RepositoryError::ProtectionConflict { .. }
+                    | RepositoryError::PasswordRequired { .. }
+                    | RepositoryError::InvalidPassword { .. },
+                ),
+            ) => ExitCode::from(2),
             Self::Prompt(_) => ExitCode::FAILURE,
             Self::Preferences(_) | Self::Storage(_) | Self::Terminal(_) | Self::Snapshot(_) => {
                 ExitCode::FAILURE

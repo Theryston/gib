@@ -5,6 +5,7 @@
 //! without inspecting its metadata format.
 
 mod author;
+mod encryption;
 mod exclusion;
 mod project;
 mod repository;
@@ -12,9 +13,12 @@ mod snapshot;
 pub mod storage;
 
 pub use author::{AuthorError, validate_author};
+pub use encryption::RepositoryAccess;
 pub use exclusion::{BackupExclusion, BackupExclusionError};
 pub use project::{BackupOverrides, BackupSelection, ProjectConfig, ProjectConfigError};
-pub use repository::{Repository, RepositoryError, RepositoryId, RepositoryKey};
+pub use repository::{
+    Repository, RepositoryError, RepositoryId, RepositoryKey, RepositoryProtection,
+};
 pub use snapshot::{
     BackupCancellation, BackupOperationId, BackupOutcome, BackupPhase, BackupProgress,
     BackupRequest, BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides,
@@ -23,6 +27,7 @@ pub use snapshot::{
     PendingBackups, RestoreFailure, RestoreOutcome, RestoreReference, RestoreRequest,
     RestoreWarning, RestoreWarningKind, SnapshotDirectory, SnapshotDirectoryPage, SnapshotError,
     SnapshotId, UnsupportedSourceType, backup, backup_with_progress, continue_backup,
-    continue_backup_with_progress, list_directory, list_directory_page, pending_backups, restore,
+    continue_backup_with_progress, list_directory, list_directory_page, pending_backups,
+    pending_backups_with_access, restore,
 };
 pub use storage::Storage;

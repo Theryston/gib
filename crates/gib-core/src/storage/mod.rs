@@ -30,6 +30,7 @@ use self::local::LocalStorage;
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) backend: Arc<dyn StorageBackend>,
+    pub(crate) encryption: Option<Arc<crate::encryption::Encryption>>,
 }
 
 impl Storage {
@@ -47,6 +48,7 @@ impl Storage {
     pub(crate) fn new(backend: impl StorageBackend + 'static) -> Self {
         Self {
             backend: Arc::new(backend),
+            encryption: None,
         }
     }
 }

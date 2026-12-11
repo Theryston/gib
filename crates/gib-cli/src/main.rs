@@ -1,4 +1,5 @@
 mod command;
+mod credentials;
 mod mode;
 mod preferences;
 mod project_config;
@@ -17,6 +18,10 @@ use mode::{Mode, ModeSelection, no_color};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
+    let includes_inline_password = args.iter().skip(1).any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg == "--password" || arg.starts_with("--password=")
+    });
     let includes_sensitive_arguments = storage_command::uses_sensitive_options(&args);
     let ModeSelection {
         mode,
@@ -71,6 +76,11 @@ fn main() -> ExitCode {
 
     match parsed {
         Ok(matches) => dispatch(mode, matches, &mut cli),
+        Err(diagnostic) if includes_inline_password && diagnostic.use_stderr() => mode
+            .present_command_result(Err(command::CommandError::Usage(
+                "Use --password-file <PATH> or --password-file - to supply a repository password"
+                    .to_owned(),
+            ))),
         Err(diagnostic) if includes_sensitive_arguments && diagnostic.use_stderr() => mode
             .present_command_result(Err(command::CommandError::Usage(
                 "invalid command arguments. See 'gib storage add --help' for accepted options"

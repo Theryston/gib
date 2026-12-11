@@ -109,6 +109,7 @@ pub(super) fn resolve_location(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) struct ScanOptions<'a> {
+    pub encryption: Option<std::sync::Arc<crate::encryption::Encryption>>,
     pub exclusions: &'a BTreeSet<BackupExclusion>,
     pub local_storage_roots: &'a [PathBuf],
     pub cache_directory: Option<&'a Path>,
@@ -135,7 +136,11 @@ pub(super) fn capture(
         }
     }
     let root_info = root.bound_info()?;
-    let cache = options.cache_directory.and_then(|directory| {
+    let mut cache_directory = options.cache_directory;
+    if options.encryption.is_some() {
+        cache_directory = None;
+    }
+    let cache = cache_directory.and_then(|directory| {
         cache::Cache::prepare(
             directory,
             &root.path,
@@ -147,7 +152,15 @@ pub(super) fn capture(
                 .map(|(path, identity)| (path.clone(), *identity)),
         )
     });
-    let cache_directory = cache.as_ref().map(|cache| cache.directory().to_owned());
+    let cache_directory = cache
+        .as_ref()
+        .map(|cache| cache.directory().to_owned())
+        .or_else(|| {
+            options
+                .cache_directory
+                .and_then(|directory| directory.canonicalize().ok())
+                .filter(|directory| directory.starts_with(&root.path) && *directory != root.path)
+        });
     let reuse = if options.reuse_cache {
         cache
             .as_ref()
@@ -166,7 +179,7 @@ pub(super) fn capture(
     } else {
         None
     };
-    let pack = PackBuilder::new(options.limits)?;
+    let pack = PackBuilder::new(options.limits, options.encryption)?;
     let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
     let policy = ScanPolicy {
         scratch_path,

@@ -19,6 +19,7 @@ pub use history::{
 pub use pending::{
     BackupCancellation, ContinueBackupRequest, PendingBackupEntry, PendingBackupStatus,
     PendingBackups, continue_backup, continue_backup_with_progress, pending_backups,
+    pending_backups_with_access,
 };
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
@@ -34,8 +35,8 @@ use uuid::Uuid;
 
 use crate::storage::{StorageRegistration, StorageSettings};
 use crate::{
-    AuthorError, BackupExclusion, Repository, RepositoryError, RepositoryId, Storage,
-    validate_author,
+    AuthorError, BackupExclusion, Repository, RepositoryAccess, RepositoryError, RepositoryId,
+    Storage, validate_author,
 };
 
 /// The identity of a committed snapshot.
@@ -128,6 +129,7 @@ impl<F: FnMut(BackupProgress)> Progress<F> {
 #[derive(Clone, Debug)]
 pub struct BackupRequest {
     storage: Storage,
+    access: RepositoryAccess,
     source: PathBuf,
     exclusions: BTreeSet<BackupExclusion>,
     registered_local_roots: Vec<PathBuf>,
@@ -144,6 +146,7 @@ impl BackupRequest {
     pub fn new(storage: Storage, source: impl Into<PathBuf>) -> Self {
         Self {
             storage,
+            access: RepositoryAccess::default(),
             source: source.into(),
             exclusions: BTreeSet::new(),
             registered_local_roots: Vec::new(),
@@ -156,6 +159,12 @@ impl BackupRequest {
                 .filter(|path| path.is_absolute())
                 .map(|home| home.join(".gib/source-cache")),
         }
+    }
+
+    /// Supplies application-provided repository credentials and creation policy.
+    pub fn with_access(mut self, access: RepositoryAccess) -> Self {
+        self.access = access;
+        self
     }
 
     /// Supplies a handle for stopping the backup before publication.
@@ -287,6 +296,7 @@ impl fmt::Display for UnsupportedSourceType {
 #[derive(Clone, Debug)]
 pub struct RestoreRequest {
     storage: Storage,
+    access: RepositoryAccess,
     reference: String,
     target: PathBuf,
     only: Option<PathBuf>,
@@ -298,11 +308,18 @@ impl RestoreRequest {
     pub fn new(storage: Storage, reference: impl Into<String>, target: impl Into<PathBuf>) -> Self {
         Self {
             storage,
+            access: RepositoryAccess::default(),
             reference: reference.into(),
             target: target.into(),
             only: None,
             overwrite: false,
         }
+    }
+
+    /// Supplies credentials to unlock this repository.
+    pub fn with_access(mut self, access: RepositoryAccess) -> Self {
+        self.access = access;
+        self
     }
 
     /// Selects one literal relative path or subtree within the snapshot.
@@ -436,6 +453,18 @@ impl SnapshotError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Repository(RepositoryError::Legacy { .. }) => "legacy_repository",
+            Self::Repository(RepositoryError::PasswordRequired { .. }) => {
+                "repository_password_required"
+            }
+            Self::Repository(RepositoryError::InvalidPassword { .. }) => {
+                "invalid_repository_password"
+            }
+            Self::Repository(RepositoryError::AuthenticationFailed { .. }) => {
+                "repository_authentication_failed"
+            }
+            Self::Repository(RepositoryError::ProtectionConflict { .. }) => {
+                "repository_protection_conflict"
+            }
             Self::Repository(_) => "repository_error",
             Self::InvalidAuthor(_) => "invalid_backup_author",
             Self::InvalidTuning(_) => "invalid_backup_tuning",
@@ -564,7 +593,7 @@ pub async fn backup_with_progress(
     let start = Instant::now();
     let limits = request
         .tuning
-        .limits()
+        .limits(request.access.create_encrypted)
         .map_err(SnapshotError::InvalidTuning)?;
     if let Some(author) = &request.author {
         validate_author(author).map_err(SnapshotError::InvalidAuthor)?;
@@ -580,13 +609,22 @@ pub async fn backup_with_progress(
     request.cancellation.check(None)?;
     verify_publication(&storage).await?;
     request.cancellation.check(None)?;
-    let repository = Repository::init(storage.clone()).await?;
+    let repository = Repository::init_with_access(storage, &request.access).await?;
+    let storage = &repository.storage;
+    let limits = if repository.is_encrypted() && !request.access.create_encrypted {
+        request
+            .tuning
+            .limits(true)
+            .map_err(SnapshotError::InvalidTuning)?
+    } else {
+        limits
+    };
     request.cancellation.check(None)?;
     let checkpoint = pending::Checkpoint::new(repository.id(), id, &source, &request)?;
-    let _ownership = pending::lock(&storage, id).await?;
-    checkpoint.save(&storage).await?;
+    let _ownership = pending::lock(storage, id).await?;
+    checkpoint.save(storage).await?;
     run_backup(
-        &storage,
+        storage,
         repository.id(),
         checkpoint,
         source,
@@ -607,7 +645,8 @@ async fn resume(
     let start = Instant::now();
     let storage = &request.storage;
     check_storage(storage)?;
-    let repository = Repository::open(storage.clone()).await?;
+    let repository = Repository::open_with_access(storage.clone(), &request.access).await?;
+    let storage = &repository.storage;
     let id = pending::resolve(storage, &request.reference).await?;
     let progress = preparing(id, start, report);
     let load_checkpoint = || async {
@@ -642,7 +681,7 @@ async fn resume(
     }
     let limits = checkpoint
         .resume_tuning(request.tuning)?
-        .limits()
+        .limits(repository.is_encrypted())
         .map_err(SnapshotError::InvalidTuning)?;
     verify_publication(storage).await?;
     let _ownership = pending::lock(storage, id).await?;
@@ -718,7 +757,9 @@ async fn run_backup(
     let local_storage_roots = checkpoint.storage_roots()?;
     let cache_directory = checkpoint.cache_directory()?;
     let predecessor = match &previous_snapshot {
-        Some(manifest) if reuse_cache && cache_directory.is_some() => {
+        Some(manifest)
+            if reuse_cache && cache_directory.is_some() && storage.encryption.is_none() =>
+        {
             Some((manifest.id, tree::load(storage, manifest.tree).await?))
         }
         _ => None,
@@ -731,11 +772,13 @@ async fn run_backup(
         pending::Reusable::default()
     };
     let scan_cancellation = cancellation.clone();
+    let encryption = storage.encryption.clone();
     progress.phase(BackupPhase::Scanning);
     let captured = tokio::task::spawn_blocking(move || {
         source::capture(
             &source,
             source::ScanOptions {
+                encryption,
                 exclusions: &exclusions,
                 local_storage_roots: &local_storage_roots,
                 cache_directory: cache_directory.as_deref(),
@@ -797,6 +840,7 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
     let start = Instant::now();
     let RestoreRequest {
         storage,
+        access,
         reference,
         target,
         only,
@@ -807,12 +851,13 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
         .as_deref()
         .map(format::RelativePath::from_path)
         .transpose()?;
-    let repository = Repository::open(storage.clone()).await?;
-    let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
-    let tree = tree::load(&storage, manifest.tree).await?;
-    let mut locator = locator::Reader::open(&storage, Some(manifest.locator)).await?;
+    let repository = Repository::open_with_access(storage, &access).await?;
+    let storage = &repository.storage;
+    let manifest = publication::find_snapshot(storage, repository.id(), &reference).await?;
+    let tree = tree::load(storage, manifest.tree).await?;
+    let mut locator = locator::Reader::open(storage, Some(manifest.locator)).await?;
     let applied =
-        target::restore(&storage, &target, tree, &mut locator, selected, overwrite).await?;
+        target::restore(storage, &target, tree, &mut locator, selected, overwrite).await?;
     Ok(RestoreOutcome {
         repository_id: repository.id(),
         snapshot_id: manifest.id,
