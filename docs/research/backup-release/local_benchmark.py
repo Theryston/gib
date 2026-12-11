@@ -112,8 +112,9 @@ def verify_restore(target, files):
 
 def capture(command, *, cwd, env, timestamp=False, timeout=None):
     recorded_command = [str(item) for item in command]
-    if "--password" in recorded_command:
-        recorded_command[recorded_command.index("--password") + 1] = "<fixture password>"
+    for flag in ("--password", "--secret-key"):
+        if flag in recorded_command:
+            recorded_command[recorded_command.index(flag) + 1] = "<fixture credential>"
     with tempfile.TemporaryFile(dir=cwd.parent) as stderr:
         start = perf_counter()
         process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=stderr)
@@ -166,11 +167,14 @@ def replace_payload(source, relative, options):
 
 
 def inventory(repository):
-    return {
-        obj.name: obj.stat().st_size
-        for obj in repository.iterdir()
-        if obj.is_file()
-    } if repository.is_dir() else {}
+    if not repository.is_dir():
+        return {}
+    result = {}
+    for obj in repository.iterdir():
+        if obj.is_file():
+            stat = obj.stat()
+            result[obj.name] = (stat.st_size, stat.st_mtime_ns)
+    return result
 
 
 def bucket(name):
@@ -186,8 +190,12 @@ def delta(before, after):
     counts = Counter(bucket(key) for key in added)
     sizes = Counter()
     for key in added:
-        sizes[bucket(key)] += after[key]
-    return {"added_objects": counts, "added_bytes": sizes, "removed_objects": len(removed)}
+        sizes[bucket(key)] += after[key][0]
+    rewritten = Counter(bucket(key) for key in set(before) & set(after) if before[key] != after[key])
+    return {
+        "added_objects": counts, "added_bytes": sizes, "removed_objects": len(removed),
+        "rewritten_objects": rewritten,
+    }
 
 
 def run_round(root, home, engine, binary, round_number, options, emit):
@@ -294,6 +302,7 @@ def run_round(root, home, engine, binary, round_number, options, emit):
             if layouts:
                 added = sample["persisted_delta"]["added_objects"]
                 assert all(added.get(key, 0) == 0 for key in ("pack", "tree", "locator", "locator-partition")), sample
+                assert not sample["persisted_delta"]["rewritten_objects"], sample
     reference = sample["reported"][reference_key]
     restores = [
         ("restore-full", reference, files),

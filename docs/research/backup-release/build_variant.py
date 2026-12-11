@@ -5,6 +5,7 @@ import argparse
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -41,7 +42,6 @@ def main():
             case "fixed-chunks":
                 path = snapshot / "pack.rs"
                 replace_once(path, "        let mut rolling = 0u64;\n", "")
-                import re
                 text = path.read_text()
                 text, count = re.subn(r"                rolling = .*?\n.*?                    self.stage_chunk",
                                      "                if chunk.len() == self.limits.max_chunk / 2 {\n                    self.stage_chunk",

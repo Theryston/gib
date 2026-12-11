@@ -39,7 +39,7 @@ Compare before/after object inventories independently of measured CLI wall time.
 
 ```bash
 python3 provider_benchmark.py --candidate "$candidate" --versity "$versity" --rclone "$rclone" \
-  --work-dir "$work" --cancel > "$out/provider-matrix.jsonl"
+  --work-dir "$work" --cancel --lose-acknowledgment > "$out/provider-matrix.jsonl"
 python3 provider_benchmark.py --candidate "$candidate" --versity "$versity" --rclone "$rclone" \
   --work-dir "$work" --backend s3 --backend webdav --policy clear --delay-ms 20 --mib-per-second 8 \
   --files 36 --bytes-per-file 524288 --budget-mib 8 --ignore-webdav-pack-ranges > "$out/slow-providers.jsonl"

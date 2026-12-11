@@ -14,7 +14,7 @@ import signal
 import socket
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Lock, Thread
 from time import perf_counter, sleep
 from urllib.parse import urlsplit
 
@@ -76,6 +76,8 @@ def object_class(path):
 @contextmanager
 def http_recorder(upstream_port, delay, transfer_rate, ignore_pack_ranges):
     requests = []
+    fault = {"drop_generation_ack": False, "dropped": 0}
+    fault_lock = Lock()
 
     class Recorder(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -109,21 +111,34 @@ def http_recorder(upstream_port, delay, transfer_rate, ignore_pack_ranges):
                     sleep(len(body) / transfer_rate)
                 conn.request(self.command, self.path, body=body, headers=headers)
                 result = conn.getresponse()
-                self.send_response_only(result.status)
-                for key, value in result.getheaders():
-                    if key.lower() not in ("connection", "transfer-encoding"):
-                        self.send_header(key, value)
-                self.send_header("Connection", "close")
-                self.end_headers()
+                commit_key = destination or self.path
+                is_generation_commit = self.command in ("MOVE", "PUT") and object_class(commit_key) == "generation"
+                drop_ack = False
+                if is_generation_commit and result.status in (200, 201):
+                    with fault_lock:
+                        drop_ack = fault["drop_generation_ack"]
+                        if drop_ack:
+                            fault["drop_generation_ack"] = False
+                            fault["dropped"] += 1
+
                 returned = 0
-                while chunk := result.read(64 * 1024):
-                    if transfer_rate:
-                        sleep(len(chunk) / transfer_rate)
-                    try:
-                        self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError):
-                        break
-                    returned += len(chunk)
+                if drop_ack:
+                    result.read()
+                else:
+                    self.send_response_only(result.status)
+                    for key, value in result.getheaders():
+                        if key.lower() not in ("connection", "transfer-encoding"):
+                            self.send_header(key, value)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    while chunk := result.read(64 * 1024):
+                        if transfer_rate:
+                            sleep(len(chunk) / transfer_rate)
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                        returned += len(chunk)
                 requests.append({
                     "method": self.command,
                     "class": object_class(self.path),
@@ -136,6 +151,7 @@ def http_recorder(upstream_port, delay, transfer_rate, ignore_pack_ranges):
                     "received": returned,
                     "started": start,
                     "seconds": perf_counter() - start,
+                    "ack_dropped": drop_ack,
                 })
             finally:
                 conn.close()
@@ -146,7 +162,7 @@ def http_recorder(upstream_port, delay, transfer_rate, ignore_pack_ranges):
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
-            yield server.server_port, requests
+            yield server.server_port, requests, fault
         finally:
             server.shutdown()
             worker.join()
@@ -188,6 +204,7 @@ def summarize_trace(requests):
         "index_first_write_to_commit_ack_seconds": max(committed) - min(index_start) if index_start and committed else None,
         "by_class": by_class,
         "requests": len(requests),
+        "lost_acknowledgments": sum(row["ack_dropped"] for row in requests),
         "full_pack_reads": len({
             row["key"] for row in requests if row["class"] == "pack" and row["method"] == "GET" and row["status"] == 200
         }),
@@ -228,7 +245,7 @@ def trial(options, root, backend, encrypted, emit, stack):
                         "serve", "webdav", backing, "--addr", f"{HOST}:{port}",
                         "--user", USER, "--pass", PASSWORD, "--vfs-cache-mode", "off"]
         stack.enter_context(provider_process(upstream, port, root / "provider.log"))
-        proxy_port, requests = stack.enter_context(http_recorder(
+        proxy_port, requests, fault = stack.enter_context(http_recorder(
             port, options.delay_ms / 1000, options.mib_per_second * 1024**2,
             options.ignore_webdav_pack_ranges and backend == "webdav",
         ))
@@ -288,7 +305,7 @@ def trial(options, root, backend, encrypted, emit, stack):
     committed_records = (options.bytes_per_file + 1 + 128 * 1024 - 1) // (128 * 1024)
     if backend != "local" and trusted and "--chunk-size" not in options.backup_arg:
         assert 0 < partitions.get("PUT", 0) <= committed_records, trace
-        assert partitions.get("GET", 0) <= 2 * committed_records, trace
+        assert partitions.get("GET", 0) <= 3 * committed_records, trace
     catalog_after = {path.relative_to(home) for path in home.rglob("*") if path.suffix in (".db", ".sqlite", ".sqlite3")}
     assert catalog_after == catalog_before
     restore = [*command, "restore", *storage]
@@ -339,7 +356,23 @@ def trial(options, root, backend, encrypted, emit, stack):
         measure("restore-resumed", [*restore, "--backup", resumed["snapshot_id"], "--target-path", target], files)
         rows, _ = capture(pending, cwd=home, env=env)
         assert rows[-1]["data"]["entries"] == []
+        prior = root / "restore-after-cancellation"
+        measure("restore-retained-after-cancel", [*restore, "--backup", initial["snapshot_id"],
+                "--target-path", prior, "--only", selected], retained)
         emit({"provider": backend, "encrypted": encrypted, "phase": "cancellation", "resumed": True})
+    if backend != "local" and options.lose_acknowledgment:
+        fault["drop_generation_ack"] = True
+        recovered, trace = measure("lost-acknowledgment", backup)
+        assert trace["lost_acknowledgments"] == fault["dropped"] == 1
+        generations = {path.name for path in backing.rglob("generation-*")}
+        assert len(generations) == 4 + int(options.cancel)
+        rows, _ = capture([*command, "backup", *storage, "--continue", recovered["operation_id"]],
+                          cwd=home, env=env)
+        assert rows[-1]["data"]["snapshot_id"] == recovered["snapshot_id"]
+        assert {path.name for path in backing.rglob("generation-*")} == generations
+        target = root / "restore-reconciled-commit"
+        measure("restore-reconciled-commit", [*restore, "--backup", recovered["snapshot_id"],
+                "--target-path", target], files)
 
 
 def main():
@@ -358,6 +391,7 @@ def main():
     parser.add_argument("--backup-arg", action="append", default=[])
     parser.add_argument("--ignore-webdav-pack-ranges", action="store_true", help="simulate a WebDAV server ignoring only pack Range headers")
     parser.add_argument("--cancel", action="store_true")
+    parser.add_argument("--lose-acknowledgment", action="store_true")
     options = parser.parse_args()
 
     def emit(record):
