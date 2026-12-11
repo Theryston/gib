@@ -1,6 +1,6 @@
 ---
 name: pr
-description: "Use when writing a PR body."
+description: "Use when writing a PR body or opening a pull request."
 metadata:
   credits:
     skill: show-me
@@ -8,6 +8,8 @@ metadata:
     organisation: Humanlayer
     url: "https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md"
 ---
+
+When opening a pull request, read **Branch and PR base** in the repository's root `AGENTS.md` and pass its configured base explicitly with `gh pr create --base <base>`.
 
 Use this template for writing the PR body:
 
