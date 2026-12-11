@@ -84,12 +84,8 @@ fn json_mode_reports_a_missing_mode_value() {
     assert!(output.stdout.is_empty(), "{output:?}");
     let response: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(response["type"], "error");
-    assert!(
-        response["data"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("--mode")
-    );
+    let message = response["data"]["message"].as_str().unwrap();
+    assert!(message.contains("a value is required"), "{message:?}");
 }
 
 #[test]
@@ -100,6 +96,20 @@ fn the_first_mode_presents_the_conflicting_mode_error() {
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(text.starts_with("error:"), "{text:?}");
     assert!(text.contains("cannot be used multiple times"), "{text:?}");
+}
+
+#[test]
+fn help_does_not_allow_a_second_mode_declaration() {
+    let output = gib(&["--mode=json", "--help", "--mode", "interactive"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(response["type"], "error");
+    let message = response["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("cannot be used multiple times"),
+        "{message:?}"
+    );
 }
 
 #[test]

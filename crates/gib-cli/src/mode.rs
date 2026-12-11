@@ -25,24 +25,27 @@ impl Mode {
             .help("Select the CLI output mode (default: interactive)")
     }
 
-    pub(crate) fn from_args(args: &[OsString]) -> Self {
-        // Select the mode before Clap can return help, version, or an argument error.
-        let mut args = args.iter().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.to_str() {
+    pub(crate) fn from_args(args: &[OsString]) -> (Self, bool) {
+        // Clap can exit early or accept repeated global arguments in different commands.
+        let mut selected = None;
+        for (index, arg) in args.iter().enumerate().skip(1) {
+            let value = match arg.to_str() {
                 Some("--") => break,
-                Some("--mode") => {
-                    return Self::from_value(args.next().and_then(|value| value.to_str()));
-                }
+                Some("--mode") => args.get(index + 1).and_then(|value| value.to_str()),
                 Some(arg) => {
-                    if let Some(value) = arg.strip_prefix("--mode=") {
-                        return Self::from_value(Some(value));
-                    }
+                    let Some(value) = arg.strip_prefix("--mode=") else {
+                        continue;
+                    };
+                    Some(value)
                 }
-                None => {}
+                None => continue,
+            };
+            if let Some(mode) = selected {
+                return (mode, true);
             }
+            selected = Some(Self::from_value(value));
         }
-        Self::Interactive
+        (selected.unwrap_or(Self::Interactive), false)
     }
 
     fn from_value(value: Option<&str>) -> Self {
