@@ -25,8 +25,12 @@ fn registers_a_relative_local_path_without_touching_the_destination() {
         json!({"name": "casa", "storage_type": "local", "path": destination})
     );
     let config = fs::read_to_string(home.path().join(".gib/config.toml")).unwrap();
-    assert!(config.contains("[storage.casa]"), "{config}");
-    assert!(config.contains(destination.to_str().unwrap()), "{config}");
+    let config = config.parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(config["storage"]["casa"]["type"].as_str(), Some("local"));
+    assert_eq!(
+        config["storage"]["casa"]["path"].as_str(),
+        destination.to_str()
+    );
     assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
     assert_eq!(
         fs::read_to_string(destination.join("existing")).unwrap(),
