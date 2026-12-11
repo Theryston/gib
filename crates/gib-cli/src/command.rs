@@ -35,6 +35,7 @@ pub(crate) fn run(
                 matches.get_one::<String>("author").map(String::as_str),
                 "config",
                 "--author <AUTHOR>",
+                "Author (Name <email>)",
                 |input| validate_author(input).map(str::to_owned),
             )?;
             let preferences = Preferences::discover()?;
@@ -58,6 +59,7 @@ pub(crate) enum CommandOutput {
 
 pub(crate) enum CommandError {
     Usage(String),
+    Prompt(inquire::InquireError),
     Preferences(PreferencesError),
 }
 
@@ -65,6 +67,7 @@ impl CommandError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Usage(_) => "cli_error",
+            Self::Prompt(_) => "prompt_error",
             Self::Preferences(_) => "preferences_error",
         }
     }
@@ -72,6 +75,7 @@ impl CommandError {
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self {
             Self::Usage(_) => ExitCode::from(2),
+            Self::Prompt(_) => ExitCode::FAILURE,
             Self::Preferences(_) => ExitCode::FAILURE,
         }
     }
@@ -81,6 +85,7 @@ impl fmt::Display for CommandError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(message) => formatter.write_str(message),
+            Self::Prompt(error) => write!(formatter, "{error}"),
             Self::Preferences(error) => error.fmt(formatter),
         }
     }

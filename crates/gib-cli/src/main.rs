@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::{ArgMatches, ColorChoice, Command};
-use mode::Mode;
+use mode::{Mode, no_color};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
@@ -22,7 +22,7 @@ fn main() -> ExitCode {
     if mode == Mode::Json
         || !io::stdout().is_terminal()
         || !io::stderr().is_terminal()
-        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || no_color()
     {
         cli = cli.color(ColorChoice::Never);
     }

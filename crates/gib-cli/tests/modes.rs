@@ -122,6 +122,22 @@ fn mode_selection_stops_at_the_end_of_options_marker() {
     assert!(text.contains("--mode=json"), "{text:?}");
 }
 
+#[test]
+fn interactive_config_requires_an_author_without_a_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .arg("config")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("Usage: gib config --author"), "{text:?}");
+    assert!(!text.contains('\x1b'), "{text:?}");
+}
+
 fn gib(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gib"))
         .env("NO_COLOR", "1")
