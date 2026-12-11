@@ -390,43 +390,49 @@ fn capture_entry(
                 )
             }
             Kind::Regular => {
-                let kind = if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
-                    if entry_changed(parent, name, path, info)? {
-                        continue;
-                    }
-                    captured.reused_logical_bytes += fingerprint.length;
-                    cached
-                } else {
-                    let Some(staged) = read_stable_file(
-                        parent,
-                        name,
-                        path,
-                        info,
-                        &mut captured.source_bytes_read,
-                        &mut captured.pack,
-                        policy,
-                    )?
-                    else {
-                        continue;
+                let (kind, metadata) =
+                    if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
+                        let Some(file) = open_listed_file(parent, name, path, info)? else {
+                            continue;
+                        };
+                        let actual = at(path, fs::file_info(&file))?;
+                        if actual != info || entry_changed(parent, name, path, info)? {
+                            continue;
+                        }
+                        captured.reused_logical_bytes += fingerprint.length;
+                        (cached, actual.fingerprint)
+                    } else {
+                        let Some((staged, actual)) = read_stable_file(
+                            parent,
+                            name,
+                            path,
+                            info,
+                            &mut captured.source_bytes_read,
+                            &mut captured.pack,
+                            policy,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let (content, length, chunks) = captured.pack.accept(staged);
+                        (
+                            EntryKind::File {
+                                content,
+                                length,
+                                chunks,
+                            },
+                            actual,
+                        )
                     };
-                    let (content, length, chunks) = captured.pack.accept(staged);
-                    EntryKind::File {
-                        content,
-                        length,
-                        chunks,
-                    }
-                };
                 captured.file_count += 1;
                 captured.logical_bytes += fingerprint.length;
-                if fingerprint.is_trustworthy() {
+                if metadata.is_trustworthy() {
                     if let Some(cache) = &mut captured.cache {
-                        cache.entries.insert(path_in_tree.clone(), fingerprint);
+                        cache.entries.insert(path_in_tree.clone(), metadata);
                     }
-                    captured
-                        .fingerprints
-                        .insert(path_in_tree.clone(), fingerprint);
+                    captured.fingerprints.insert(path_in_tree.clone(), metadata);
                 }
-                (kind, fingerprint.file_metadata(name))
+                (kind, metadata.file_metadata(name))
             }
         };
         return Ok(Some((kind, metadata, info)));
@@ -466,6 +472,23 @@ fn unstable(path: &Path) -> SnapshotError {
     SnapshotError::io(path, io::Error::other("Source changed during backup"))
 }
 
+fn open_listed_file(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+) -> Result<Option<std_fs::File>, SnapshotError> {
+    match parent.open_file(name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) => {
+            if entry_changed(parent, name, path, before)? {
+                return Ok(None);
+            }
+            Err(SnapshotError::io(path, error))
+        }
+    }
+}
+
 fn read_stable_file(
     parent: &Directory,
     name: &OsStr,
@@ -474,17 +497,12 @@ fn read_stable_file(
     bytes_read: &mut u64,
     pack: &mut PackBuilder,
     policy: &ScanPolicy<'_>,
-) -> Result<Option<StagedFile>, SnapshotError> {
-    let mut file = match parent.open_file(name) {
-        Ok(file) => file,
-        Err(error) => {
-            if entry_changed(parent, name, path, before)? {
-                return Ok(None);
-            }
-            return Err(SnapshotError::io(path, error));
-        }
+) -> Result<Option<(StagedFile, Fingerprint)>, SnapshotError> {
+    let Some(mut file) = open_listed_file(parent, name, path, before)? else {
+        return Ok(None);
     };
-    if at(path, fs::file_info(&file))? != before {
+    let actual = at(path, fs::file_info(&file))?;
+    if actual != before {
         return Ok(None);
     }
     let read = pack.stage_file(
@@ -508,7 +526,7 @@ fn read_stable_file(
         pack.discard(staged)?;
         return Ok(None);
     }
-    Ok(Some(staged))
+    Ok(Some((staged, actual.fingerprint)))
 }
 
 struct CountedReader<'a> {

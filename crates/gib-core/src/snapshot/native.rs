@@ -116,6 +116,7 @@ impl Timestamp {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Permissions {
     Unix(u16),
+    Legacy(u16),
     Windows { readonly: bool, executable: bool },
 }
 
