@@ -1,0 +1,121 @@
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+#[test]
+fn json_help_is_a_single_object_on_stdout() {
+    let output = gib(&["--mode", "json", "--help"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["type"], "help");
+    assert!(
+        response["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Usage:")
+    );
+}
+
+#[test]
+fn json_version_is_a_single_object_on_stdout() {
+    let output = gib(&["--version", "--mode=json"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["type"], "version");
+    assert_eq!(
+        response["data"]["text"].as_str().unwrap().trim(),
+        concat!("gib ", env!("CARGO_PKG_VERSION")),
+    );
+}
+
+#[test]
+fn json_reports_an_unknown_argument_even_before_the_mode_option() {
+    let output = gib(&["--unknown", "--mode", "json"]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(response["type"], "error");
+    assert_eq!(response["data"]["code"], "cli_error");
+    let message = response["data"]["message"].as_str().unwrap();
+    assert!(message.contains("--unknown"), "{message:?}");
+    assert!(!message.contains('\x1b'), "{message:?}");
+}
+
+#[test]
+fn interactive_mode_displays_plain_help_version_and_argument_errors() {
+    let help = gib(&["--help"]);
+    assert!(help.status.success(), "{help:?}");
+    assert!(help.stderr.is_empty(), "{help:?}");
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("Usage:"), "{text:?}");
+    assert!(text.contains("--mode"), "{text:?}");
+
+    let version = gib(&["--mode=interactive", "--version"]);
+    assert!(version.status.success(), "{version:?}");
+    assert!(version.stderr.is_empty(), "{version:?}");
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        concat!("gib ", env!("CARGO_PKG_VERSION")),
+    );
+
+    let error = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--mode", "invalid"])
+        .output()
+        .unwrap();
+    assert!(!error.status.success(), "{error:?}");
+    assert!(error.stdout.is_empty(), "{error:?}");
+    let text = String::from_utf8(error.stderr).unwrap();
+    assert!(text.starts_with("error:"), "{text:?}");
+    assert!(text.contains("invalid"), "{text:?}");
+    assert!(!text.contains('\x1b'), "{text:?}");
+}
+
+#[test]
+fn json_mode_reports_a_missing_mode_value() {
+    let output = gib(&["--mode=json", "--mode"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(response["type"], "error");
+    assert!(
+        response["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--mode")
+    );
+}
+
+#[test]
+fn the_first_mode_presents_the_conflicting_mode_error() {
+    let output = gib(&["--mode=interactive", "--mode=json"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.starts_with("error:"), "{text:?}");
+    assert!(text.contains("cannot be used multiple times"), "{text:?}");
+}
+
+#[test]
+fn mode_selection_stops_at_the_end_of_options_marker() {
+    let output = gib(&["--", "--mode=json"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.starts_with("error:"), "{text:?}");
+    assert!(text.contains("--mode=json"), "{text:?}");
+}
+
+fn gib(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gib"))
+        .env("NO_COLOR", "1")
+        .args(args)
+        .output()
+        .unwrap()
+}
