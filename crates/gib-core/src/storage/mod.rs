@@ -82,6 +82,14 @@ pub(crate) trait StorageBackend: Send + Sync {
         false
     }
 
+    /// Verifies the atomic commit primitive before any repository data is written.
+    async fn verify_snapshot_publication(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Snapshot publication is unavailable",
+        ))
+    }
+
     /// Reads one byte range from a sealed pack.
     async fn read_range(&self, _key: &str, _offset: u64, _length: usize) -> io::Result<Vec<u8>> {
         Err(io::Error::new(

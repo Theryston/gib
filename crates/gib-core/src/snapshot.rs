@@ -163,6 +163,10 @@ pub enum SnapshotError {
         source: io::Error,
     },
     UnsupportedStorage(String),
+    UnverifiedPublication {
+        location: String,
+        source: io::Error,
+    },
     OverlappingRoots {
         source: PathBuf,
         repository: PathBuf,
@@ -191,6 +195,7 @@ impl SnapshotError {
             Self::InvalidAuthor(_) => "invalid_backup_author",
             Self::Io { .. } => "snapshot_io_error",
             Self::UnsupportedStorage(_) => "unsupported_snapshot_storage",
+            Self::UnverifiedPublication { .. } => "storage_publication_unverified",
             Self::OverlappingRoots { .. } => "overlapping_backup_roots",
             Self::UnsupportedSourceEntry(_) => "unsupported_source_entry",
             Self::InvalidRelativePath(_) => "invalid_snapshot_path",
@@ -211,6 +216,10 @@ impl fmt::Display for SnapshotError {
             Self::UnsupportedStorage(location) => write!(
                 formatter,
                 "Snapshot operations are unavailable for storage at {location}"
+            ),
+            Self::UnverifiedPublication { location, source } => write!(
+                formatter,
+                "Could not verify storage for snapshot publication at {location}: {source}"
             ),
             Self::OverlappingRoots { source, repository } => write!(
                 formatter,
@@ -245,7 +254,7 @@ impl std::error::Error for SnapshotError {
         match self {
             Self::Repository(error) => Some(error),
             Self::InvalidAuthor(error) => Some(error),
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::UnverifiedPublication { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -257,7 +266,7 @@ impl From<RepositoryError> for SnapshotError {
     }
 }
 
-/// Reads and publishes a complete snapshot from a source directory on Local storage.
+/// Reads and publishes a complete snapshot from a source directory.
 pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotError> {
     let start = Instant::now();
     let BackupRequest {
@@ -273,6 +282,14 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
     }
     check_storage(&storage)?;
     let source = source::resolve_root(&storage, &source)?;
+    storage
+        .backend
+        .verify_snapshot_publication()
+        .await
+        .map_err(|source| SnapshotError::UnverifiedPublication {
+            location: storage.location().to_owned(),
+            source,
+        })?;
     let repository = Repository::init(storage.clone()).await?;
     let previous = publication::current_generation(&storage, repository.id()).await?;
     let captured = tokio::task::spawn_blocking(move || {

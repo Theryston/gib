@@ -22,6 +22,8 @@ password = "your-app-password"
 
 For `type = "local"`, use an absolute `path`. For `type = "s3"`, provide `region`, `bucket`, `access_key` and `secret_key`, plus an optional `endpoint` for S3-compatible services. Remote credentials are stored as plain text. On Unix, ensure your user owns the file and run `chmod 600 ~/.gib/config.toml` before adding credentials by hand.
 
+S3 backup verifies conditional object creation and byte-range reads using disposable objects under `.gib-probes/` before writing the repository. Give backup credentials read and write access to that prefix. Gib attempts to delete each probe after the check. A bucket policy can grant deletion only for this prefix, or a lifecycle rule can expire leftover probes.
+
 ## Development
 
 Use stable Rust with Cargo and run from the workspace root.
@@ -29,6 +31,12 @@ Use stable Rust with Cargo and run from the workspace root.
 ```sh
 cargo run -p gib-cli -- --help
 cargo test --workspace
+```
+
+The S3 CLI integration suite includes an opt-in test against a real provider. Start a disposable S3-compatible provider on IPv4 loopback using region `us-east-1` and test credentials `fixture-access-key` and `fixture-secret-key`. Create an empty `gib-backups` bucket. Set `GIB_TEST_S3_ADDR` to the provider's address and port.
+
+```sh
+cargo test -p gib-cli --test s3_registration backs_up_and_reopens_snapshots_on_a_real_s3_endpoint -- --ignored
 ```
 
 Repository initialization belongs to the core. The backup flow will call `Repository::init` with the selected destination storage to open or create a repository. The metadata format is versioned independently of the Cargo packages.
