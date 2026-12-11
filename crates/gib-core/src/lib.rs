@@ -4,8 +4,10 @@
 //! [`Repository`]. Each repository has a persistent ID available to callers
 //! without inspecting its metadata format.
 
+mod author;
 mod repository;
 mod storage;
 
+pub use author::{AuthorError, validate_author};
 pub use repository::{Repository, RepositoryError, RepositoryId};
 pub use storage::Storage;
