@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use email_address::{EmailAddress, Options};
 
@@ -30,7 +31,8 @@ impl std::error::Error for AuthorError {}
 ///
 /// Returns the input with surrounding whitespace removed. The display name,
 /// address and whitespace inside that boundary retain their original spelling.
-/// The address must have a domain with at least two dot-separated labels.
+/// The address must have a domain with at least two dot-separated labels or
+/// a bracketed IPv4 or IPv6 address literal.
 ///
 /// # Errors
 ///
@@ -55,18 +57,56 @@ pub fn validate_author(input: &str) -> Result<&str, AuthorError> {
 
     let options = Options {
         allow_display_text: false,
-        allow_domain_literal: false,
+        allow_domain_literal: true,
         minimum_sub_domains: 2,
         ..Options::default()
     };
     let email =
         EmailAddress::parse_with_options(address, options).map_err(|_| AuthorError::Email)?;
-    if !email
-        .domain()
-        .chars()
-        .all(|character| character.is_alphanumeric() || matches!(character, '-' | '.'))
+    let domain = email.domain();
+    let valid_domain = match domain
+        .strip_prefix('[')
+        .and_then(|part| part.strip_suffix(']'))
     {
+        Some(literal) => is_address_literal(literal),
+        None => domain
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '.')),
+    };
+    if !valid_domain {
         return Err(AuthorError::Email);
     }
     Ok(author)
+}
+
+fn is_address_literal(literal: &str) -> bool {
+    let Some((tag, address)) = literal.split_once(':') else {
+        return parse_ipv4_literal(literal).is_some();
+    };
+    if !tag.eq_ignore_ascii_case("IPv6") {
+        return false;
+    }
+    if address.contains('.') {
+        // Normalize the embedded IPv4 part for Rust's IPv6 parser.
+        let Some((prefix, suffix)) = address.rsplit_once(':') else {
+            return false;
+        };
+        return parse_ipv4_literal(suffix)
+            .is_some_and(|ipv4| format!("{prefix}:{ipv4}").parse::<Ipv6Addr>().is_ok());
+    }
+    address.parse::<Ipv6Addr>().is_ok()
+}
+
+fn parse_ipv4_literal(address: &str) -> Option<Ipv4Addr> {
+    // SMTP allows up to three decimal digits per octet, including leading zeros.
+    let mut parts = address.split('.');
+    let mut octets = [0; 4];
+    for octet in &mut octets {
+        let digits = parts.next()?;
+        if digits.len() > 3 || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        *octet = digits.parse().ok()?;
+    }
+    parts.next().is_none().then(|| Ipv4Addr::from(octets))
 }

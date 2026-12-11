@@ -92,6 +92,32 @@ fn an_invalid_explicit_argument_fails_even_when_a_terminal_is_available() {
     assert!(!home.path().join(".gib").exists());
 }
 
+#[test]
+fn nonterminal_stdin_disables_color_when_output_is_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    for (argument, exit_code, text) in [("--help", 0, "Usage:"), ("--unknown", 2, "error:")] {
+        let mut terminal = Terminal::spawn_with(home.path(), &[argument], |command| {
+            command
+                .stdin(Stdio::null())
+                .env_remove("NO_COLOR")
+                .env("CLICOLOR_FORCE", "1");
+        });
+
+        assert_eq!(
+            terminal.finish().code(),
+            Some(exit_code),
+            "{}",
+            terminal.output()
+        );
+        assert!(terminal.output().contains(text), "{:?}", terminal.output());
+        assert!(
+            !terminal.output().contains('\x1b'),
+            "{:?}",
+            terminal.output()
+        );
+    }
+}
+
 struct Terminal {
     child: Child,
     master: File,
@@ -101,6 +127,10 @@ struct Terminal {
 
 impl Terminal {
     fn spawn(home: &Path, arguments: &[&str]) -> Self {
+        Self::spawn_with(home, arguments, |_| {})
+    }
+
+    fn spawn_with(home: &Path, arguments: &[&str], configure: impl FnOnce(&mut Command)) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
@@ -124,7 +154,8 @@ impl Terminal {
             },
         )
         .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_gib"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gib"));
+        command
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("TERM", "xterm")
@@ -132,9 +163,9 @@ impl Terminal {
             .args(arguments)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave))
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::from(slave));
+        configure(&mut command);
+        let child = command.spawn().unwrap();
         Self {
             child,
             master: File::from(master),

@@ -19,6 +19,24 @@ fn json_help_is_a_single_object_on_stdout() {
 }
 
 #[test]
+fn help_subcommand_accepts_json_mode_after_help() {
+    for arguments in [
+        ["help", "config", "--mode=json"].as_slice(),
+        ["help", "--mode", "json", "config"].as_slice(),
+    ] {
+        let output = gib(arguments);
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["type"], "help");
+        let text = response["data"]["text"].as_str().unwrap();
+        assert!(text.contains("Usage: gib config"), "{text:?}");
+        assert!(text.contains("--author"), "{text:?}");
+    }
+}
+
+#[test]
 fn json_version_is_a_single_object_on_stdout() {
     let output = gib(&["--version", "--mode=json"]);
 
@@ -86,6 +104,24 @@ fn json_mode_reports_a_missing_mode_value() {
     assert_eq!(response["type"], "error");
     let message = response["data"]["message"].as_str().unwrap();
     assert!(message.contains("a value is required"), "{message:?}");
+}
+
+#[test]
+fn the_first_valid_mode_presents_errors_for_invalid_mode_declarations() {
+    for arguments in [
+        ["--mode", "--mode", "json", "whoami"],
+        ["--mode=unknown", "--mode", "json", "whoami"],
+    ] {
+        let output = gib(&arguments);
+
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(response["type"], "error");
+        assert_eq!(response["data"]["code"], "cli_error");
+        let message = response["data"]["message"].as_str().unwrap();
+        assert!(message.contains("--mode"), "{message:?}");
+    }
 }
 
 #[test]

@@ -8,14 +8,18 @@ use gib_core::validate_author;
 use crate::mode::Mode;
 use crate::preferences::{Preferences, PreferencesError};
 
+const CONFIG: &str = "config";
+const AUTHOR: &str = "author";
+const AUTHOR_VALUE_NAME: &str = "AUTHOR";
+
 pub(crate) fn config_command() -> Command {
-    Command::new("config")
+    Command::new(CONFIG)
         .about("Set your author preference")
         .arg(
-            Arg::new("author")
-                .long("author")
+            Arg::new(AUTHOR)
+                .long(AUTHOR)
                 .short('a')
-                .value_name("AUTHOR")
+                .value_name(AUTHOR_VALUE_NAME)
                 .help("Author in the form Name <email>"),
         )
 }
@@ -30,11 +34,11 @@ pub(crate) fn run(
     matches: &ArgMatches,
 ) -> Result<CommandOutput, CommandError> {
     match name {
-        "config" => {
+        CONFIG => {
             let author = mode.resolve_text(
-                matches.get_one::<String>("author").map(String::as_str),
-                "config",
-                "--author <AUTHOR>",
+                matches.get_one::<String>(AUTHOR).map(String::as_str),
+                CONFIG,
+                &format!("--{AUTHOR} <{AUTHOR_VALUE_NAME}>"),
                 "Author (Name <email>)",
                 |input| validate_author(input).map(str::to_owned),
             )?;

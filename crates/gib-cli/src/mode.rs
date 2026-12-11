@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::ops::Range;
 use std::process::ExitCode;
 
 use clap::builder::PossibleValuesParser;
@@ -22,6 +23,12 @@ pub(crate) enum Mode {
     Json,
 }
 
+pub(crate) struct ModeSelection {
+    pub mode: Mode,
+    pub repeated: bool,
+    pub argument: Option<Range<usize>>,
+}
+
 impl Mode {
     pub(crate) fn argument() -> Arg {
         Arg::new("mode")
@@ -31,35 +38,38 @@ impl Mode {
             .help("Select the CLI output mode (default: interactive)")
     }
 
-    pub(crate) fn from_args(args: &[OsString]) -> (Self, bool) {
+    pub(crate) fn from_args(args: &[OsString]) -> ModeSelection {
         // Clap can exit early or accept repeated global arguments in different commands.
-        let mut selected = None;
+        let mut selection = ModeSelection {
+            mode: Self::Interactive,
+            repeated: false,
+            argument: None,
+        };
+        let mut declarations = 0;
         for (index, arg) in args.iter().enumerate().skip(1) {
-            let value = match arg.to_str() {
+            let (value, width) = match arg.to_str() {
                 Some("--") => break,
-                Some("--mode") => args.get(index + 1).and_then(|value| value.to_str()),
+                Some("--mode") => (args.get(index + 1).and_then(|value| value.to_str()), 2),
                 Some(arg) => {
                     let Some(value) = arg.strip_prefix("--mode=") else {
                         continue;
                     };
-                    Some(value)
+                    (Some(value), 1)
                 }
                 None => continue,
             };
-            if let Some(mode) = selected {
-                return (mode, true);
+            declarations += 1;
+            if selection.argument.is_none() {
+                selection.mode = match value {
+                    Some(INTERACTIVE) => Self::Interactive,
+                    Some(JSON) => Self::Json,
+                    _ => continue,
+                };
+                selection.argument = Some(index..index + width);
             }
-            selected = Some(Self::from_value(value));
         }
-        (selected.unwrap_or(Self::Interactive), false)
-    }
-
-    fn from_value(value: Option<&str>) -> Self {
-        if value == Some(JSON) {
-            Self::Json
-        } else {
-            Self::Interactive
-        }
+        selection.repeated = declarations > 1;
+        selection
     }
 
     pub(crate) fn present_parser_result(self, diagnostic: Error) -> ExitCode {
@@ -157,7 +167,9 @@ impl Mode {
                 let _ = writeln!(
                     stdout,
                     "{}",
-                    author.as_deref().unwrap_or("Author is unset.")
+                    author
+                        .as_deref()
+                        .unwrap_or("Author is unset. Run `gib config --author` to set it.")
                 );
             }
             (Self::Json, CommandOutput::AuthorSaved { author, path }) => write_json(

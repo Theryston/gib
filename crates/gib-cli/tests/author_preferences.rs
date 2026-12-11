@@ -142,6 +142,7 @@ fn a_valid_config_without_an_author_reports_an_unset_preference() {
     assert!(output.stderr.is_empty(), "{output:?}");
     let message = String::from_utf8(output.stdout).unwrap();
     assert!(message.contains("unset"), "{message:?}");
+    assert!(message.contains("gib config --author"), "{message:?}");
 }
 
 #[test]
@@ -289,23 +290,30 @@ fn error_message(output: Output, code: &str) -> String {
 
 #[test]
 fn whoami_migrates_an_author_written_by_gib_0_0_47() {
-    let home = tempfile::tempdir().unwrap();
-    // Produced by 0.0.47 with gib config --author 'Legacy Writer <legacy@example.com>'.
-    let legacy = include_bytes!("fixtures/v0.0.47-custom.msgpack");
-    let legacy_path = write_legacy_config(home.path(), legacy);
-    let toml_path = home.path().join(".gib/config.toml");
+    // Both fixtures were produced by 0.0.47 with gib config --author.
+    for (legacy, author) in [
+        (
+            include_bytes!("fixtures/v0.0.47-custom.msgpack").as_slice(),
+            "Legacy Writer <legacy@example.com>",
+        ),
+        (
+            include_bytes!("fixtures/v0.0.47-address-literal.msgpack").as_slice(),
+            "Local Author <help@[192.0.2.1]>",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let legacy_path = write_legacy_config(home.path(), legacy);
+        let toml_path = home.path().join(".gib/config.toml");
 
-    let output = gib(home.path(), home.path())
-        .args(["whoami", "--mode=json"])
-        .output()
-        .unwrap();
+        let output = gib(home.path(), home.path())
+            .args(["whoami", "--mode=json"])
+            .output()
+            .unwrap();
 
-    assert_eq!(
-        success_data(output),
-        json!({ "author": "Legacy Writer <legacy@example.com>" })
-    );
-    assert!(toml_path.is_file());
-    assert_eq!(std::fs::read(legacy_path).unwrap(), legacy);
+        assert_eq!(success_data(output), json!({ "author": author }));
+        assert!(toml_path.is_file());
+        assert_eq!(std::fs::read(legacy_path).unwrap(), legacy);
+    }
 }
 
 fn write_legacy_config(home: &Path, contents: &[u8]) -> std::path::PathBuf {
