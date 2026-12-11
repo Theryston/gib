@@ -215,6 +215,11 @@ impl Mode {
     }
 
     fn present_output(self, output: CommandOutput) {
+        if let CommandOutput::SnapshotCommitted(outcome) = &output {
+            for warning in &outcome.warnings {
+                self.present_backup_warning(warning);
+            }
+        }
         let mut stdout = io::stdout().lock();
         match (self, output) {
             (_, CommandOutput::TuiClosed) => {}
@@ -247,6 +252,8 @@ impl Mode {
                     "snapshot_id": outcome.snapshot_id,
                     "file_count": outcome.file_count,
                     "logical_bytes": outcome.logical_bytes,
+                    "source_bytes_read": outcome.source_bytes_read,
+                    "reused_logical_bytes": outcome.reused_logical_bytes,
                     "elapsed_ms": outcome.elapsed.as_millis(),
                 }),
             ),
@@ -314,6 +321,27 @@ impl Mode {
             (Self::Json, CommandOutput::StorageRemoved { name }) => {
                 write_json(stdout, "output", json!({ "name": name, "removed": true }));
             }
+        }
+    }
+
+    fn present_backup_warning(self, warning: &gib_core::BackupWarning) {
+        let gib_core::BackupWarning::UnsupportedEntry { path, entry_type } = warning else {
+            return;
+        };
+        let message = format!("Skipped unsupported {entry_type} {}", path.display());
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                let _ = writeln!(stderr, "warning: {message}");
+            }
+            Self::Json => write_json(
+                stderr,
+                "warning",
+                json!({
+                    "code": "unsupported_source_entry", "message": message,
+                    "path": path.to_string_lossy(), "entry_type": entry_type,
+                }),
+            ),
         }
     }
 

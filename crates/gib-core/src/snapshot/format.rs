@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::native::{EntryMetadata, NativeString};
 use super::{SnapshotError, SnapshotId};
 use crate::Storage;
 use crate::storage::CreateOutcome;
@@ -55,7 +56,7 @@ impl From<Digest> for String {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct RelativePath(Vec<String>);
+pub(super) struct RelativePath(Vec<NativeString>);
 
 impl RelativePath {
     pub(super) fn from_path(path: &Path) -> Result<Self, SnapshotError> {
@@ -63,7 +64,7 @@ impl RelativePath {
         let parts = path
             .components()
             .map(|component| match component {
-                Component::Normal(name) => name.to_str().map(str::to_owned).ok_or_else(invalid),
+                Component::Normal(name) => Ok(NativeString::from_os(name)),
                 _ => Err(invalid()),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -83,10 +84,11 @@ impl RelativePath {
             return Err(SnapshotError::Integrity("empty tree entry path".to_owned()));
         }
         for name in &self.0 {
-            let mut components = Path::new(name).components();
-            if !matches!(components.next(), Some(Component::Normal(part)) if part == name.as_str())
+            let name = name.to_os()?;
+            let mut components = Path::new(&name).components();
+            if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
                 || components.next().is_some()
-                || name.contains('\0')
+                || name.as_encoded_bytes().contains(&0)
             {
                 return Err(SnapshotError::Integrity(format!(
                     "unsafe tree entry component {name:?}"
@@ -107,6 +109,8 @@ pub(super) struct Tree {
 pub(super) struct TreeEntry {
     pub path: RelativePath,
     pub kind: EntryKind,
+    #[serde(default, skip_serializing_if = "EntryMetadata::is_empty")]
+    pub metadata: EntryMetadata,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +121,11 @@ pub(super) enum EntryKind {
         content: Digest,
         length: u64,
         chunks: Vec<Digest>,
+    },
+    Symlink {
+        target: NativeString,
+        #[serde(default)]
+        directory: bool,
     },
 }
 

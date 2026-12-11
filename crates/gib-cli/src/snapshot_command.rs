@@ -40,6 +40,12 @@ pub(crate) fn backup_command() -> Command {
                 .help("Use this project configuration file"),
         )
         .arg(
+            Arg::new("no-cache")
+                .long("no-cache")
+                .action(ArgAction::SetTrue)
+                .help("Read source files again and deduplicate their contents in the repository"),
+        )
+        .arg(
             Arg::new("no-config")
                 .long("no-config")
                 .action(ArgAction::SetTrue)
@@ -165,6 +171,9 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     let mut request = BackupRequest::new(storage, selection.source)
         .with_exclusions(selection.exclusions)
         .with_registered_storages(&registrations);
+    if args.get_flag("no-cache") {
+        request = request.without_cache();
+    }
     match preferences.author() {
         Ok(Some(author)) => request = request.with_author(author),
         Ok(None) | Err(PreferencesError::Missing(_)) => {}

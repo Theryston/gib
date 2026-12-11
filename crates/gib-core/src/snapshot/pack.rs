@@ -28,6 +28,9 @@ impl PackBuilder {
     }
 
     pub(super) async fn seal(self, storage: &Storage) -> Result<Locator, SnapshotError> {
+        if self.ranges.is_empty() {
+            return Ok(Locator::new());
+        }
         let pack = format::put_bytes(storage, format::PACK, &self.bytes).await?;
         Ok(self
             .ranges
@@ -58,10 +61,7 @@ pub(super) async fn read_record(
     let length = usize::try_from(record.length).map_err(|_| {
         SnapshotError::Integrity(format!("chunk {digest} exceeds the supported record size"))
     })?;
-    if record.offset < MAGIC.len() as u64
-        || length == 0
-        || record.offset.checked_add(record.length).is_none()
-    {
+    if !valid_reference(record) {
         return Err(SnapshotError::Integrity(format!(
             "invalid pack range for chunk {digest}"
         )));
@@ -81,4 +81,11 @@ pub(super) async fn read_record(
         )));
     }
     Ok(decoded)
+}
+
+pub(super) fn valid_reference(record: &Record) -> bool {
+    record.offset >= MAGIC.len() as u64
+        && record.length > 0
+        && usize::try_from(record.length).is_ok()
+        && record.offset.checked_add(record.length).is_some()
 }
