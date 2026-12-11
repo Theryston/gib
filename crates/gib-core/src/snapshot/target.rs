@@ -210,6 +210,9 @@ impl RestorePlan {
         }
 
         let mut packs = PackCache::new(pack::MAX_PACK_LENGTH);
+        // A verified replacement updates the old inode's change time and link
+        // count. Reviewed siblings may use exactly that observed transition.
+        let mut unlinked: BTreeMap<_, (Fingerprint, Fingerprint)> = BTreeMap::new();
         for file in self.files {
             if !matches!(
                 self.observed[&file.path],
@@ -224,15 +227,25 @@ impl RestorePlan {
                 );
                 continue;
             }
-            match install(storage, locator, &destination, &file, &mut packs).await {
-                Ok((changed, time_warning)) => {
-                    if changed {
+            let reviewed = file.existing.as_ref().map(|existing| existing.fingerprint);
+            let expected = reviewed.map(|original| {
+                unlinked
+                    .get(&original.id())
+                    .filter(|(before, _)| *before == original)
+                    .map_or(original, |(_, after)| *after)
+            });
+            match install(storage, locator, &destination, &file, expected, &mut packs).await {
+                Ok(installed) => {
+                    if let (Some(original), Some(after)) = (reviewed, installed.unlinked) {
+                        unlinked.insert(original.id(), (original, after));
+                    }
+                    if installed.changed {
                         outcome.file_count += 1;
                         outcome.logical_bytes += file.length;
                     }
                     outcome.warn(&file.path, file.projection.permissions_warning);
-                    outcome.warn(&file.path, time_warning);
-                    outcome.complete(file.path, changed);
+                    outcome.warn(&file.path, installed.warning);
+                    outcome.complete(file.path, installed.changed);
                 }
                 Err(error) => outcome.failure(file.path, error),
             }
@@ -508,17 +521,24 @@ fn location(path: &Path) -> (&Path, &OsStr) {
     )
 }
 
+#[derive(Default)]
+struct InstalledFile {
+    changed: bool,
+    warning: Option<RestoreWarningKind>,
+    unlinked: Option<Fingerprint>,
+}
+
 async fn install(
     storage: &Storage,
     locator: &mut locator::Reader<'_>,
     destination: &Destination<'_>,
     file: &FilePlan,
+    expected: Option<Fingerprint>,
     packs: &mut PackCache,
-) -> Result<(bool, Option<RestoreWarningKind>), SnapshotError> {
+) -> Result<InstalledFile, SnapshotError> {
     let absolute = destination.path.join(&file.path);
     let (parent, name) = location(&file.path);
     let directory = at(&absolute, destination.open(parent))?;
-    let expected = file.existing.as_ref().map(|state| state.fingerprint);
     let validate = || {
         at(
             &absolute,
@@ -535,20 +555,28 @@ async fn install(
         .as_ref()
         .is_some_and(|state| state.same_bytes && state.same_metadata)
     {
-        return Ok((false, None));
+        return Ok(InstalledFile::default());
     }
 
     let temporary = at(&absolute, Temporary::new(&directory))?;
-    if let Some(existing) = &file.existing
-        && existing.same_bytes
-    {
-        let mut local = at(&absolute, directory.open_file(name))?;
-        if at(&absolute, fingerprint(&local))? != existing.fingerprint
-            || !at(
-                &absolute,
-                stream_is_verified(&mut local, temporary.file(), file),
-            )?
-            || at(&absolute, fingerprint(&local))? != existing.fingerprint
+    let same_bytes = file
+        .existing
+        .as_ref()
+        .is_some_and(|existing| existing.same_bytes);
+    let mut replaced = None;
+    if same_bytes || expected.is_some_and(Fingerprint::has_other_links) {
+        let local = at(&absolute, directory.open_file(name))?;
+        if Some(at(&absolute, fingerprint(&local))?) != expected {
+            return Err(SnapshotError::io(&absolute, fs::changed()));
+        }
+        replaced = Some(local);
+    }
+    if same_bytes {
+        let local = replaced.as_mut().expect("opened existing file");
+        if !at(
+            &absolute,
+            stream_is_verified(&mut *local, temporary.file(), file),
+        )? || Some(at(&absolute, fingerprint(local))?) != expected
         {
             return Err(SnapshotError::io(&absolute, fs::changed()));
         }
@@ -582,7 +610,17 @@ async fn install(
         directory.verify_location(destination.path, parent),
     )?;
     at(&absolute, temporary.install(name, expected))?;
-    Ok((true, warning))
+    let unlinked = expected
+        .filter(|before| before.has_other_links())
+        .and_then(|before| {
+            let after = fingerprint(replaced.as_ref()?).ok()?;
+            before.matches_after_unlink(after).then_some(after)
+        });
+    Ok(InstalledFile {
+        changed: true,
+        warning,
+        unlinked,
+    })
 }
 
 fn stream_is_verified(
