@@ -867,6 +867,28 @@ fn unchanged_backups_publish_fresh_snapshots_without_source_payload_reads() {
 
 #[cfg(unix)]
 #[test]
+fn unchanged_backup_checkpoint_uploads_stay_small_for_a_wide_source() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    fs::create_dir(root.join("source")).unwrap();
+    for index in 0..400 {
+        fs::write(root.join(format!("source/item-{index:04}")), b"committed").unwrap();
+    }
+    let first = fixture.backup();
+    let unchanged = fixture.backup();
+
+    assert_ne!(first["snapshot_id"], unchanged["snapshot_id"]);
+    assert_eq!(unchanged["source_bytes_read"], 0);
+    assert_eq!(unchanged["data_pack_bytes_uploaded"], 0);
+    let uploaded = unchanged["uploaded_bytes"].as_u64().unwrap();
+    assert!(
+        uploaded < 8 * 1024,
+        "unchanged backup uploaded {uploaded} bytes despite having no file work to checkpoint"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn unavailable_or_bypassed_cache_rereads_without_creating_another_pack() {
     let fixture = Fixture::new();
     let root = fixture.root();

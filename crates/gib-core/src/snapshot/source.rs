@@ -27,7 +27,7 @@ pub(super) struct Captured {
     pub reused_logical_bytes: u64,
     pub warnings: Vec<BackupWarning>,
     pub cache: Option<cache::Cache>,
-    pub fingerprints: BTreeMap<RelativePath, Fingerprint>,
+    pub checkpoint_fingerprints: BTreeMap<RelativePath, Fingerprint>,
 }
 
 pub(super) struct SourceRoot {
@@ -203,7 +203,7 @@ pub(super) fn capture(
         reused_logical_bytes: 0,
         warnings: Vec::new(),
         cache,
-        fingerprints: BTreeMap::new(),
+        checkpoint_fingerprints: BTreeMap::new(),
     };
     let mut entries = Vec::new();
     walk_directory(
@@ -236,6 +236,11 @@ struct Reuse {
     entries: BTreeMap<RelativePath, EntryKind>,
 }
 
+struct ReusedFile {
+    kind: EntryKind,
+    needs_checkpoint: bool,
+}
+
 struct ScanPolicy<'a> {
     scratch_path: PathBuf,
     exclusions: &'a BTreeSet<BackupExclusion>,
@@ -258,11 +263,14 @@ impl ScanPolicy<'_> {
             })
     }
 
-    fn cached_entry(&self, path: &RelativePath, fingerprint: Fingerprint) -> Option<EntryKind> {
+    fn cached_entry(&self, path: &RelativePath, fingerprint: Fingerprint) -> Option<ReusedFile> {
         if let Some(file) = self.pending_files.get(path)
             && file.fingerprint == fingerprint
         {
-            return Some(file.kind.clone());
+            return Some(ReusedFile {
+                kind: file.kind.clone(),
+                needs_checkpoint: true,
+            });
         }
         let reuse = self.reuse.as_ref()?;
         if !fingerprint.is_trustworthy() || reuse.fingerprints.get(path) != Some(&fingerprint) {
@@ -282,10 +290,15 @@ impl ScanPolicy<'_> {
         if *length != fingerprint.length || (*length == 0) != chunks.is_empty() {
             return None;
         }
-        Some(EntryKind::File {
-            content: *content,
-            length: *length,
-            chunks: chunks.clone(),
+        Some(ReusedFile {
+            kind: EntryKind::File {
+                content: *content,
+                length: *length,
+                chunks: chunks.clone(),
+            },
+            // The committed tree already owns these references. If source
+            // reuse is unavailable on continuation, the file can be rescanned.
+            needs_checkpoint: false,
         })
     }
 }
@@ -404,7 +417,7 @@ fn capture_entry(
                 )
             }
             Kind::Regular => {
-                let (kind, metadata) =
+                let (kind, metadata, needs_checkpoint) =
                     if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
                         let Some(file) = open_listed_file(parent, name, path, info)? else {
                             continue;
@@ -414,7 +427,7 @@ fn capture_entry(
                             continue;
                         }
                         captured.reused_logical_bytes += fingerprint.length;
-                        (cached, actual.fingerprint)
+                        (cached.kind, actual.fingerprint, cached.needs_checkpoint)
                     } else {
                         let Some((staged, actual)) = read_stable_file(
                             parent,
@@ -436,6 +449,7 @@ fn capture_entry(
                                 chunks,
                             },
                             actual,
+                            true,
                         )
                     };
                 captured.file_count += 1;
@@ -444,7 +458,11 @@ fn capture_entry(
                     if let Some(cache) = &mut captured.cache {
                         cache.entries.insert(path_in_tree.clone(), metadata);
                     }
-                    captured.fingerprints.insert(path_in_tree.clone(), metadata);
+                    if needs_checkpoint {
+                        captured
+                            .checkpoint_fingerprints
+                            .insert(path_in_tree.clone(), metadata);
+                    }
                 }
                 (kind, metadata.file_metadata(name))
             }
