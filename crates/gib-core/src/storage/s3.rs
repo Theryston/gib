@@ -525,7 +525,8 @@ impl S3Storage {
     }
 
     fn object_url(&self, key: &str) -> Url {
-        let key = percent_encode(key.as_bytes(), AWS_ENCODE);
+        const OBJECT_KEY_ENCODE: &percent_encoding::AsciiSet = &AWS_ENCODE.remove(b'/');
+        let key = percent_encode(key.as_bytes(), OBJECT_KEY_ENCODE);
         self.client.object_url(&format!("{}/{key}", self.child))
     }
 }

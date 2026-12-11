@@ -63,6 +63,20 @@ impl PackBuilder {
         source: impl Read,
         limit: u64,
     ) -> Result<StagedFile, SnapshotError> {
+        let start = self.length;
+        let result = self.read_file(path, source, limit);
+        if result.is_err() {
+            self.rewind(start)?;
+        }
+        result
+    }
+
+    fn read_file(
+        &mut self,
+        path: &Path,
+        source: impl Read,
+        limit: u64,
+    ) -> Result<StagedFile, SnapshotError> {
         // The scratch file is anonymous even when the source includes the
         // system temporary directory. Only one scan buffer and one chunk
         // coexist while reading a file.
@@ -144,14 +158,15 @@ impl PackBuilder {
     }
 
     pub(super) fn discard(&mut self, staged: StagedFile) -> Result<(), SnapshotError> {
+        self.rewind(staged.start)
+    }
+
+    fn rewind(&mut self, start: u64) -> Result<(), SnapshotError> {
         if let Some(scratch) = &mut self.scratch {
-            at(Path::new(SCRATCH), scratch.set_len(staged.start))?;
-            at(
-                Path::new(SCRATCH),
-                scratch.seek(SeekFrom::Start(staged.start)),
-            )?;
+            at(Path::new(SCRATCH), scratch.set_len(start))?;
+            at(Path::new(SCRATCH), scratch.seek(SeekFrom::Start(start)))?;
         }
-        self.length = staged.start;
+        self.length = start;
         Ok(())
     }
 

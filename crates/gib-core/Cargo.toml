@@ -31,6 +31,9 @@ toml_edit = "0.25"
 uuid = { version = "1", features = ["serde"] }
 zstd = { version = "0.13", default-features = false, features = ["experimental"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 hmac = "0.13"
 tokio = { workspace = true, features = ["macros"] }

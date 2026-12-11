@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::format::{self, ChangeRecord, Digest, Manifest, TreeChange};
 use super::source::Captured;
-use super::{BackupPhase, Progress, SnapshotError, SnapshotId, locator};
+use super::{BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId, locator};
 use crate::storage::CreateOutcome;
 use crate::{RepositoryId, Storage};
 
@@ -23,12 +23,16 @@ pub(super) struct Published {
     pub file_count: u64,
     pub logical_bytes: u64,
     pub transfer: super::pack::TransferStats,
+    pub source_bytes_read: u64,
+    pub reused_logical_bytes: u64,
+    pub warnings: Vec<BackupWarning>,
 }
 
 pub(super) async fn publish(
     storage: &Storage,
     repository_id: RepositoryId,
     previous: Option<Generation>,
+    before: Option<Manifest>,
     captured: Captured,
     provenance: super::Provenance,
     progress: &mut Progress<impl FnMut(super::BackupProgress)>,
@@ -39,10 +43,6 @@ pub(super) async fn publish(
         .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
     let id = SnapshotId(uuid::Builder::from_random_bytes(random).into_uuid());
 
-    let before = match &previous {
-        Some(previous) => Some(load_snapshot(storage, previous).await?),
-        None => None,
-    };
     let index =
         locator::Reader::open(storage, before.as_ref().map(|manifest| manifest.locator)).await?;
     let (additions, mut transfer) = captured
@@ -52,13 +52,18 @@ pub(super) async fn publish(
         })
         .await?;
     progress.phase(BackupPhase::Publishing);
-    let tree = format::write_object(
-        storage,
-        format::TREE,
-        &captured.tree,
-        &mut transfer.uploaded_bytes,
-    )
-    .await?;
+    let tree_bytes = format::encode(&captured.tree)?;
+    let tree = Digest::of(&tree_bytes);
+    if before.as_ref().is_none_or(|manifest| manifest.tree != tree) {
+        format::write_bytes(
+            storage,
+            format::TREE,
+            tree,
+            &tree_bytes,
+            &mut transfer.uploaded_bytes,
+        )
+        .await?;
+    }
     let locator = index
         .extend(additions, &mut transfer.uploaded_bytes)
         .await?;
@@ -122,11 +127,17 @@ pub(super) async fn publish(
     {
         CreateOutcome::Created => {
             transfer.uploaded_bytes += sealed.len() as u64;
+            if let Some(cache) = captured.cache {
+                let _ = tokio::task::spawn_blocking(move || cache.save(id)).await;
+            }
             Ok(Published {
                 id,
                 file_count: captured.file_count,
                 logical_bytes: captured.logical_bytes,
                 transfer,
+                source_bytes_read: captured.source_bytes_read,
+                reused_logical_bytes: captured.reused_logical_bytes,
+                warnings: captured.warnings,
             })
         }
         CreateOutcome::AlreadyExists => Err(SnapshotError::PublicationConflict),
@@ -236,7 +247,7 @@ async fn load_generation(
     Ok(generation)
 }
 
-async fn load_snapshot(
+pub(super) async fn load_snapshot(
     storage: &Storage,
     generation: &Generation,
 ) -> Result<Manifest, SnapshotError> {

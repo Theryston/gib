@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::native::{EntryMetadata, NativeString};
 use super::{BackupOperationId, SnapshotError, SnapshotId};
 use crate::Storage;
 use crate::storage::CreateOutcome;
@@ -60,7 +61,7 @@ impl From<Digest> for String {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct RelativePath(Vec<String>);
+pub(super) struct RelativePath(Vec<NativeString>);
 
 impl RelativePath {
     pub(super) fn from_path(path: &Path) -> Result<Self, SnapshotError> {
@@ -68,7 +69,7 @@ impl RelativePath {
         let parts = path
             .components()
             .map(|component| match component {
-                Component::Normal(name) => name.to_str().map(str::to_owned).ok_or_else(invalid),
+                Component::Normal(name) => Ok(NativeString::from_os(name)),
                 _ => Err(invalid()),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -88,10 +89,11 @@ impl RelativePath {
             return Err(SnapshotError::Integrity("empty tree entry path".to_owned()));
         }
         for name in &self.0 {
-            let mut components = Path::new(name).components();
-            if !matches!(components.next(), Some(Component::Normal(part)) if part == name.as_str())
+            let name = name.to_os()?;
+            let mut components = Path::new(&name).components();
+            if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
                 || components.next().is_some()
-                || name.contains('\0')
+                || name.as_encoded_bytes().contains(&0)
             {
                 return Err(SnapshotError::Integrity(format!(
                     "unsafe tree entry component {name:?}"
@@ -112,6 +114,8 @@ pub(super) struct Tree {
 pub(super) struct TreeEntry {
     pub path: RelativePath,
     pub kind: EntryKind,
+    #[serde(default, skip_serializing_if = "EntryMetadata::is_empty")]
+    pub metadata: EntryMetadata,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,6 +126,11 @@ pub(super) enum EntryKind {
         content: Digest,
         length: u64,
         chunks: Vec<Digest>,
+    },
+    Symlink {
+        target: NativeString,
+        #[serde(default)]
+        directory: bool,
     },
 }
 
@@ -205,10 +214,21 @@ pub(super) async fn write_object<T: Serialize>(
 ) -> Result<Digest, SnapshotError> {
     let bytes = encode(value)?;
     let digest = Digest::of(&bytes);
+    write_bytes(storage, kind, digest, &bytes, uploaded).await?;
+    Ok(digest)
+}
+
+pub(super) async fn write_bytes(
+    storage: &Storage,
+    kind: &str,
+    digest: Digest,
+    bytes: &[u8],
+    uploaded: &mut u64,
+) -> Result<(), SnapshotError> {
     let key = object_key(kind, digest);
     let outcome = storage
         .backend
-        .create_if_absent(&key, &bytes)
+        .create_if_absent(&key, bytes)
         .await
         .map_err(|error| storage_error(storage, &key, error))?;
     if outcome == CreateOutcome::Created {
@@ -219,13 +239,13 @@ pub(super) async fn write_object<T: Serialize>(
             .read_prefix(&key, bytes.len().saturating_add(1))
             .await
             .map_err(|error| storage_error(storage, &key, error))?;
-        if existing.as_deref() != Some(bytes.as_slice()) {
+        if existing.as_deref() != Some(bytes) {
             return Err(SnapshotError::Integrity(format!(
                 "stored {key} does not match the sealed object"
             )));
         }
     }
-    Ok(digest)
+    Ok(())
 }
 
 pub(super) async fn verify_file(

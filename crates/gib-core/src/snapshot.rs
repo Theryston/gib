@@ -1,6 +1,7 @@
 mod codec;
 mod format;
 mod locator;
+mod native;
 mod pack;
 mod publication;
 mod source;
@@ -121,6 +122,8 @@ pub struct BackupRequest {
     author: Option<String>,
     message: Option<String>,
     tuning: BackupTuning,
+    reuse_cache: bool,
+    cache_directory: Option<PathBuf>,
 }
 
 impl BackupRequest {
@@ -134,7 +137,25 @@ impl BackupRequest {
             author: None,
             message: None,
             tuning: BackupTuning::default(),
+            reuse_cache: true,
+            cache_directory: std::env::home_dir()
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".gib/source-cache")),
         }
+    }
+
+    /// Selects a directory dedicated to disposable source-cache state.
+    ///
+    /// Gib omits this directory when it is beneath the source root.
+    pub fn with_source_cache_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.cache_directory = Some(directory.into());
+        self
+    }
+
+    /// Reads all eligible source payloads, while retaining repository deduplication.
+    pub fn without_cache(mut self) -> Self {
+        self.reuse_cache = false;
+        self
     }
 
     /// Selects chunking, compression and resource limits for this backup.
@@ -195,7 +216,47 @@ pub struct BackupOutcome {
     pub peak_reserved_bytes: usize,
     /// Peak number of concurrent work reservations for transformations.
     pub peak_processing_workers: usize,
+    /// Bytes read from source file payloads, including reads retried after a change.
+    pub source_bytes_read: u64,
+    /// Logical bytes reused from validated source-cache entries.
+    pub reused_logical_bytes: u64,
+    pub warnings: Vec<BackupWarning>,
     pub elapsed: Duration,
+}
+
+/// An eligible source entry the backup could not represent.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BackupWarning {
+    UnsupportedEntry {
+        path: PathBuf,
+        entry_type: UnsupportedSourceType,
+    },
+}
+
+/// The type of an unsupported special source entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UnsupportedSourceType {
+    Fifo,
+    Socket,
+    CharacterDevice,
+    BlockDevice,
+    Other,
+}
+
+impl fmt::Display for UnsupportedSourceType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Fifo => "FIFO",
+            Self::Socket => "socket",
+            Self::CharacterDevice => "character device",
+            Self::BlockDevice => "block device",
+            Self::Other => "special entry",
+        };
+        formatter.write_str(name)
+    }
 }
 
 /// An explicit snapshot reference, target, and optional path selection.
@@ -375,6 +436,8 @@ pub async fn backup_with_progress(
         author,
         message,
         tuning,
+        reuse_cache,
+        cache_directory,
     } = request;
     let limits = tuning.limits().map_err(SnapshotError::InvalidTuning)?;
     if let Some(author) = &author {
@@ -408,9 +471,32 @@ pub async fn backup_with_progress(
         })?;
     let repository = Repository::init(storage.clone()).await?;
     let previous = publication::current_generation(&storage, repository.id()).await?;
+    let previous_snapshot = match &previous {
+        Some(generation) => Some(publication::load_snapshot(&storage, generation).await?),
+        None => None,
+    };
+    let predecessor = match &previous_snapshot {
+        Some(manifest) if reuse_cache && cache_directory.is_some() => Some((
+            manifest.id,
+            format::load_object(&storage, format::TREE, manifest.tree).await?,
+        )),
+        _ => None,
+    };
+    let repository_id = repository.id();
     progress.phase(BackupPhase::Scanning);
     let captured = tokio::task::spawn_blocking(move || {
-        source::capture(&source, &exclusions, &registered_local_roots, limits)
+        source::capture(
+            &source,
+            source::ScanOptions {
+                exclusions: &exclusions,
+                local_storage_roots: &registered_local_roots,
+                cache_directory: cache_directory.as_deref(),
+                reuse_cache,
+                repository_id,
+                predecessor,
+                limits,
+            },
+        )
     })
     .await
     .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
@@ -421,6 +507,7 @@ pub async fn backup_with_progress(
         &storage,
         repository.id(),
         previous,
+        previous_snapshot,
         captured,
         Provenance {
             operation: operation_id,
@@ -439,6 +526,9 @@ pub async fn backup_with_progress(
         uploaded_bytes: outcome.transfer.uploaded_bytes,
         peak_reserved_bytes: outcome.transfer.peak_reserved_bytes,
         peak_processing_workers: outcome.transfer.peak_processing_workers,
+        source_bytes_read: outcome.source_bytes_read,
+        reused_logical_bytes: outcome.reused_logical_bytes,
+        warnings: outcome.warnings,
         elapsed: start.elapsed(),
     })
 }

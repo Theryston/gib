@@ -780,3 +780,272 @@ fn json_progress_is_explicit_and_precedes_the_confirmed_backup() {
     }
     assert_eq!(lines.len(), 5);
 }
+
+#[cfg(unix)]
+#[test]
+fn unchanged_backups_publish_fresh_snapshots_without_source_payload_reads() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    fs::create_dir(root.join("source")).unwrap();
+    fs::write(root.join("source/report"), b"cached payload").unwrap();
+    let first = fixture.backup();
+    let unchanged = fixture.backup();
+
+    assert_ne!(first["snapshot_id"], unchanged["snapshot_id"]);
+    assert_eq!(first["source_bytes_read"], 14);
+    assert_eq!(unchanged["source_bytes_read"], 0);
+    assert_eq!(unchanged["reused_logical_bytes"], 14);
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_or_bypassed_cache_rereads_without_creating_another_pack() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    fs::create_dir(root.join("source")).unwrap();
+    fs::write(root.join("source/report"), b"cached payload").unwrap();
+    fixture.backup();
+    let cache = fs::read_dir(root.join(".gib/source-cache"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&cache, b"corrupt cache record").unwrap();
+    assert_eq!(fixture.backup()["source_bytes_read"], 14);
+    let explicit = success(
+        fixture
+            .command()
+            .args([
+                "backup",
+                "-s",
+                "local",
+                "-k",
+                "work",
+                "-r",
+                "source",
+                "--no-cache",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(explicit["source_bytes_read"], 14);
+    fs::remove_file(cache).unwrap();
+    assert_eq!(fixture.backup()["source_bytes_read"], 14);
+    assert_eq!(
+        fs::read_dir(root.join("storage/work"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("pack-")
+            })
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restores_native_names_metadata_and_links_without_following_source_links() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, SystemTime};
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("real-source");
+    fs::create_dir_all(source.join("empty")).unwrap();
+    symlink(&source, root.join("source")).unwrap();
+    let native = OsString::from_vec(b"report-\xff".to_vec());
+    let file = source.join(&native);
+    fs::write(&file, b"native bytes").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o641)).unwrap();
+    let modified = SystemTime::UNIX_EPOCH + Duration::new(1_650_000_000, 614);
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::set_permissions(source.join("empty"), fs::Permissions::from_mode(0o731)).unwrap();
+    fs::hard_link(&file, source.join("hard-link")).unwrap();
+    symlink(&native, source.join("symbolic")).unwrap();
+    symlink("missing", source.join("dangling")).unwrap();
+    let _socket = UnixListener::bind(source.join("socket")).unwrap();
+
+    let output = fixture
+        .command()
+        .args(["backup", "-s", "local", "-k", "work", "-r", "source"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["data"]["file_count"], 2);
+    let warning: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(warning["type"], "warning");
+    assert_eq!(warning["data"]["entry_type"], "socket");
+    assert_eq!(warning["data"]["path"], "socket");
+
+    let destination = root.join("native-restore");
+    success(fixture.restore("latest", &destination).output().unwrap());
+    let restored = destination.join(&native);
+    assert_eq!(fs::read(&restored).unwrap(), b"native bytes");
+    assert_eq!(
+        fs::read(destination.join("hard-link")).unwrap(),
+        b"native bytes"
+    );
+    let metadata = fs::metadata(&restored).unwrap();
+    assert_ne!(
+        metadata.ino(),
+        fs::metadata(destination.join("hard-link")).unwrap().ino()
+    );
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o641);
+    assert_eq!(metadata.modified().unwrap(), modified);
+    assert_eq!(
+        fs::metadata(destination.join("empty"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o731
+    );
+    assert_eq!(
+        fs::read_link(destination.join("symbolic")).unwrap(),
+        Path::new(&native)
+    );
+    assert_eq!(
+        fs::read_link(destination.join("dangling")).unwrap(),
+        Path::new("missing")
+    );
+    assert!(!destination.join("socket").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inaccessible_file_does_not_replace_the_previous_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    fs::create_dir(root.join("source")).unwrap();
+    let report = root.join("source/report");
+    fs::write(&report, b"published").unwrap();
+    let first = fixture.backup();
+    fs::set_permissions(&report, fs::Permissions::from_mode(0)).unwrap();
+    // Root can read a mode-000 file, so there is no access failure to exercise.
+    if fs::File::open(&report).is_ok() {
+        return;
+    }
+    let output = fixture
+        .command()
+        .args(["backup", "-s", "local", "-k", "work", "-r", "source"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["data"]["code"], "snapshot_io_error");
+    assert!(
+        diagnostic["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source/report")
+    );
+    let destination = root.join("intact");
+    let restore = success(fixture.restore("latest", &destination).output().unwrap());
+    assert_eq!(restore["snapshot_id"], first["snapshot_id"]);
+    assert_eq!(fs::read(destination.join("report")).unwrap(), b"published");
+}
+
+#[cfg(unix)]
+#[test]
+fn checks_metadata_for_every_file_and_restores_added_changed_and_removed_entries() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("change"), b"old").unwrap();
+    fs::write(source.join("remove"), b"old only").unwrap();
+    fs::write(source.join("keep"), b"never changed").unwrap();
+    let first = fixture.backup();
+    let modified = fs::metadata(source.join("change"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::write(source.join("change"), b"new").unwrap();
+    fs::File::open(source.join("change"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::remove_file(source.join("remove")).unwrap();
+    fs::write(source.join("add"), b"added").unwrap();
+    let changed = fixture.backup();
+    assert_eq!(changed["source_bytes_read"], 8);
+    assert_eq!(changed["reused_logical_bytes"], 13);
+    let old = root.join("previous");
+    success(
+        fixture
+            .restore(first["snapshot_id"].as_str().unwrap(), &old)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(fs::read(old.join("change")).unwrap(), b"old");
+    assert_eq!(fs::read(old.join("remove")).unwrap(), b"old only");
+    let destination = root.join("newest");
+    success(fixture.restore("latest", &destination).output().unwrap());
+    assert_eq!(fs::read(destination.join("change")).unwrap(), b"new");
+    assert_eq!(fs::read(destination.join("add")).unwrap(), b"added");
+    assert_eq!(
+        fs::read(destination.join("keep")).unwrap(),
+        b"never changed"
+    );
+    assert!(!destination.join("remove").exists());
+    fs::remove_dir_all(&source).unwrap();
+    fs::create_dir(&source).unwrap();
+    let empty = fixture.backup();
+    assert_eq!(empty["file_count"], 0);
+    assert_eq!(empty["source_bytes_read"], 0);
+    let empty_directory = root.join("empty");
+    success(
+        fixture
+            .restore("latest", &empty_directory)
+            .output()
+            .unwrap(),
+    );
+    assert!(fs::read_dir(empty_directory).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_skips_escaping_link_chains_and_installs_independent_entries() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), b"safe file").unwrap();
+    fs::write(root.join("outside"), b"unrelated data").unwrap();
+    symlink(".", source.join("within")).unwrap();
+    symlink("within/../outside", source.join("escapes")).unwrap();
+    let backup = fixture.backup();
+    assert_eq!(backup["source_bytes_read"], 9);
+
+    let target = root.join("restored");
+    let output = fixture.restore("latest", &target).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let failure = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        failure.contains("escapes") && failure.contains("target escapes"),
+        "{failure}"
+    );
+    assert!(fs::symlink_metadata(target.join("escapes")).is_err());
+    assert_eq!(
+        fs::read_link(target.join("within")).unwrap(),
+        Path::new(".")
+    );
+    assert_eq!(fs::read(target.join("report")).unwrap(), b"safe file");
+}
