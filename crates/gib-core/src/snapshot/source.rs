@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::format::{Digest, EntryKind, RelativePath, Tree, TreeEntry};
 use super::pack::PackBuilder;
+use super::tuning::Limits;
 use super::{SnapshotError, at};
 use crate::{BackupExclusion, Storage};
 
@@ -51,6 +52,7 @@ pub(super) fn capture(
     root: &Path,
     exclusions: &BTreeSet<BackupExclusion>,
     local_storage_roots: &[PathBuf],
+    limits: Limits,
 ) -> Result<Captured, SnapshotError> {
     let policy = ScanPolicy {
         exclusions,
@@ -67,7 +69,7 @@ pub(super) fn capture(
         tree: Tree {
             entries: Vec::new(),
         },
-        pack: PackBuilder::new(),
+        pack: PackBuilder::new(limits),
         file_count: 0,
         logical_bytes: 0,
     };
@@ -129,15 +131,7 @@ fn walk(
         let kind = if metadata.is_dir() {
             EntryKind::Directory
         } else if metadata.is_file() {
-            let bytes = read_stable_file(&path, &metadata)?;
-            let length = bytes.len() as u64;
-            let content = Digest::of(&bytes);
-            let chunks = if bytes.is_empty() {
-                Vec::new()
-            } else {
-                captured.pack.add(content, &bytes);
-                vec![content]
-            };
+            let (content, length, chunks) = read_stable_file(&path, &metadata, &mut captured.pack)?;
             captured.file_count += 1;
             captured.logical_bytes += length;
             EntryKind::File {
@@ -159,26 +153,24 @@ fn walk(
     Ok(())
 }
 
-fn read_stable_file(path: &Path, metadata: &fs::Metadata) -> Result<Vec<u8>, SnapshotError> {
+fn read_stable_file(
+    path: &Path,
+    metadata: &fs::Metadata,
+    pack: &mut PackBuilder,
+) -> Result<(Digest, u64, Vec<Digest>), SnapshotError> {
     let mut file = at(path, fs::File::open(path))?;
-    let mut bytes = Vec::new();
-    // A growing file must fail the capture instead of extending the read indefinitely.
-    at(
-        path,
-        (&mut file)
-            .take(metadata.len().saturating_add(1))
-            .read_to_end(&mut bytes),
-    )?;
+    let staged = pack.stage_file(path, &mut file, metadata.len().saturating_add(1))?;
     let after = at(path, file.metadata())?;
     if !after.is_file()
         || after.len() != metadata.len()
-        || bytes.len() as u64 != after.len()
+        || staged.length != after.len()
         || at(path, metadata.modified())? != at(path, after.modified())?
     {
+        pack.discard(staged)?;
         return Err(SnapshotError::io(
             path,
             io::Error::other("Source changed during backup"),
         ));
     }
-    Ok(bytes)
+    Ok(pack.accept(staged))
 }

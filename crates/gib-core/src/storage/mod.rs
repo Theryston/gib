@@ -66,7 +66,11 @@ pub(crate) enum CreateOutcome {
     AlreadyExists,
 }
 
-/// Metadata operations against object keys relative to the configured location.
+// S3 can own separate file-read, request body, protocol and TLS buffers.
+pub(crate) const TRANSFER_BUFFER: usize = 32 * 1024;
+pub(crate) const TRANSFER_RESERVATION: usize = 4 * TRANSFER_BUFFER;
+
+/// Operations against object keys relative to the configured location.
 #[async_trait]
 pub(crate) trait StorageBackend: Send + Sync {
     /// Returns a label suitable for user-facing errors and diagnostics.
@@ -105,4 +109,18 @@ pub(crate) trait StorageBackend: Send + Sync {
     /// Publishes the complete object atomically if the key is absent. An
     /// existing object must be preserved, including under concurrent writes.
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome>;
+
+    /// Publishes a sealed object from a scratch file using bounded transfers.
+    async fn create_file_if_absent(
+        &self,
+        _key: &str,
+        _file: &std::fs::File,
+        _length: u64,
+        _checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Streamed object creation is unavailable",
+        ))
+    }
 }

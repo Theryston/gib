@@ -8,6 +8,7 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
+use gib_core::{BackupPhase, BackupProgress};
 use inquire::validator::Validation;
 use inquire::{InquireError, Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Value, json};
@@ -214,6 +215,30 @@ impl Mode {
         }
     }
 
+    pub(crate) fn present_backup_progress(self, progress: BackupProgress, structured: bool) {
+        match self {
+            Self::Interactive => {
+                let mut stdout = io::stdout().lock();
+                let _ = match progress.phase {
+                    BackupPhase::Preparing => {
+                        writeln!(stdout, "Preparing backup {}", progress.operation_id)
+                    }
+                    BackupPhase::Scanning => writeln!(stdout, "Scanning source"),
+                    BackupPhase::Storing => writeln!(
+                        stdout,
+                        "Storing data for {} files ({} logical bytes, {} uploaded)",
+                        progress.file_count, progress.logical_bytes, progress.uploaded_bytes,
+                    ),
+                    BackupPhase::Publishing => writeln!(stdout, "Publishing snapshot"),
+                };
+            }
+            Self::Json if structured => {
+                write_json(io::stdout().lock(), "progress", json!(progress))
+            }
+            Self::Json => {}
+        }
+    }
+
     fn present_output(self, output: CommandOutput) {
         let mut stdout = io::stdout().lock();
         match (self, output) {
@@ -221,11 +246,14 @@ impl Mode {
             (Self::Interactive, CommandOutput::SnapshotCommitted(outcome)) => {
                 let _ = writeln!(
                     stdout,
-                    "Committed snapshot {} in repository {} ({} files, {} bytes)",
+                    "Committed snapshot {} in repository {} ({} files, {} logical bytes, {} uploaded, {} ms; backup {})",
                     outcome.snapshot_id,
                     outcome.repository_id,
                     outcome.file_count,
-                    outcome.logical_bytes
+                    outcome.logical_bytes,
+                    outcome.uploaded_bytes,
+                    outcome.elapsed.as_millis(),
+                    outcome.operation_id
                 );
             }
             (Self::Interactive, CommandOutput::SnapshotRestored(outcome)) => {
@@ -244,9 +272,11 @@ impl Mode {
                 json!({
                     "status": "committed",
                     "repository_id": outcome.repository_id,
+                    "operation_id": outcome.operation_id,
                     "snapshot_id": outcome.snapshot_id,
                     "file_count": outcome.file_count,
                     "logical_bytes": outcome.logical_bytes,
+                    "uploaded_bytes": outcome.uploaded_bytes,
                     "elapsed_ms": outcome.elapsed.as_millis(),
                 }),
             ),

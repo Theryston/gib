@@ -6,12 +6,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::{SnapshotError, SnapshotId};
+use super::{BackupOperationId, SnapshotError, SnapshotId};
 use crate::Storage;
 use crate::storage::CreateOutcome;
 
 pub(super) const TREE: &str = "tree";
 pub(super) const LOCATOR: &str = "locator";
+pub(super) const LOCATOR_PARTITION: &str = "locator-partition";
 pub(super) const CHANGES: &str = "changes";
 pub(super) const PACK: &str = "pack";
 pub(super) const SNAPSHOT: &str = "snapshot";
@@ -24,6 +25,10 @@ pub(super) struct Digest([u8; 32]);
 impl Digest {
     pub(super) fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    pub(super) fn from_sha256(hash: Sha256) -> Self {
+        Self(hash.finalize().into())
     }
 
     pub(super) fn as_bytes(&self) -> &[u8; 32] {
@@ -122,23 +127,28 @@ pub(super) enum EntryKind {
 
 pub(super) type Locator = BTreeMap<Digest, Record>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Record {
     pub pack: Digest,
     pub offset: u64,
     pub length: u64,
     pub codec: Codec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_length: Option<usize>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Codec {
     Raw,
+    Zstandard,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Manifest {
     pub id: SnapshotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<BackupOperationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,39 +197,64 @@ pub(super) fn storage_error(storage: &Storage, key: &str, error: std::io::Error)
     SnapshotError::io(format!("{}/{key}", storage.location()), error)
 }
 
-pub(super) async fn put_object<T: Serialize>(
+pub(super) async fn write_object<T: Serialize>(
     storage: &Storage,
     kind: &str,
     value: &T,
+    uploaded: &mut u64,
 ) -> Result<Digest, SnapshotError> {
-    put_bytes(storage, kind, &encode(value)?).await
-}
-
-pub(super) async fn put_bytes(
-    storage: &Storage,
-    kind: &str,
-    bytes: &[u8],
-) -> Result<Digest, SnapshotError> {
-    let digest = Digest::of(bytes);
+    let bytes = encode(value)?;
+    let digest = Digest::of(&bytes);
     let key = object_key(kind, digest);
     let outcome = storage
         .backend
-        .create_if_absent(&key, bytes)
+        .create_if_absent(&key, &bytes)
         .await
         .map_err(|error| storage_error(storage, &key, error))?;
-    if outcome == CreateOutcome::AlreadyExists {
+    if outcome == CreateOutcome::Created {
+        *uploaded += bytes.len() as u64;
+    } else {
         let existing = storage
             .backend
             .read_prefix(&key, bytes.len().saturating_add(1))
             .await
             .map_err(|error| storage_error(storage, &key, error))?;
-        if existing.as_deref() != Some(bytes) {
+        if existing.as_deref() != Some(bytes.as_slice()) {
             return Err(SnapshotError::Integrity(format!(
                 "stored {key} does not match the sealed object"
             )));
         }
     }
     Ok(digest)
+}
+
+pub(super) async fn verify_file(
+    storage: &Storage,
+    key: &str,
+    expected: Digest,
+    length: u64,
+) -> Result<(), SnapshotError> {
+    let mut hash = Sha256::new();
+    let mut offset = 0;
+    while offset < length {
+        let count = (length - offset).min(crate::storage::TRANSFER_BUFFER as u64) as usize;
+        let bytes = storage
+            .backend
+            .read_range(key, offset, count)
+            .await
+            .map_err(|error| storage_error(storage, key, error))?;
+        if bytes.len() != count {
+            return Err(SnapshotError::Integrity(format!("truncated {key}")));
+        }
+        hash.update(&bytes);
+        offset += count as u64;
+    }
+    if Digest::from_sha256(hash) != expected {
+        return Err(SnapshotError::Integrity(format!(
+            "stored {key} does not match the sealed object"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) async fn load_object<T: DeserializeOwned>(

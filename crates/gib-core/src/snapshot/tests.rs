@@ -41,6 +41,18 @@ impl StorageBackend for RejectPathChanges {
         }
         self.0.backend.create_if_absent(key, bytes).await
     }
+    async fn create_file_if_absent(
+        &self,
+        key: &str,
+        file: &fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        self.0
+            .backend
+            .create_file_if_absent(key, file, length, checksum)
+            .await
+    }
 }
 
 #[tokio::test]

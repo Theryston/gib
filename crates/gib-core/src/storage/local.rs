@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tempfile::NamedTempFile;
 use tokio::task;
 
-use super::{CreateOutcome, StorageBackend};
+use super::{CreateOutcome, StorageBackend, TRANSFER_BUFFER};
 
 pub(super) struct LocalStorage {
     root: PathBuf,
@@ -72,9 +72,35 @@ impl StorageBackend for LocalStorage {
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
         let path = self.root.join(key);
         let bytes = bytes.to_vec();
-        task::spawn_blocking(move || create_file(&path, &bytes))
+        task::spawn_blocking(move || create_file(&path, |file| file.write_all(&bytes)))
             .await
             .map_err(io::Error::other)?
+    }
+
+    async fn create_file_if_absent(
+        &self,
+        key: &str,
+        file: &File,
+        length: u64,
+        _: &str,
+    ) -> io::Result<CreateOutcome> {
+        let path = self.root.join(key);
+        let mut source = file.try_clone()?;
+        task::spawn_blocking(move || {
+            source.rewind()?;
+            create_file(&path, |file| {
+                let mut source = source.take(length);
+                let mut buffer = vec![0; TRANSFER_BUFFER];
+                while source.limit() > 0 {
+                    let count = (source.limit() as usize).min(buffer.len());
+                    source.read_exact(&mut buffer[..count])?;
+                    file.write_all(&buffer[..count])?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 
@@ -97,7 +123,10 @@ fn read_file_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn create_file(path: &Path, bytes: &[u8]) -> io::Result<CreateOutcome> {
+fn create_file(
+    path: &Path,
+    write: impl FnOnce(&mut NamedTempFile) -> io::Result<()>,
+) -> io::Result<CreateOutcome> {
     let directory = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -106,7 +135,7 @@ fn create_file(path: &Path, bytes: &[u8]) -> io::Result<CreateOutcome> {
     })?;
     fs::create_dir_all(directory)?;
     let mut file = NamedTempFile::new_in(directory)?;
-    file.write_all(bytes)?;
+    write(&mut file)?;
     file.as_file().sync_all()?;
 
     match file.persist_noclobber(path) {
