@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -23,6 +23,49 @@ pub struct Bucket {
     pub deny_read: bool,
     pub conflict_once: bool,
     pub ordinary_http: bool,
+    pub write_conditions: WriteConditions,
+    pub pack_fault: PackFault,
+    pub ignore_probe_ranges: bool,
+    pub pack_ranges: Vec<(usize, usize, usize)>,
+    held_generation: Option<HeldRequest>,
+    held_pack_read: Option<HeldRequest>,
+    pub generation_fault: GenerationFault,
+    pub deny_pending_removal: bool,
+    late_generation: Option<(String, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub enum WriteConditions {
+    #[default]
+    Enforced,
+    Ignored,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub enum PackFault {
+    #[default]
+    None,
+    IgnoredRange,
+    MissingRange,
+    WrongStart,
+    WrongEnd,
+    InvalidTotal,
+    Truncated,
+    Overlong,
+    Corrupt,
+    Missing,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub enum GenerationFault {
+    #[default]
+    None,
+    LoseAcknowledgement,
+    DeliverLate,
 }
 
 pub struct S3Fixture {
@@ -43,32 +86,68 @@ impl S3Fixture {
         let bucket = Arc::new(Mutex::new(bucket));
         let state = Arc::clone(&bucket);
         let worker = thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let Some(request) = Request::read(&mut stream).unwrap() else {
-                    break;
-                };
-                let (status, body) = respond(&mut state.lock().unwrap(), request);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len(),
-                )
-                .unwrap();
-                let _ = stream.write_all(&body);
-            }
+            thread::scope(|scope| {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let Some(request) = Request::read(&mut stream).unwrap() else {
+                        break;
+                    };
+                    let state = &state;
+                    scope.spawn(move || serve(stream, state, request));
+                }
+            });
         });
         Self {
             endpoint: format!("http://{address}/s3"),
             bucket,
             address,
             worker: Some(worker),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn hold_next_generation(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let previous = self
+            .bucket
+            .lock()
+            .unwrap()
+            .held_generation
+            .replace(HeldRequest { entered, held });
+        assert!(previous.is_none());
+        (observed, resume)
+    }
+    #[allow(dead_code)]
+    pub fn hold_next_pack_read(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let previous = self
+            .bucket
+            .lock()
+            .unwrap()
+            .held_pack_read
+            .replace(HeldRequest { entered, held });
+        assert!(previous.is_none());
+        (observed, resume)
+    }
+
+    #[allow(dead_code)]
+    pub fn deliver_late_generation(&self) -> bool {
+        let mut bucket = self.bucket.lock().unwrap();
+        let (path, bytes) = bucket.late_generation.take().expect("deferred write");
+        match bucket.objects.entry(path) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(bytes);
+                true
+            }
         }
     }
 
@@ -83,6 +162,30 @@ impl S3Fixture {
 impl Drop for S3Fixture {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+struct HeldRequest {
+    entered: mpsc::Sender<()>,
+    held: mpsc::Receiver<()>,
+}
+
+fn serve(mut stream: TcpStream, state: &Mutex<Bucket>, request: Request) {
+    let reply = respond(state, request);
+    if reply.status.is_empty() {
+        return; // Close the connection without acknowledging the write.
+    }
+    let mut header = format!(
+        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reply.body.len(),
+    );
+    if let Some(range) = reply.content_range {
+        header.push_str(&format!("Content-Range: {range}\r\n"));
+    }
+    header.push_str("\r\n");
+    if stream.write_all(header.as_bytes()).is_ok() {
+        let _ = stream.write_all(&reply.body);
     }
 }
 
@@ -137,6 +240,12 @@ impl Request {
         };
         let (credential, signature) = credential.split_once(", SignedHeaders=").unwrap();
         let (signed_headers, signature) = signature.split_once(", Signature=").unwrap();
+        if ["range", "if-none-match"].into_iter().any(|header| {
+            self.headers.contains_key(header)
+                && !signed_headers.split(';').any(|name| name == header)
+        }) {
+            return false;
+        }
         let (access_key, scope) = credential.split_once('/').unwrap();
         let date = &self.headers["x-amz-date"];
         let day = &date[..8];
@@ -178,12 +287,27 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-fn respond(bucket: &mut Bucket, request: Request) -> (&'static str, Vec<u8>) {
+struct Reply {
+    status: &'static str,
+    body: Vec<u8>,
+    content_range: Option<String>,
+}
+
+fn reply(status: &'static str, body: Vec<u8>) -> Reply {
+    Reply {
+        status,
+        body,
+        content_range: None,
+    }
+}
+
+fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
+    let mut bucket = state.lock().unwrap();
     bucket
         .requests
         .push((request.method.clone(), request.target.clone()));
     if !request.authenticated() || bucket.deny_read {
-        return (
+        return reply(
             "403 Forbidden",
             format!("{ACCESS_KEY} {SECRET_KEY}").into_bytes(),
         );
@@ -194,47 +318,161 @@ fn respond(bucket: &mut Bucket, request: Request) -> (&'static str, Vec<u8>) {
         } else {
             r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>gib-backups</Name><KeyCount>0</KeyCount></ListBucketResult>"#
         };
-        return ("200 OK", body.as_bytes().to_vec());
+        return reply("200 OK", body.as_bytes().to_vec());
+    }
+    if request.method == "GET"
+        && let Some(prefix) = request.target.strip_prefix(&format!(
+            "{BUCKET_PATH}?encoding-type=url&list-type=2&max-keys=100&prefix="
+        ))
+    {
+        // The client URL-encodes slash separators. This fixture only uses
+        // alphanumeric repository and object names with dashes and slashes.
+        let prefix = prefix.replace("%2F", "/");
+        let keys = bucket
+            .objects
+            .keys()
+            .filter_map(|key| key.strip_prefix(&format!("{BUCKET_PATH}/")))
+            .filter(|key| key.starts_with(&prefix))
+            .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+            .collect::<String>();
+        let response =
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>");
+        return reply("200 OK", response.into_bytes());
     }
     if !request.target.starts_with(&format!("{BUCKET_PATH}/")) {
-        return ("404 Not Found", Vec::new());
+        return reply("404 Not Found", Vec::new());
     }
     match request.method.as_str() {
-        "GET" => match bucket.objects.get(&request.target) {
-            Some(bytes) if !bytes.is_empty() => {
-                let range = request.headers.get("range").expect("expected ranged read");
-                let end = range
-                    .strip_prefix("bytes=0-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                (
-                    "206 Partial Content",
-                    bytes[..bytes.len().min(end + 1)].to_vec(),
-                )
+        "GET" => {
+            let Some(bytes) = bucket.objects.get(&request.target) else {
+                return reply("404 Not Found", Vec::new());
+            };
+            if bucket.ignore_probe_ranges && request.target.contains("/.gib-probes/") {
+                return reply("200 OK", bytes.clone());
             }
-            Some(_) => ("416 Range Not Satisfiable", Vec::new()),
-            None => ("404 Not Found", Vec::new()),
-        },
+            let range = request.headers.get("range").expect("expected ranged read");
+            let (start, end) = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            let start = start.parse::<usize>().unwrap();
+            let end = end
+                .parse::<usize>()
+                .unwrap()
+                .min(bytes.len().saturating_sub(1));
+            if start >= bytes.len() || end < start {
+                return reply("416 Range Not Satisfiable", Vec::new());
+            }
+            let total = bytes.len();
+            let mut reply = Reply {
+                status: "206 Partial Content",
+                content_range: Some(format!("bytes {start}-{end}/{total}")),
+                body: bytes[start..=end].to_vec(),
+            };
+            if request.target.contains("/pack-") {
+                match bucket.pack_fault {
+                    PackFault::None => {}
+                    PackFault::IgnoredRange => return self::reply("200 OK", bytes.clone()),
+                    PackFault::MissingRange => reply.content_range = None,
+                    PackFault::WrongStart => {
+                        reply.content_range = Some(format!("bytes {}-{end}/{total}", start - 1));
+                    }
+                    PackFault::WrongEnd => {
+                        reply.content_range = Some(format!("bytes {start}-{}/{total}", end - 1));
+                    }
+                    PackFault::InvalidTotal => {
+                        reply.content_range = Some(format!("bytes {start}-{end}/{end}"));
+                    }
+                    PackFault::Truncated => {
+                        reply.body.pop();
+                    }
+                    PackFault::Overlong => reply.body.push(0),
+                    PackFault::Corrupt => reply.body[0] ^= 1,
+                    PackFault::Missing => return self::reply("404 Not Found", Vec::new()),
+                }
+                bucket.pack_ranges.push((start, end, total));
+                if let Some(held) = bucket.held_pack_read.take() {
+                    drop(bucket);
+                    let _ = held.entered.send(());
+                    let _ = held.held.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            reply
+        }
         "PUT" => {
             assert_eq!(
                 request.headers.get("if-none-match").map(String::as_str),
                 Some("*")
             );
+            let generation = request
+                .target
+                .rsplit('/')
+                .next()
+                .is_some_and(|key| key.starts_with("generation-"));
+            if generation && let Some(held) = bucket.held_generation.take() {
+                drop(bucket);
+                let _ = held.entered.send(());
+                let _ = held.held.recv_timeout(Duration::from_secs(10));
+                bucket = state.lock().unwrap();
+            }
             if bucket.conflict_once {
                 bucket.conflict_once = false;
-                return ("409 Conflict", Vec::new());
+                return reply("409 Conflict", Vec::new());
+            }
+            match bucket.write_conditions {
+                WriteConditions::Enforced => {}
+                WriteConditions::Ignored => {
+                    bucket.objects.insert(request.target, request.body);
+                    return reply("200 OK", Vec::new());
+                }
+                WriteConditions::Rejected => return reply("501 Not Implemented", Vec::new()),
+            }
+            let fault = if generation {
+                std::mem::take(&mut bucket.generation_fault)
+            } else {
+                GenerationFault::None
+            };
+            if matches!(fault, GenerationFault::DeliverLate) {
+                assert!(
+                    bucket
+                        .late_generation
+                        .replace((request.target, request.body))
+                        .is_none()
+                );
+                return reply("", Vec::new());
             }
             match bucket.objects.entry(request.target) {
                 std::collections::btree_map::Entry::Occupied(_) => {
-                    ("412 Precondition Failed", Vec::new())
+                    reply("412 Precondition Failed", Vec::new())
                 }
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(request.body);
-                    ("200 OK", Vec::new())
+                    if matches!(fault, GenerationFault::LoseAcknowledgement) {
+                        reply("", Vec::new())
+                    } else {
+                        reply("200 OK", Vec::new())
+                    }
                 }
             }
         }
-        _ => ("405 Method Not Allowed", Vec::new()),
+        "DELETE"
+            if bucket.deny_pending_removal
+                && (request.target.contains("/pending/")
+                    || request.target.contains("/pending-work/")) =>
+        {
+            reply("403 Forbidden", Vec::new())
+        }
+        "DELETE"
+            if request
+                .target
+                .starts_with(&format!("{BUCKET_PATH}/.gib-probes/"))
+                || request.target.contains("/pending/")
+                || request.target.contains("/pending-work/") =>
+        {
+            bucket.objects.remove(&request.target);
+            reply("204 No Content", Vec::new())
+        }
+        _ => reply("405 Method Not Allowed", Vec::new()),
     }
 }

@@ -1,6 +1,10 @@
 mod command;
+mod credentials;
 mod mode;
 mod preferences;
+mod project_config;
+mod restore_command;
+mod snapshot_command;
 mod storage_command;
 mod storage_preferences;
 mod terminal;
@@ -15,6 +19,10 @@ use mode::{Mode, ModeSelection, no_color};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
+    let includes_inline_password = args.iter().skip(1).any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg == "--password" || arg.starts_with("--password=")
+    });
     let includes_sensitive_arguments = storage_command::uses_sensitive_options(&args);
     let ModeSelection {
         mode,
@@ -28,7 +36,9 @@ fn main() -> ExitCode {
         .arg(Mode::argument())
         .subcommand(command::config_command())
         .subcommand(command::whoami_command())
-        .subcommand(storage_command::command());
+        .subcommand(storage_command::command())
+        .subcommand(snapshot_command::backup_command())
+        .subcommand(restore_command::command());
     if mode == Mode::Json
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()
@@ -67,6 +77,16 @@ fn main() -> ExitCode {
 
     match parsed {
         Ok(matches) => dispatch(mode, matches, &mut cli),
+        Err(diagnostic)
+            if includes_inline_password
+                && !includes_sensitive_arguments
+                && diagnostic.use_stderr() =>
+        {
+            mode.present_command_result(Err(command::CommandError::Usage(
+                "Use --password-file <PATH> or --password-file - to supply a repository password"
+                    .to_owned(),
+            )))
+        }
         Err(diagnostic) if includes_sensitive_arguments && diagnostic.use_stderr() => mode
             .present_command_result(Err(command::CommandError::Usage(
                 "invalid command arguments. See 'gib storage add --help' for accepted options"

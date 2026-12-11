@@ -8,6 +8,7 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
+use gib_core::{BackupPhase, BackupProgress, PendingBackupStatus, RestoreProgress, SnapshotError};
 use inquire::validator::Validation;
 use inquire::{InquireError, Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Value, json};
@@ -198,21 +199,222 @@ impl Mode {
         result: Result<CommandOutput, CommandError>,
     ) -> ExitCode {
         match result {
+            Ok(CommandOutput::SnapshotRestored(outcome)) if outcome.canceled => {
+                self.present_restore_failure(&outcome);
+                ExitCode::from(130)
+            }
+            Ok(CommandOutput::SnapshotRestored(outcome)) if !outcome.failures.is_empty() => {
+                self.present_restore_failure(&outcome);
+                ExitCode::FAILURE
+            }
             Ok(output) => {
+                let partial = matches!(&output, CommandOutput::PendingBackups(backups) if backups.is_partial());
                 self.present_output(output);
-                ExitCode::SUCCESS
+                if partial {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(error) => {
-                self.present_error(error.code(), &error.to_string());
+                let message = error.to_string();
+                let mut data = json!({ "code": error.code(), "message": message });
+                if let CommandError::ProjectConfig(diagnostic) = &error {
+                    diagnostic.add_location(data.as_object_mut().expect("error data is an object"));
+                }
+                if let CommandError::Snapshot(
+                    SnapshotError::BackupCanceled {
+                        operation_id: Some(id),
+                    }
+                    | SnapshotError::PublicationConflict { operation_id: id }
+                    | SnapshotError::PublicationUncertain {
+                        operation_id: id, ..
+                    }
+                    | SnapshotError::BackupBusy(id),
+                ) = &error
+                {
+                    data["operation_id"] = json!(id);
+                }
+                self.present_error_data(data, &message);
                 error.exit_code()
             }
         }
     }
 
+    pub(crate) fn present_backup_progress(self, progress: BackupProgress, structured: bool) {
+        match self {
+            Self::Interactive => {
+                let mut stdout = io::stdout().lock();
+                let _ = match progress.phase {
+                    BackupPhase::Preparing => {
+                        writeln!(stdout, "Preparing backup {}", progress.operation_id)
+                    }
+                    BackupPhase::Scanning => writeln!(stdout, "Scanning source"),
+                    BackupPhase::Storing => writeln!(
+                        stdout,
+                        "Storing data for {} files ({} logical bytes, {} uploaded)",
+                        progress.file_count, progress.logical_bytes, progress.uploaded_bytes,
+                    ),
+                    BackupPhase::Publishing => writeln!(stdout, "Publishing snapshot"),
+                };
+            }
+            Self::Json if structured => {
+                write_json(io::stdout().lock(), "progress", json!(progress))
+            }
+            Self::Json => {}
+        }
+    }
+
+    pub(crate) fn present_restore_progress(self, progress: RestoreProgress<'_>) {
+        let mut stdout = io::stdout().lock();
+        match self {
+            Self::Interactive => {
+                if let Some(path) = progress.path {
+                    let _ = writeln!(stdout, "Restoring {}", path.display());
+                } else {
+                    let _ = writeln!(stdout, "Preparing restore");
+                }
+            }
+            Self::Json => write_json(
+                stdout,
+                "progress",
+                json!({
+                    "phase": progress.phase,
+                    "path": progress.path.map(|path| path.to_string_lossy()),
+                    "file_count": progress.file_count,
+                    "logical_bytes": progress.logical_bytes,
+                }),
+            ),
+        }
+    }
+
     fn present_output(self, output: CommandOutput) {
+        if let CommandOutput::SnapshotCommitted(outcome) = &output {
+            for warning in &outcome.warnings {
+                self.present_backup_warning(warning);
+            }
+            for message in &outcome.cleanup_warnings {
+                let mut stderr = io::stderr().lock();
+                match self {
+                    Self::Interactive => {
+                        let _ = writeln!(stderr, "warning: {message}");
+                    }
+                    Self::Json => write_json(
+                        stderr,
+                        "warning",
+                        json!({
+                            "code": "pending_cleanup_failed", "message": message,
+                        }),
+                    ),
+                }
+            }
+        }
+        if let CommandOutput::SnapshotRestored(outcome) = &output {
+            for warning in &outcome.warnings {
+                self.present_restore_warning(warning);
+            }
+        }
         let mut stdout = io::stdout().lock();
         match (self, output) {
             (_, CommandOutput::TuiClosed) => {}
+            (Self::Interactive, CommandOutput::SnapshotCommitted(outcome)) => {
+                let _ = writeln!(
+                    stdout,
+                    "Committed snapshot {} in repository {} ({} files, {} logical bytes, {} reused, {} uploaded, {} ms, backup {})",
+                    outcome.snapshot_id,
+                    outcome.repository_id,
+                    outcome.file_count,
+                    outcome.logical_bytes,
+                    outcome.reused_logical_bytes,
+                    outcome.uploaded_bytes,
+                    outcome.elapsed.as_millis(),
+                    outcome.operation_id
+                );
+            }
+            (Self::Interactive, CommandOutput::PendingBackups(backups)) => {
+                if backups.entries.is_empty() {
+                    let _ = writeln!(stdout, "No pending backups");
+                }
+                for entry in backups.entries {
+                    let id = entry
+                        .operation_id
+                        .map_or_else(|| "unknown operation".into(), |id| id.to_string());
+                    let status = match entry.status {
+                        PendingBackupStatus::Active => "active",
+                        PendingBackupStatus::Resumable => "resumable",
+                        PendingBackupStatus::Invalid => "invalid",
+                    };
+                    let detail = entry
+                        .error
+                        .or_else(|| entry.source.map(|path| path.display().to_string()));
+                    let _ = writeln!(
+                        stdout,
+                        "{id} {status} {}",
+                        detail.as_deref().unwrap_or_default()
+                    );
+                }
+            }
+            (Self::Json, CommandOutput::PendingBackups(backups)) => {
+                // Keep non-Unicode paths displayable in the machine-readable output too.
+                write_json(
+                    stdout,
+                    "output",
+                    json!({
+                        "partial": backups.is_partial(),
+                        "entries": backups.entries.iter().map(|entry| json!({
+                            "operation_id": entry.operation_id,
+                            "status": entry.status,
+                            "source": entry.source.as_ref().map(|path| path.to_string_lossy()),
+                            "error": entry.error,
+                        })).collect::<Vec<_>>()
+                    }),
+                );
+            }
+            (Self::Interactive, CommandOutput::SnapshotRestored(outcome)) => {
+                let _ = writeln!(
+                    stdout,
+                    "Restored {} files ({} bytes) from snapshot {} in repository {}",
+                    outcome.file_count,
+                    outcome.logical_bytes,
+                    outcome.snapshot_id,
+                    outcome.repository_id
+                );
+            }
+            (Self::Json, CommandOutput::SnapshotCommitted(outcome)) => write_json(
+                stdout,
+                "output",
+                json!({
+                    "status": "committed",
+                    "repository_id": outcome.repository_id,
+                    "operation_id": outcome.operation_id,
+                    "snapshot_id": outcome.snapshot_id,
+                    "file_count": outcome.file_count,
+                    "logical_bytes": outcome.logical_bytes,
+                    "uploaded_bytes": outcome.uploaded_bytes,
+                    "data_pack_bytes_uploaded": outcome.data_pack_bytes_uploaded,
+                    "peak_reserved_bytes": outcome.peak_reserved_bytes,
+                    "peak_processing_workers": outcome.peak_processing_workers,
+                    "source_bytes_read": outcome.source_bytes_read,
+                    "reused_logical_bytes": outcome.reused_logical_bytes,
+                    "elapsed_ms": outcome.elapsed.as_millis(),
+                }),
+            ),
+            (Self::Json, CommandOutput::SnapshotRestored(outcome)) => write_json(
+                stdout,
+                "output",
+                json!({
+                    "status": "restored",
+                    "restored_paths": display_paths(&outcome.restored_paths),
+                    "unchanged_paths": display_paths(&outcome.unchanged_paths),
+                    "author": outcome.author,
+                    "message": outcome.message,
+                    "repository_id": outcome.repository_id,
+                    "snapshot_id": outcome.snapshot_id,
+                    "file_count": outcome.file_count,
+                    "logical_bytes": outcome.logical_bytes,
+                    "elapsed_ms": outcome.elapsed.as_millis(),
+                }),
+            ),
             (Self::Interactive, CommandOutput::AuthorSaved { author, path }) => {
                 let _ = writeln!(stdout, "Saved author {author} in {}", path.display());
             }
@@ -266,6 +468,118 @@ impl Mode {
         }
     }
 
+    fn present_backup_warning(self, warning: &gib_core::BackupWarning) {
+        let gib_core::BackupWarning::UnsupportedEntry { path, entry_type } = warning else {
+            return;
+        };
+        let message = format!("Skipped unsupported {entry_type} {}", path.display());
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                let _ = writeln!(stderr, "warning: {message}");
+            }
+            Self::Json => write_json(
+                stderr,
+                "warning",
+                json!({
+                    "code": "unsupported_source_entry", "message": message,
+                    "path": path.to_string_lossy(), "entry_type": entry_type,
+                }),
+            ),
+        }
+    }
+
+    fn present_restore_failure(self, outcome: &gib_core::RestoreOutcome) {
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                if outcome.canceled {
+                    let _ = writeln!(stderr, "Restore canceled");
+                    for path in &outcome.created_directories {
+                        let _ = writeln!(stderr, "Created directory {}", path.display());
+                    }
+                }
+                for failure in &outcome.failures {
+                    let _ = writeln!(
+                        stderr,
+                        "error: {}: {}",
+                        failure.path.display(),
+                        failure.error
+                    );
+                }
+                for warning in &outcome.warnings {
+                    let _ = writeln!(
+                        stderr,
+                        "warning: {}: {}",
+                        warning.path.display(),
+                        warning.kind
+                    );
+                }
+                for path in &outcome.restored_paths {
+                    let _ = writeln!(stderr, "Restored {}", path.display());
+                }
+            }
+            Self::Json => {
+                let status = if outcome.canceled {
+                    "restore_canceled"
+                } else {
+                    "restore_failed"
+                };
+                let (code, message) = match outcome.failures.as_slice() {
+                    _ if outcome.canceled => ("restore_canceled", "Restore canceled".to_owned()),
+                    [failure] => (failure.error.code(), failure.error.to_string()),
+                    failures => (
+                        "restore_entries_failed",
+                        format!("{} restore entries failed", failures.len()),
+                    ),
+                };
+                let failures: Vec<_> = outcome
+                    .failures
+                    .iter()
+                    .map(|failure| {
+                        json!({
+                            "path": failure.path.to_string_lossy(),
+                            "code": failure.error.code(),
+                            "message": failure.error.to_string(),
+                        })
+                    })
+                    .collect();
+                let warnings: Vec<_> = outcome.warnings.iter().map(restore_warning_json).collect();
+                write_json(
+                    stderr,
+                    "error",
+                    json!({
+                        "code": code,
+                        "message": message,
+                        "status": status,
+                        "repository_id": outcome.repository_id,
+                        "snapshot_id": outcome.snapshot_id,
+                        "restored_paths": display_paths(&outcome.restored_paths),
+                        "created_directories": display_paths(&outcome.created_directories),
+                        "unchanged_paths": display_paths(&outcome.unchanged_paths),
+                        "failures": failures,
+                        "warnings": warnings,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn present_restore_warning(self, warning: &gib_core::RestoreWarning) {
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                let _ = writeln!(
+                    stderr,
+                    "warning: {}: {}",
+                    warning.path.display(),
+                    warning.kind
+                );
+            }
+            Self::Json => write_json(stderr, "warning", restore_warning_json(warning)),
+        }
+    }
+
     pub(crate) fn present_replacement_warning(self, name: &str) {
         let mut stderr = io::stderr().lock();
         let message = format!("Replacing storage registration '{name}'");
@@ -290,12 +604,16 @@ impl Mode {
     }
 
     fn present_error(self, code: &str, message: &str) {
+        self.present_error_data(json!({ "code": code, "message": message }), message);
+    }
+
+    fn present_error_data(self, data: Value, message: &str) {
         let mut stderr = io::stderr().lock();
         match self {
             Self::Interactive => {
                 let _ = writeln!(stderr, "error: {message}");
             }
-            Self::Json => write_json(stderr, "error", json!({ "code": code, "message": message })),
+            Self::Json => write_json(stderr, "error", data),
         }
     }
 
@@ -312,6 +630,22 @@ impl Mode {
             Self::Json => write_json(stdout, kind, json!({ "text": text })),
         }
     }
+}
+
+fn display_paths(paths: &[std::path::PathBuf]) -> Vec<std::borrow::Cow<'_, str>> {
+    paths.iter().map(|path| path.to_string_lossy()).collect()
+}
+
+fn restore_warning_json(warning: &gib_core::RestoreWarning) -> Value {
+    let mut data = json!({
+        "code": warning.kind.code(),
+        "message": warning.kind.to_string(),
+        "path": warning.path.to_string_lossy(),
+    });
+    if let gib_core::RestoreWarningKind::TimestampPrecision { precision_nanos } = warning.kind {
+        data["precision_nanos"] = json!(precision_nanos);
+    }
+    data
 }
 
 fn missing_argument(command: &str, argument: &str) -> CommandError {

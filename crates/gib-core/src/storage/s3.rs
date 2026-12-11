@@ -10,9 +10,11 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 
-use super::http::read_prefix;
+use super::http::{matches_content_range, read_prefix};
 use super::{
     CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
     ValidatedStorage,
@@ -294,6 +296,20 @@ impl S3Client {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> io::Result<Response> {
+        let mut request = self.signed_request(method, url, headers, SignableBody::Bytes(body))?;
+        if !body.is_empty() {
+            request = request.body(body.to_vec());
+        }
+        request.send().await.map_err(transport_error)
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        url: Url,
+        headers: &[(&str, &str)],
+        body: SignableBody<'_>,
+    ) -> io::Result<RequestBuilder> {
         let identity = self.credentials.clone().into();
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
@@ -308,13 +324,9 @@ impl S3Client {
             .build()
             .map_err(|_| signing_error())?
             .into();
-        let signable = SignableRequest::new(
-            method.as_str(),
-            url.as_str(),
-            headers.iter().copied(),
-            SignableBody::Bytes(body),
-        )
-        .map_err(|_| signing_error())?;
+        let signable =
+            SignableRequest::new(method.as_str(), url.as_str(), headers.iter().copied(), body)
+                .map_err(|_| signing_error())?;
         let (signed, _) = sign(signable, &parameters)
             .map_err(|_| signing_error())?
             .into_parts();
@@ -326,10 +338,168 @@ impl S3Client {
             }
             request = request.header(name, value);
         }
-        if !body.is_empty() {
-            request = request.body(body.to_vec());
+        Ok(request)
+    }
+
+    fn object_url(&self, encoded_key: &str) -> Url {
+        let mut url = self.bucket_url.clone();
+        let root = url.path().trim_end_matches('/');
+        url.set_path(&format!("{root}/{encoded_key}"));
+        url
+    }
+
+    async fn verify_probe(&self, url: &Url) -> io::Result<()> {
+        let first_bytes = b"gib probe first";
+        let second_bytes = b"gib probe second";
+        let (first, second) = tokio::join!(
+            self.put_if_absent(url, first_bytes),
+            self.put_if_absent(url, second_bytes),
+        );
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "S3 endpoint did not preserve the winning conditional write",
+            )
+        };
+        let winner = match (first?, second?) {
+            (CreateOutcome::Created, CreateOutcome::AlreadyExists) => first_bytes.as_slice(),
+            (CreateOutcome::AlreadyExists, CreateOutcome::Created) => second_bytes.as_slice(),
+            _ => return Err(invalid()),
+        };
+        if self.put_if_absent(url, b"gib probe stale").await? != CreateOutcome::AlreadyExists
+            || self
+                .read_object_prefix(url.clone(), winner.len() + 1)
+                .await?
+                .as_deref()
+                != Some(winner)
+        {
+            return Err(invalid());
         }
-        request.send().await.map_err(transport_error)
+
+        let sample = &winner[4..winner.len() - 1];
+        if self.read_object_range(url.clone(), 4, sample.len()).await? != sample {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "S3 did not return the verified probe bytes for the requested range",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn read_object_range(&self, url: Url, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid S3 byte range");
+        let end = u64::try_from(length)
+            .ok()
+            .and_then(|length| length.checked_sub(1))
+            .and_then(|last| offset.checked_add(last))
+            .ok_or_else(invalid)?;
+        let limit = length.checked_add(1).ok_or_else(invalid)?;
+        let range = format!("bytes={offset}-{end}");
+        let response = self
+            .send(Method::GET, url, &[(RANGE.as_str(), &range)], &[])
+            .await?;
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT => {}
+            StatusCode::OK => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "S3 endpoint ignored the requested byte range",
+                ));
+            }
+            status => return Err(status_error(status)),
+        }
+        if !matches_content_range(response.headers(), offset, end) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "S3 returned an invalid Content-Range for the requested bytes",
+            ));
+        }
+        let bytes = read_prefix(response, limit, transport_error).await?;
+        if bytes.len() != length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "S3 range body length differs from the requested byte count",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn read_object_prefix(&self, url: Url, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let range = format!("bytes=0-{}", limit.saturating_sub(1));
+        let response = self
+            .send(Method::GET, url, &[(RANGE.as_str(), &range)], &[])
+            .await?;
+        match response.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
+                read_prefix(response, limit, transport_error)
+                    .await
+                    .map(Some)
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            // A range that starts at zero is unsatisfiable on an empty object.
+            StatusCode::RANGE_NOT_SATISFIABLE => Ok(Some(Vec::new())),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn put_file_if_absent(
+        &self,
+        url: &Url,
+        file: &std::fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        let content_length = length.to_string();
+        let headers = [
+            (IF_NONE_MATCH.as_str(), "*"),
+            ("content-length", content_length.as_str()),
+        ];
+        for attempt in 1..=3 {
+            let mut file = tokio::fs::File::from_std(file.try_clone()?);
+            file.rewind().await?;
+            file.set_max_buf_size(super::TRANSFER_BUFFER);
+            let stream = ReaderStream::with_capacity(file.take(length), super::TRANSFER_BUFFER);
+            let status = self
+                .signed_request(
+                    Method::PUT,
+                    url.clone(),
+                    &headers,
+                    SignableBody::Precomputed(checksum.to_owned()),
+                )?
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+                .map_err(transport_error)?
+                .status();
+            match status {
+                StatusCode::OK => return Ok(CreateOutcome::Created),
+                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
+                StatusCode::CONFLICT if attempt < 3 => {}
+                status => return Err(status_error(status)),
+            }
+        }
+        unreachable!("final conditional attempt always returns")
+    }
+
+    async fn put_if_absent(&self, url: &Url, bytes: &[u8]) -> io::Result<CreateOutcome> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let response = self
+                .send(
+                    Method::PUT,
+                    url.clone(),
+                    &[(IF_NONE_MATCH.as_str(), "*")],
+                    bytes,
+                )
+                .await?;
+            match response.status() {
+                StatusCode::OK => return Ok(CreateOutcome::Created),
+                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
+                StatusCode::CONFLICT if attempts < 3 => {}
+                status => return Err(status_error(status)),
+            }
+        }
     }
 }
 
@@ -355,11 +525,9 @@ impl S3Storage {
     }
 
     fn object_url(&self, key: &str) -> Url {
-        let mut url = self.client.bucket_url.clone();
-        let root = url.path().trim_end_matches('/');
-        let key = percent_encode(key.as_bytes(), AWS_ENCODE);
-        url.set_path(&format!("{root}/{}/{key}", self.child));
-        url
+        const OBJECT_KEY_ENCODE: &percent_encoding::AsciiSet = &AWS_ENCODE.remove(b'/');
+        let key = percent_encode(key.as_bytes(), OBJECT_KEY_ENCODE);
+        self.client.object_url(&format!("{}/{key}", self.child))
     }
 }
 
@@ -369,50 +537,135 @@ impl StorageBackend for S3Storage {
         &self.location
     }
 
-    async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
-        let range = format!("bytes=0-{}", limit.saturating_sub(1));
+    fn supports_snapshot_publication(&self) -> bool {
+        true
+    }
+
+    async fn verify_snapshot_publication(&self) -> io::Result<()> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let probe = uuid::Builder::from_random_bytes(random).into_uuid();
+        let url = self.client.object_url(&format!(".gib-probes/{probe}"));
+        let result = self.client.verify_probe(&url).await;
+
+        // The probe contains disposable bytes. Cleanup is best effort so a
+        // policy that denies object deletion can still permit backups.
+        let _ = self.client.send(Method::DELETE, url, &[], &[]).await;
+        result
+    }
+
+    async fn read_range(&self, key: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.client
+            .read_object_range(self.object_url(key), offset, length)
+            .await
+    }
+
+    async fn list_keys(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let repository = format!("{}/", self.child);
+        let prefix = format!("{repository}{prefix}");
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut url = self.client.bucket_url.clone();
+            {
+                let mut query = url.query_pairs_mut();
+                query
+                    .append_pair("encoding-type", "url")
+                    .append_pair("list-type", "2")
+                    .append_pair("max-keys", "100")
+                    .append_pair("prefix", &prefix);
+                if let Some(token) = &continuation {
+                    query.append_pair("continuation-token", token);
+                }
+            }
+            let response = self.client.send(Method::GET, url, &[], &[]).await?;
+            if response.status() != StatusCode::OK {
+                return Err(status_error(response.status()));
+            }
+            let body = read_prefix(response, LIST_BODY_LIMIT + 1, transport_error).await?;
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid S3 object list");
+            let xml = (body.len() <= LIST_BODY_LIMIT)
+                .then(|| std::str::from_utf8(&body).ok())
+                .flatten()
+                .and_then(|text| roxmltree::Document::parse(text).ok())
+                .ok_or_else(invalid)?;
+            let root = xml.root_element();
+            if root.tag_name().name() != "ListBucketResult"
+                || !matches!(root.tag_name().namespace(), None | Some(S3_XML))
+            {
+                return Err(invalid());
+            }
+            for item in root.children().filter(|node| node.has_tag_name("Contents")) {
+                let key = item
+                    .children()
+                    .find(|node| node.has_tag_name("Key"))
+                    .and_then(|node| node.text())
+                    .ok_or_else(invalid)?;
+                let key = percent_decode_str(key)
+                    .decode_utf8()
+                    .map_err(|_| invalid())?;
+                if !key.starts_with(&prefix) {
+                    return Err(invalid());
+                }
+                keys.push(
+                    key.strip_prefix(&repository)
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                );
+            }
+            let field = |name| {
+                root.children()
+                    .find(|node| node.has_tag_name(name))
+                    .and_then(|node| node.text())
+            };
+            match field("IsTruncated") {
+                Some("false") => return Ok(keys),
+                Some("true") => {
+                    let token = field("NextContinuationToken").ok_or_else(invalid)?;
+                    if continuation.as_deref() == Some(token) {
+                        return Err(invalid());
+                    }
+                    continuation = Some(String::from(token));
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }
+
+    async fn remove_object(&self, key: &str) -> io::Result<()> {
         let response = self
             .client
-            .send(
-                Method::GET,
-                self.object_url(key),
-                &[(RANGE.as_str(), &range)],
-                &[],
-            )
+            .send(Method::DELETE, self.object_url(key), &[], &[])
             .await?;
         match response.status() {
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
-                read_prefix(response, limit, transport_error)
-                    .await
-                    .map(Some)
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            // A range that starts at zero is unsatisfiable on an empty object.
-            StatusCode::RANGE_NOT_SATISFIABLE => Ok(Some(Vec::new())),
+            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            status if status.is_success() => Ok(()),
             status => Err(status_error(status)),
         }
     }
 
+    async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        self.client
+            .read_object_prefix(self.object_url(key), limit)
+            .await
+    }
+
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            let response = self
-                .client
-                .send(
-                    Method::PUT,
-                    self.object_url(key),
-                    &[(IF_NONE_MATCH.as_str(), "*")],
-                    bytes,
-                )
-                .await?;
-            match response.status() {
-                StatusCode::OK => return Ok(CreateOutcome::Created),
-                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
-                StatusCode::CONFLICT if attempts < 3 => {}
-                status => return Err(status_error(status)),
-            }
-        }
+        self.client
+            .put_if_absent(&self.object_url(key), bytes)
+            .await
+    }
+
+    async fn create_file_if_absent(
+        &self,
+        key: &str,
+        file: &std::fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        self.client
+            .put_file_if_absent(&self.object_url(key), file, length, checksum)
+            .await
     }
 }
 

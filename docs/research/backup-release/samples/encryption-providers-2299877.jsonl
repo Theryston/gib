@@ -1,0 +1,4 @@
+{"provider": "local", "protected_objects": 10, "missing_wrong_credentials": "rejected", "protected_checkpoint": true, "interrupted_operation_resumed": true, "retained_restores": 2}
+{"standalone_core": "queried and restored CLI history and created encrypted history restored by CLI"}
+{"provider": "s3", "protected_objects": 11, "missing_wrong_credentials": "rejected", "protected_checkpoint": true, "interrupted_operation_resumed": true, "retained_restores": 2}
+{"provider": "webdav", "protected_objects": 11, "missing_wrong_credentials": "rejected", "protected_checkpoint": true, "interrupted_operation_resumed": true, "retained_restores": 2}

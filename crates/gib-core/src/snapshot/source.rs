@@ -1,0 +1,627 @@
+mod cache;
+mod fs;
+mod queue;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs as std_fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+pub(super) use self::fs::Fingerprint;
+use self::fs::{Directory, Info, Kind};
+use self::queue::{DirectoryJob, DirectoryQueue};
+use super::format::{EntryKind, RelativePath, Tree, TreeEntry};
+use super::native::{EntryMetadata, NativeString, Permissions};
+use super::pack::{PackBuilder, StagedFile};
+use super::pending::{BackupCancellation, StagedFile as CheckpointFile};
+use super::tuning::Limits;
+use super::{BackupWarning, SnapshotError, SnapshotId, at};
+use crate::{BackupExclusion, RepositoryId, Storage};
+use serde::{Deserialize, Serialize};
+
+pub(super) struct Captured {
+    pub tree: Tree,
+    pub pack: PackBuilder,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub source_bytes_read: u64,
+    pub reused_logical_bytes: u64,
+    pub warnings: Vec<BackupWarning>,
+    pub cache: Option<cache::Cache>,
+    pub checkpoint_fingerprints: BTreeMap<RelativePath, Fingerprint>,
+}
+
+pub(super) struct SourceRoot {
+    path: PathBuf,
+    directory: Directory,
+}
+
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct RootIdentity {
+    filesystem: Option<fs::Identity>,
+    created: Option<super::native::Timestamp>,
+}
+
+impl RootIdentity {
+    pub(super) fn matches(&self, current: &Self) -> bool {
+        #[cfg(windows)]
+        if self.filesystem.is_none() {
+            // Pending work written without native Windows identities used creation time.
+            return self.created.is_some() && self.created == current.created;
+        }
+        self == current
+    }
+}
+
+impl SourceRoot {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn identity(&self) -> Result<RootIdentity, SnapshotError> {
+        let fingerprint = self.bound_info()?.fingerprint;
+        let metadata = at(&self.path, self.path.metadata())?;
+        let filesystem = fingerprint.identity;
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(super::native::Timestamp::from_system);
+        if filesystem.is_none() && created.is_none() {
+            return Err(SnapshotError::BackupSourceChanged(self.path.clone()));
+        }
+        Ok(RootIdentity {
+            filesystem,
+            created,
+        })
+    }
+
+    fn bound_info(&self) -> Result<Info, SnapshotError> {
+        let opened = at(&self.path, self.directory.info())?;
+        let named = at(&self.path, fs::path_info(&self.path))?;
+        if !opened.is_same_directory(named) {
+            return Err(SnapshotError::BackupSourceChanged(self.path.clone()));
+        }
+        Ok(opened)
+    }
+}
+
+pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<SourceRoot, SnapshotError> {
+    let root = at(source, source.canonicalize())?;
+    let directory = at(&root, Directory::root(&root))?;
+    if let Some(repository) = storage.backend.local_root() {
+        let repository = at(repository, resolve_location(repository))?;
+        if root.starts_with(&repository)
+            || repository.starts_with(&root)
+            || ancestor_matches(&repository, at(&root, directory.info())?)?
+            || match Directory::root(&repository) {
+                Ok(repository_root) => {
+                    ancestor_matches(&root, at(&repository, repository_root.info())?)?
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(SnapshotError::io(&repository, error)),
+            }
+        {
+            return Err(SnapshotError::OverlappingRoots {
+                source: root,
+                repository,
+            });
+        }
+    }
+    Ok(SourceRoot {
+        path: root,
+        directory,
+    })
+}
+
+fn ancestor_matches(path: &Path, directory: Info) -> Result<bool, SnapshotError> {
+    if directory.fingerprint.identity.is_none() {
+        return Ok(false);
+    }
+    for ancestor in path.ancestors() {
+        match Directory::root(ancestor) {
+            Ok(opened) if directory.is_same_directory(at(ancestor, opened.info())?) => {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SnapshotError::io(ancestor, error)),
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn resolve_location(path: &Path) -> io::Result<PathBuf> {
+    match std_fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(error)?;
+            let name = path.file_name().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected a path with a final name",
+                )
+            })?;
+            Ok(resolve_location(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) struct ScanOptions<'a> {
+    pub encryption: Option<std::sync::Arc<crate::encryption::Encryption>>,
+    pub exclusions: &'a BTreeSet<BackupExclusion>,
+    pub local_storage_roots: &'a [PathBuf],
+    pub cache_directory: Option<&'a Path>,
+    pub reuse_cache: bool,
+    pub repository_id: RepositoryId,
+    pub predecessor: Option<(SnapshotId, Tree)>,
+    pub limits: Limits,
+    pub cancellation: &'a BackupCancellation,
+    pub operation_id: super::BackupOperationId,
+    pub pending_files: BTreeMap<RelativePath, CheckpointFile>,
+}
+
+pub(super) fn capture(
+    root: &SourceRoot,
+    options: ScanOptions<'_>,
+) -> Result<Captured, SnapshotError> {
+    let mut storage_roots = BTreeMap::new();
+    for registered in options.local_storage_roots {
+        if let Ok(path) = resolve_location(registered) {
+            let identity = fs::path_info(&path)
+                .ok()
+                .and_then(|info| info.fingerprint.identity);
+            storage_roots.insert(path, identity);
+        }
+    }
+    let root_info = root.bound_info()?;
+    let encrypted = options.encryption.is_some();
+    let cache = options
+        .cache_directory
+        .filter(|_| !encrypted && options.reuse_cache)
+        .and_then(|directory| {
+            cache::Cache::prepare(
+                directory,
+                &root.path,
+                root_info.fingerprint.identity,
+                options.repository_id,
+                options.exclusions.iter(),
+                storage_roots
+                    .iter()
+                    .map(|(path, identity)| (path.clone(), *identity)),
+            )
+        });
+    let cache_directory = cache
+        .as_ref()
+        .map(|cache| cache.directory().to_owned())
+        .or_else(|| {
+            let directory = options.cache_directory?;
+            if encrypted {
+                directory.canonicalize().ok().filter(|directory| {
+                    directory.starts_with(&root.path) && *directory != root.path
+                })
+            } else if !options.reuse_cache {
+                cache::Cache::location(directory, &root.path)
+            } else {
+                None
+            }
+        });
+    let reuse = cache
+        .as_ref()
+        .zip(options.predecessor)
+        .and_then(|(cache, (snapshot, tree))| {
+            let fingerprints = cache.load(snapshot)?;
+            Some(Reuse {
+                fingerprints,
+                entries: tree
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.kind))
+                    .collect(),
+            })
+        });
+    let pack = PackBuilder::new(options.limits, options.encryption.clone())?;
+    let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
+    let policy = ScanPolicy {
+        scratch_path,
+        exclusions: options.exclusions,
+        storage_roots,
+        cache_directory,
+        reuse,
+        cancellation: options.cancellation,
+        operation_id: options.operation_id,
+        pending_files: options.pending_files,
+    };
+    let mut captured = Captured {
+        tree: Tree {
+            entries: Vec::new(),
+        },
+        pack,
+        file_count: 0,
+        logical_bytes: 0,
+        source_bytes_read: 0,
+        reused_logical_bytes: 0,
+        warnings: Vec::new(),
+        cache,
+        checkpoint_fingerprints: BTreeMap::new(),
+    };
+    let mut queue = DirectoryQueue::new(options.encryption);
+    walk_directory(
+        root,
+        Path::new(""),
+        root_info.fingerprint.identity,
+        &policy,
+        &mut captured,
+        &mut queue,
+    )?;
+    while let Some(job) = at(root.path(), queue.pop())? {
+        let entry = captured
+            .tree
+            .entries
+            .get(job.index)
+            .filter(|entry| matches!(entry.kind, EntryKind::Directory))
+            .ok_or_else(|| SnapshotError::Integrity("Invalid queued directory".to_owned()))?;
+        let path = entry.path.to_path()?;
+        walk_directory(
+            root,
+            &path,
+            job.identity,
+            &policy,
+            &mut captured,
+            &mut queue,
+        )?;
+    }
+    root.bound_info()?;
+    captured
+        .tree
+        .entries
+        .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(captured)
+}
+
+struct Reuse {
+    fingerprints: BTreeMap<RelativePath, Fingerprint>,
+    entries: BTreeMap<RelativePath, EntryKind>,
+}
+
+struct ReusedFile {
+    kind: EntryKind,
+    needs_checkpoint: bool,
+}
+
+struct ScanPolicy<'a> {
+    scratch_path: PathBuf,
+    exclusions: &'a BTreeSet<BackupExclusion>,
+    storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
+    cache_directory: Option<PathBuf>,
+    reuse: Option<Reuse>,
+    cancellation: &'a BackupCancellation,
+    operation_id: super::BackupOperationId,
+    pending_files: BTreeMap<RelativePath, CheckpointFile>,
+}
+
+impl ScanPolicy<'_> {
+    fn prune_directory(&self, path: &Path, info: Info) -> bool {
+        self.cache_directory.as_deref() == Some(path)
+            || self.storage_roots.contains_key(path)
+            || info.fingerprint.identity.is_some_and(|identity| {
+                self.storage_roots
+                    .values()
+                    .any(|registered| *registered == Some(identity))
+            })
+    }
+
+    fn cached_entry(&self, path: &RelativePath, fingerprint: Fingerprint) -> Option<ReusedFile> {
+        if let Some(file) = self.pending_files.get(path)
+            && file.fingerprint == fingerprint
+        {
+            return Some(ReusedFile {
+                kind: file.kind.clone(),
+                needs_checkpoint: true,
+            });
+        }
+        let reuse = self.reuse.as_ref()?;
+        if !fingerprint.is_trustworthy() || reuse.fingerprints.get(path) != Some(&fingerprint) {
+            return None;
+        }
+        let EntryKind::File {
+            content,
+            length,
+            chunks,
+        } = reuse.entries.get(path)?
+        else {
+            return None;
+        };
+        // A matching fingerprint proves the cached file is current. Its
+        // references come from the checksummed tree of the committed generation,
+        // which established their reachability at publication.
+        if *length != fingerprint.length || (*length == 0) != chunks.is_empty() {
+            return None;
+        }
+        Some(ReusedFile {
+            kind: EntryKind::File {
+                content: *content,
+                length: *length,
+                chunks: chunks.clone(),
+            },
+            // The committed tree already owns these references. If source
+            // reuse is unavailable on continuation, the file can be rescanned.
+            needs_checkpoint: false,
+        })
+    }
+}
+
+fn walk_directory(
+    root: &SourceRoot,
+    parent: &Path,
+    expected: Option<fs::Identity>,
+    policy: &ScanPolicy<'_>,
+    captured: &mut Captured,
+    queue: &mut DirectoryQueue,
+) -> Result<(), SnapshotError> {
+    let path = root.path.join(parent);
+    let directory = at(&path, root.directory.open_relative(parent))?;
+    let before = at(&path, directory.info())?;
+    if before.kind != Kind::Directory || before.fingerprint.identity != expected {
+        return Err(unstable(&path));
+    }
+    for name in at(&path, directory.names())? {
+        policy.cancellation.check(Some(policy.operation_id))?;
+        let name = at(&path, name)?;
+        if policy.exclusions.contains(name.as_os_str()) {
+            continue;
+        }
+        let relative = parent.join(&name);
+        let absolute = path.join(&name);
+        if absolute == policy.scratch_path || queue.scratch_path() == Some(&absolute) {
+            continue;
+        }
+        let path_in_tree = RelativePath::from_path(&relative)?;
+        if let Some((kind, metadata, info)) = capture_entry(
+            &directory,
+            &name,
+            &absolute,
+            &path_in_tree,
+            policy,
+            captured,
+        )? {
+            if info.kind == Kind::Directory {
+                at(
+                    &absolute,
+                    queue.push(DirectoryJob {
+                        index: captured.tree.entries.len(),
+                        identity: info.fingerprint.identity,
+                    }),
+                )?;
+            }
+            captured.tree.entries.push(TreeEntry {
+                path: path_in_tree,
+                kind,
+                metadata,
+            });
+        }
+    }
+    // If the directory was moved outside the root during the scan, a saved
+    // handle could still read it. Confirm the name still identifies it.
+    let after = at(
+        &path,
+        root.directory
+            .open_relative(parent)
+            .and_then(|directory| directory.info()),
+    )?;
+    if !before.is_same_directory(after) {
+        return Err(unstable(&path));
+    }
+    Ok(())
+}
+
+fn capture_entry(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    path_in_tree: &RelativePath,
+    policy: &ScanPolicy<'_>,
+    captured: &mut Captured,
+) -> Result<Option<(EntryKind, EntryMetadata, Info)>, SnapshotError> {
+    for _ in 0..3 {
+        let Some(info) = inspect(parent, name, path)? else {
+            return Ok(None);
+        };
+        let fingerprint = info.fingerprint;
+        let (kind, metadata) = match info.kind {
+            Kind::Directory if policy.prune_directory(path, info) => return Ok(None),
+            Kind::Directory => (
+                EntryKind::Directory,
+                EntryMetadata {
+                    permissions: fingerprint.mode.map(Permissions::Unix),
+                    modified: None,
+                },
+            ),
+            Kind::Unsupported(entry_type) => {
+                captured.warnings.push(BackupWarning::UnsupportedEntry {
+                    path: path_in_tree.to_path()?,
+                    entry_type,
+                });
+                return Ok(None);
+            }
+            Kind::Symlink { directory } => {
+                let target = match parent.read_link(name) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if entry_changed(parent, name, path, info)? {
+                            continue;
+                        }
+                        return Err(SnapshotError::io(path, error));
+                    }
+                };
+                if entry_changed(parent, name, path, info)? {
+                    continue;
+                }
+                (
+                    EntryKind::Symlink {
+                        target: NativeString::from_os(target.as_os_str()),
+                        directory,
+                    },
+                    EntryMetadata::default(),
+                )
+            }
+            Kind::Regular => {
+                let (kind, metadata, needs_checkpoint) =
+                    if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
+                        let Some(file) = open_listed_file(parent, name, path, info)? else {
+                            continue;
+                        };
+                        let actual = at(path, fs::file_info(&file))?;
+                        if actual != info || entry_changed(parent, name, path, info)? {
+                            continue;
+                        }
+                        captured.reused_logical_bytes += fingerprint.length;
+                        (cached.kind, actual.fingerprint, cached.needs_checkpoint)
+                    } else {
+                        let Some((staged, actual)) = read_stable_file(
+                            parent,
+                            name,
+                            path,
+                            info,
+                            &mut captured.source_bytes_read,
+                            &mut captured.pack,
+                            policy,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let (content, length, chunks) = captured.pack.accept(staged);
+                        (
+                            EntryKind::File {
+                                content,
+                                length,
+                                chunks,
+                            },
+                            actual,
+                            true,
+                        )
+                    };
+                captured.file_count += 1;
+                captured.logical_bytes += fingerprint.length;
+                if metadata.is_trustworthy() {
+                    if let Some(cache) = &mut captured.cache {
+                        cache.entries.insert(path_in_tree.clone(), metadata);
+                    }
+                    if needs_checkpoint {
+                        captured
+                            .checkpoint_fingerprints
+                            .insert(path_in_tree.clone(), metadata);
+                    }
+                }
+                (kind, metadata.file_metadata(name))
+            }
+        };
+        return Ok(Some((kind, metadata, info)));
+    }
+    Err(unstable(path))
+}
+
+fn inspect(parent: &Directory, name: &OsStr, path: &Path) -> Result<Option<Info>, SnapshotError> {
+    match parent.entry_info(name) {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent_path = path.parent().expect("source entry has a parent");
+            for entry in at(parent_path, parent.names())? {
+                if at(parent_path, entry)? == name {
+                    return at(path, parent.entry_info(name)).map(Some);
+                }
+            }
+            match parent.entry_info(name) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                result => at(path, result).map(Some),
+            }
+        }
+        Err(error) => Err(SnapshotError::io(path, error)),
+    }
+}
+
+fn entry_changed(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+) -> Result<bool, SnapshotError> {
+    Ok(inspect(parent, name, path)? != Some(before))
+}
+
+fn unstable(path: &Path) -> SnapshotError {
+    SnapshotError::io(path, io::Error::other("Source changed during backup"))
+}
+
+fn open_listed_file(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+) -> Result<Option<std_fs::File>, SnapshotError> {
+    match parent.open_file(name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) => {
+            if entry_changed(parent, name, path, before)? {
+                return Ok(None);
+            }
+            Err(SnapshotError::io(path, error))
+        }
+    }
+}
+
+fn read_stable_file(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+    bytes_read: &mut u64,
+    pack: &mut PackBuilder,
+    policy: &ScanPolicy<'_>,
+) -> Result<Option<(StagedFile, Fingerprint)>, SnapshotError> {
+    let Some(mut file) = open_listed_file(parent, name, path, before)? else {
+        return Ok(None);
+    };
+    let actual = at(path, fs::file_info(&file))?;
+    if actual != before {
+        return Ok(None);
+    }
+    let read = pack.stage_file(
+        path,
+        CountedReader {
+            file: &mut file,
+            bytes_read,
+            cancellation: policy.cancellation,
+        },
+        before.fingerprint.length.saturating_add(1),
+    );
+    policy.cancellation.check(Some(policy.operation_id))?;
+    if at(path, fs::file_info(&file))? != before || entry_changed(parent, name, path, before)? {
+        if let Ok(staged) = read {
+            pack.discard(staged)?;
+        }
+        return Ok(None);
+    }
+    let staged = read?;
+    if staged.length != before.fingerprint.length {
+        pack.discard(staged)?;
+        return Ok(None);
+    }
+    Ok(Some((staged, actual.fingerprint)))
+}
+
+struct CountedReader<'a> {
+    file: &'a mut std_fs::File,
+    bytes_read: &'a mut u64,
+    cancellation: &'a BackupCancellation,
+}
+
+impl Read for CountedReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.cancellation.check(None).map_err(io::Error::other)?;
+        let bytes = self.file.read(buffer)?;
+        *self.bytes_read += bytes as u64;
+        Ok(bytes)
+    }
+}

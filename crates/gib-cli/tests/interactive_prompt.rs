@@ -49,6 +49,50 @@ fn corrects_an_invalid_prompt_value_in_place_and_saves_it() {
 }
 
 #[test]
+fn confirms_a_hidden_new_repository_password_but_unlocks_with_one_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("source")).unwrap();
+    std::fs::write(home.path().join("source/private"), "personal file").unwrap();
+    let registered = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args([
+            "--mode", "json", "storage", "add", "--name", "local", "--type", "local", "--path",
+            "storage",
+        ])
+        .output()
+        .unwrap();
+    assert!(registered.status.success(), "{registered:?}");
+
+    let command = ["backup", "-s", "local", "-k", "work", "-r", "source"];
+    let password = "private-PTY-test-input";
+    let mut first = Terminal::spawn_with(
+        home.path(),
+        &[&command[..], &["--encrypt"]].concat(),
+        |cli| {
+            cli.current_dir(home.path());
+        },
+    );
+    first.wait_for("New repository password");
+    first.send(&format!("{password}\r"));
+    first.wait_for("Confirm repository password");
+    assert!(!home.path().join("storage/work/.gib-repository").exists());
+    first.send(&format!("{password}\r"));
+    assert!(first.finish().success(), "{}", first.output());
+    assert!(!first.output().contains(password));
+
+    let mut next = Terminal::spawn_with(home.path(), &command, |cli| {
+        cli.current_dir(home.path());
+    });
+    next.wait_for("Repository password");
+    next.send(&format!("{password}\r"));
+    assert!(next.finish().success(), "{}", next.output());
+    assert!(!next.output().contains(password));
+    assert!(!next.output().contains("Confirm repository password"));
+}
+
+#[test]
 fn keyboard_cancellation_preserves_the_author_preference() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join(".gib/config.toml");
@@ -869,4 +913,177 @@ fn dashboard_retries_a_rejected_s3_check_without_reentering_fields() {
     assert!(!terminal.output().contains(s3::ACCESS_KEY));
     assert!(!terminal.output().contains(s3::SECRET_KEY));
     assert_eq!(server.bucket.lock().unwrap().requests.len(), 2);
+}
+
+#[test]
+fn backup_prompts_to_select_the_only_storage_and_to_replace_an_invalid_directory_key() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("Project name");
+    let destination = home.path().join("storage");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("test.txt"), "source").unwrap();
+    let registration = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args([
+            "--mode",
+            "json",
+            "storage",
+            "add",
+            "--name",
+            "only-storage",
+            "--type",
+            "local",
+            "--path",
+        ])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(registration.status.success(), "{registration:?}");
+    let mut terminal = Terminal::spawn_with(home.path(), &["backup", "--no-config"], |command| {
+        command.current_dir(&source);
+    });
+    terminal.wait_for("Select storage");
+    terminal.wait_for("only-storage");
+    assert!(!destination.join("chosen-key").exists());
+    terminal.send("\r");
+    terminal.wait_for("Repository key");
+    terminal.send("chosen-key\r");
+    terminal.wait_for("Committed snapshot");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(destination.join("chosen-key").is_dir());
+}
+
+#[test]
+fn restore_selector_searches_nested_paths_and_reviews_collisions_before_writing() {
+    use std::fs;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    fs::create_dir_all(root.join("source/docs")).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("source/docs/quarterly"), "saved notes").unwrap();
+    for index in 0..70 {
+        fs::write(root.join(format!("source/docs/candidate-{index:02}")), "").unwrap();
+    }
+    fs::write(root.join("source/alpha"), "saved alpha").unwrap();
+    fs::write(root.join("source/unselected"), "not chosen").unwrap();
+    fs::write(root.join("target/alpha"), "existing alpha").unwrap();
+    fs::write(root.join("target/unrelated"), "keep").unwrap();
+    for arguments in [
+        vec![
+            "storage", "add", "--name", "local", "--type", "local", "--path", "storage",
+        ],
+        vec!["backup", "-s", "local", "-k", "work", "-r", "source"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_gib"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .current_dir(root)
+            .arg("--mode=json")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    let mut json = Terminal::spawn_with(
+        root,
+        &[
+            "restore",
+            "-s",
+            "local",
+            "-k",
+            "work",
+            "--backup",
+            "latest",
+            "--target-path",
+            "target",
+            "--mode=json",
+            "--only",
+        ],
+        |command| {
+            command.current_dir(root);
+        },
+    );
+    assert_eq!(json.finish().code(), Some(2), "{}", json.output());
+    let diagnostic: Value = serde_json::from_str(&json.output()).unwrap();
+    assert_eq!(diagnostic["type"], "error");
+    assert!(
+        diagnostic["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--only")
+    );
+
+    let arguments = ["restore", "-s", "local", "-k", "work", "--only"];
+    let start = || {
+        Terminal::spawn_with(root, &arguments, |command| {
+            command.current_dir(root);
+        })
+    };
+    let mut cancelled = start();
+    cancelled.wait_for("Select snapshot");
+    cancelled.send("\r");
+    cancelled.wait_for("Restore destination");
+    cancelled.send("target\r");
+    cancelled.wait_for_screen("Select restore paths");
+    cancelled.send("\x1b");
+    assert!(!cancelled.finish().success());
+    assert_eq!(
+        fs::read_to_string(root.join("target/alpha")).unwrap(),
+        "existing alpha"
+    );
+
+    let review = |session: &mut Terminal| {
+        session.wait_for("Select snapshot");
+        session.send("\r");
+        session.wait_for("Restore destination");
+        session.send("target\r");
+        session.wait_for_screen("[ ] alpha");
+        session.send(" ");
+        session.wait_for_screen("[x] alpha");
+        session.send("\x1b[B\x1b[C");
+        session.wait_for_screen("candidate-00");
+        session.send("\x1b[D");
+        session.wait_for_screen("[x] alpha");
+        session.send("/quarterly\r");
+        session.wait_for_screen("docs/quarterly");
+        session.send(" ");
+        session.wait_for_screen("2 selected");
+        session.send("\r");
+        session.wait_for("Approve these collisions");
+        let output = session.output();
+        assert!(output.contains("Restore review"), "{output:?}");
+        assert!(output.contains("Collisions  1"), "{output:?}");
+        assert!(output.contains("quarterly"), "{output:?}");
+        assert!(!root.join("target/docs").exists());
+    };
+
+    let mut declined = start();
+    review(&mut declined);
+    declined.send("n\r");
+    assert!(!declined.finish().success());
+    assert_eq!(
+        fs::read_to_string(root.join("target/alpha")).unwrap(),
+        "existing alpha"
+    );
+
+    let mut approved = start();
+    review(&mut approved);
+    approved.send("y\r");
+    assert!(approved.finish().success(), "{}", approved.output());
+    assert_eq!(
+        fs::read_to_string(root.join("target/alpha")).unwrap(),
+        "saved alpha"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("target/docs/quarterly")).unwrap(),
+        "saved notes"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("target/unrelated")).unwrap(),
+        "keep"
+    );
+    assert!(!root.join("target/unselected").exists());
 }

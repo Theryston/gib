@@ -107,6 +107,14 @@ impl StorageRegistration {
         &self.settings
     }
 
+    /// Selects the repository named by a validated portable key.
+    pub fn select_repository(
+        &self,
+        key: &crate::RepositoryKey,
+    ) -> Result<Storage, StorageRegistrationError> {
+        self.repository_storage(key.as_str())
+    }
+
     /// Selects a single child as a Repository destination without initializing it.
     pub fn repository_storage(&self, child: &str) -> Result<Storage, StorageRegistrationError> {
         let component = Path::new(child);
@@ -262,6 +270,7 @@ pub fn canonical_storage_name(name: &str) -> Result<String, StorageRegistrationE
 pub enum StorageRegistrationError {
     InvalidName,
     InvalidRepositoryName,
+    InvalidRepositoryKey,
     InvalidLocalPath,
     LocalAccess(io::Error),
     #[cfg(feature = "s3")]
@@ -285,6 +294,9 @@ impl fmt::Display for StorageRegistrationError {
                 "storage names need at least one ASCII letter, digit, underscore or hyphen and can contain only those characters",
             ),
             Self::InvalidRepositoryName => formatter.write_str("expected a Repository child name"),
+            Self::InvalidRepositoryKey => formatter.write_str(
+                "repository keys need at least one lowercase ASCII letter, digit, underscore or hyphen and can contain only those characters",
+            ),
             Self::InvalidLocalPath => formatter.write_str("expected a nonempty UTF-8 directory path"),
             Self::LocalAccess(error) => write!(formatter, "could not prepare the Local directory: {error}"),
             #[cfg(feature = "s3")]

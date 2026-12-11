@@ -7,7 +7,7 @@ Gib `0.0.47` exposed compression, fixed chunk sizes and file concurrency. Gib `0
 | Flag | `gib.toml` field | Meaning |
 | --- | --- | --- |
 | `--compress` | `backup.compress` | Integer from `0` through `22`. Use `0` to store new file-data chunks as raw records and `1` through `22` to try the requested Zstandard level. |
-| `--chunk-size` | `backup.chunk_size` | Positive target size in bytes. The engine derives the chunk bounds for a content-defined strategy and chooses the boundaries. |
+| `--chunk-size` | `backup.chunk_size` | Positive target size in bytes. The engine chooses content-defined boundaries and uses an effective target of at least 1 KiB to limit the number of chunk references in each file manifest. |
 | `--concurrency` | `backup.concurrency` | Positive integer ceiling for simultaneous processing of source data. Reading, hashing and compression share this ceiling. |
 | `--memory-budget` | `backup.memory_budget` | Positive byte budget for the source and backup processing buffers held in memory by the operation. |
 
