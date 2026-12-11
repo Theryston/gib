@@ -1,11 +1,14 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
+use inquire::ui::RenderConfig;
+use inquire::validator::Validation;
+use inquire::{InquireError, Text};
 use serde_json::{Value, json};
 
 use crate::command::{CommandError, CommandOutput};
@@ -81,15 +84,51 @@ impl Mode {
         value: Option<&str>,
         command: &str,
         argument: &str,
+        prompt: &str,
         validate: impl Fn(&str) -> Result<String, E>,
     ) -> Result<String, CommandError> {
-        let value = value.ok_or_else(|| {
+        let validate_value = |value| {
+            validate(value).map_err(|error| {
+                CommandError::Usage(format!("invalid value for {argument}: {error}"))
+            })
+        };
+        if let Some(value) = value {
+            return validate_value(value);
+        }
+
+        let missing_argument = || {
             CommandError::Usage(format!(
                 "the required argument {argument} was not provided\n\nUsage: gib {command} {argument}"
             ))
-        })?;
-        validate(value)
-            .map_err(|error| CommandError::Usage(format!("invalid value for {argument}: {error}")))
+        };
+        if self == Self::Json
+            || !io::stdin().is_terminal()
+            || !io::stderr().is_terminal()
+            || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
+        {
+            return Err(missing_argument());
+        }
+
+        let render = if no_color() {
+            RenderConfig::empty()
+        } else {
+            RenderConfig::default_colored()
+        };
+        let edited = Text::new(prompt)
+            .with_help_message("Enter to submit, Esc or Ctrl+C to cancel")
+            .with_render_config(render)
+            .with_validator(|input: &str| {
+                Ok(match validate(input) {
+                    Ok(_) => Validation::Valid,
+                    Err(error) => Validation::Invalid(error.to_string().into()),
+                })
+            })
+            .prompt();
+        match edited {
+            Ok(value) => validate_value(&value),
+            Err(InquireError::NotTTY) => Err(missing_argument()),
+            Err(error) => Err(CommandError::Prompt(error)),
+        }
     }
 
     pub(crate) fn present_command_result(
@@ -159,4 +198,8 @@ impl Mode {
 
 fn write_json(mut stream: impl Write, kind: &str, data: Value) {
     let _ = writeln!(stream, "{}", json!({ "type": kind, "data": data }));
+}
+
+pub(crate) fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
 }
