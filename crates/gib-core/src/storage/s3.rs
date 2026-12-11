@@ -9,7 +9,7 @@ use aws_sigv4::http_request::{
 };
 use aws_sigv4::sign::v4;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
-use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, IF_NONE_MATCH, RANGE};
 use reqwest::{Client, Method, Response, StatusCode, Url};
 
 use super::http::read_prefix;
@@ -331,6 +331,128 @@ impl S3Client {
         }
         request.send().await.map_err(transport_error)
     }
+
+    fn object_url(&self, encoded_key: &str) -> Url {
+        let mut url = self.bucket_url.clone();
+        let root = url.path().trim_end_matches('/');
+        url.set_path(&format!("{root}/{encoded_key}"));
+        url
+    }
+
+    async fn verify_probe(&self, url: &Url) -> io::Result<()> {
+        let first_bytes = b"gib probe first";
+        let second_bytes = b"gib probe second";
+        let (first, second) = tokio::join!(
+            self.put_if_absent(url, first_bytes),
+            self.put_if_absent(url, second_bytes),
+        );
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "S3 endpoint did not preserve the winning conditional write",
+            )
+        };
+        let winner = match (first?, second?) {
+            (CreateOutcome::Created, CreateOutcome::AlreadyExists) => first_bytes.as_slice(),
+            (CreateOutcome::AlreadyExists, CreateOutcome::Created) => second_bytes.as_slice(),
+            _ => return Err(invalid()),
+        };
+        if self.put_if_absent(url, b"gib probe stale").await? != CreateOutcome::AlreadyExists
+            || self
+                .read_object_prefix(url.clone(), winner.len() + 1)
+                .await?
+                .as_deref()
+                != Some(winner)
+        {
+            return Err(invalid());
+        }
+
+        let sample = &winner[4..winner.len() - 1];
+        if self.read_object_range(url.clone(), 4, sample.len()).await? != sample {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "S3 did not return the verified probe bytes for the requested range",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn read_object_range(&self, url: Url, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid S3 byte range");
+        let end = u64::try_from(length)
+            .ok()
+            .and_then(|length| length.checked_sub(1))
+            .and_then(|last| offset.checked_add(last))
+            .ok_or_else(invalid)?;
+        let limit = length.checked_add(1).ok_or_else(invalid)?;
+        let range = format!("bytes={offset}-{end}");
+        let response = self
+            .send(Method::GET, url, &[(RANGE.as_str(), &range)], &[])
+            .await?;
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT => {}
+            StatusCode::OK => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "S3 endpoint ignored the requested byte range",
+                ));
+            }
+            status => return Err(status_error(status)),
+        }
+        if !matches_content_range(response.headers(), offset, end) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "S3 returned an invalid Content-Range for the requested bytes",
+            ));
+        }
+        let bytes = read_prefix(response, limit, transport_error).await?;
+        if bytes.len() != length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "S3 range body length differs from the requested byte count",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn read_object_prefix(&self, url: Url, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let range = format!("bytes=0-{}", limit.saturating_sub(1));
+        let response = self
+            .send(Method::GET, url, &[(RANGE.as_str(), &range)], &[])
+            .await?;
+        match response.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
+                read_prefix(response, limit, transport_error)
+                    .await
+                    .map(Some)
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            // A range that starts at zero is unsatisfiable on an empty object.
+            StatusCode::RANGE_NOT_SATISFIABLE => Ok(Some(Vec::new())),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn put_if_absent(&self, url: &Url, bytes: &[u8]) -> io::Result<CreateOutcome> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let response = self
+                .send(
+                    Method::PUT,
+                    url.clone(),
+                    &[(IF_NONE_MATCH.as_str(), "*")],
+                    bytes,
+                )
+                .await?;
+            match response.status() {
+                StatusCode::OK => return Ok(CreateOutcome::Created),
+                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
+                StatusCode::CONFLICT if attempts < 3 => {}
+                status => return Err(status_error(status)),
+            }
+        }
+    }
 }
 
 pub(super) struct S3Storage {
@@ -355,11 +477,8 @@ impl S3Storage {
     }
 
     fn object_url(&self, key: &str) -> Url {
-        let mut url = self.client.bucket_url.clone();
-        let root = url.path().trim_end_matches('/');
         let key = percent_encode(key.as_bytes(), AWS_ENCODE);
-        url.set_path(&format!("{root}/{}/{key}", self.child));
-        url
+        self.client.object_url(&format!("{}/{key}", self.child))
     }
 }
 
@@ -369,51 +488,72 @@ impl StorageBackend for S3Storage {
         &self.location
     }
 
+    fn supports_snapshot_publication(&self) -> bool {
+        true
+    }
+
+    async fn verify_snapshot_publication(&self) -> io::Result<()> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let probe = uuid::Builder::from_random_bytes(random).into_uuid();
+        let url = self.client.object_url(&format!(".gib-probes/{probe}"));
+        let result = self.client.verify_probe(&url).await;
+
+        // The probe contains disposable bytes. Cleanup is best effort so a
+        // policy that denies object deletion can still permit backups.
+        let _ = self.client.send(Method::DELETE, url, &[], &[]).await;
+        result
+    }
+
+    async fn read_range(&self, key: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        self.client
+            .read_object_range(self.object_url(key), offset, length)
+            .await
+    }
+
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
-        let range = format!("bytes=0-{}", limit.saturating_sub(1));
-        let response = self
-            .client
-            .send(
-                Method::GET,
-                self.object_url(key),
-                &[(RANGE.as_str(), &range)],
-                &[],
-            )
-            .await?;
-        match response.status() {
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
-                read_prefix(response, limit, transport_error)
-                    .await
-                    .map(Some)
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            // A range that starts at zero is unsatisfiable on an empty object.
-            StatusCode::RANGE_NOT_SATISFIABLE => Ok(Some(Vec::new())),
-            status => Err(status_error(status)),
-        }
+        self.client
+            .read_object_prefix(self.object_url(key), limit)
+            .await
     }
 
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            let response = self
-                .client
-                .send(
-                    Method::PUT,
-                    self.object_url(key),
-                    &[(IF_NONE_MATCH.as_str(), "*")],
-                    bytes,
-                )
-                .await?;
-            match response.status() {
-                StatusCode::OK => return Ok(CreateOutcome::Created),
-                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
-                StatusCode::CONFLICT if attempts < 3 => {}
-                status => return Err(status_error(status)),
-            }
-        }
+        self.client
+            .put_if_absent(&self.object_url(key), bytes)
+            .await
     }
+}
+
+fn matches_content_range(headers: &HeaderMap, first: u64, last: u64) -> bool {
+    let mut values = headers.get_all(CONTENT_RANGE).iter();
+    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Some((unit, range)) = value.split_once(' ') else {
+        return false;
+    };
+    let Some((bounds, complete_length)) = range.split_once('/') else {
+        return false;
+    };
+    let Some((start, end)) = bounds.split_once('-') else {
+        return false;
+    };
+    unit.eq_ignore_ascii_case("bytes")
+        && range_number(start) == Some(first)
+        && range_number(end) == Some(last)
+        && (complete_length == "*"
+            || range_number(complete_length).is_some_and(|length| length > last))
+}
+
+fn range_number(number: &str) -> Option<u64> {
+    number
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| number.parse().ok())
+        .flatten()
 }
 
 fn invalid_bucket_response() -> io::Error {

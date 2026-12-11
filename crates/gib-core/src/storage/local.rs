@@ -35,6 +35,10 @@ impl StorageBackend for LocalStorage {
         true
     }
 
+    async fn verify_snapshot_publication(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn read_range(&self, key: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         let path = self.root.join(key);
         task::spawn_blocking(move || {
