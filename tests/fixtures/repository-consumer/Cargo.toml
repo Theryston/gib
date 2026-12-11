@@ -1,0 +1,11 @@
+[package]
+name = "repository-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gib-core = { path = "../../../crates/gib-core" }
+tokio = { version = "1", features = ["rt", "macros"] }
