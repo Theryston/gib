@@ -59,6 +59,7 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
         Default::default(),
         Default::default(),
         &cancellation,
+        Default::default(),
     )
     .await
     .unwrap();

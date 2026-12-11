@@ -223,6 +223,9 @@ impl Mode {
                         operation_id: Some(id),
                     }
                     | SnapshotError::PublicationConflict { operation_id: id }
+                    | SnapshotError::PublicationUncertain {
+                        operation_id: id, ..
+                    }
                     | SnapshotError::BackupBusy(id),
                 ) = &error
                 {

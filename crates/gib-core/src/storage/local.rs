@@ -173,7 +173,7 @@ impl StorageBackend for LocalStorage {
 
 fn try_lock(file: File) -> io::Result<OperationLock> {
     match file.try_lock() {
-        Ok(()) => Ok(OperationLock::Acquired(Some(file))),
+        Ok(()) => Ok(OperationLock::Local { _file: file }),
         Err(fs::TryLockError::WouldBlock) => Ok(OperationLock::Busy),
         Err(fs::TryLockError::Error(error)) => Err(error),
     }

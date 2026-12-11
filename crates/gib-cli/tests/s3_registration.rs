@@ -362,8 +362,12 @@ fn refuses_backup_when_the_s3_endpoint_ignores_or_rejects_conditional_writes() {
 }
 
 fn s3_backup(home: &Path) -> Command {
+    s3_backup_from(home, "source")
+}
+
+fn s3_backup_from(home: &Path, source: &str) -> Command {
     let mut command = gib(home, "json");
-    command.args(["backup", "-s", "casa", "-k", "work", "-r", "source"]);
+    command.args(["backup", "-s", "casa", "-k", "work", "-r", source]);
     command
 }
 
@@ -467,8 +471,10 @@ fn a_stale_s3_publication_preserves_the_previous_snapshot_and_the_winner() {
         b"first version"
     );
 
-    fs::write(&report, b"winning version").unwrap();
-    let winner = success(s3_backup(home.path()).output().unwrap());
+    fs::create_dir(home.path().join("other")).unwrap();
+    fs::write(home.path().join("other/report"), b"winning version").unwrap();
+    fs::write(home.path().join("other/winner-only"), b"separate source").unwrap();
+    let winner = success(s3_backup_from(home.path(), "other").output().unwrap());
     resume.send(()).unwrap();
     let failed = stale.wait_with_output().unwrap();
     assert_eq!(failed.status.code(), Some(1));
@@ -494,6 +500,23 @@ fn a_stale_s3_publication_preserves_the_previous_snapshot_and_the_winner() {
         fs::read(home.path().join("latest/report")).unwrap(),
         b"winning version"
     );
+
+    let diagnostic = error(&failed);
+    let operation = diagnostic["data"]["operation_id"].as_str().unwrap();
+    fs::write(&report, b"current losing source").unwrap();
+    let resumed = success(s3_continue(home.path(), operation).output().unwrap());
+    assert_eq!(resumed["operation_id"], operation);
+    let latest = success(
+        s3_restore(home.path(), "latest", "continued")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(latest["snapshot_id"], resumed["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("continued/report")).unwrap(),
+        b"current losing source"
+    );
+    assert!(!home.path().join("continued/winner-only").exists());
 }
 
 #[test]
@@ -653,4 +676,244 @@ fn refuses_to_initialize_over_legacy_s3_indexes() {
     let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(diagnostic["data"]["code"], "legacy_repository");
     assert_eq!(fixture.bucket.lock().unwrap().objects, expected);
+}
+
+#[test]
+fn a_second_attempt_at_an_active_s3_operation_is_busy() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"one publication").unwrap();
+    let (entered, release) = server.hold_next_generation();
+    let mut writer = s3_backup(home.path())
+        .arg("--progress")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut progress = BufReader::new(writer.stdout.take().unwrap());
+    let operation = progress
+        .by_ref()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .find(|event| event["data"]["phase"] == "publishing")
+        .expect("backup reached publication")["data"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let concurrent = s3_continue(home.path(), &operation).output().unwrap();
+    release.send(()).unwrap();
+    let mut completion = writer.wait_with_output().unwrap();
+    completion.stdout = progress.lines().last().unwrap().unwrap().into_bytes();
+    let committed = success(completion);
+
+    assert_eq!(concurrent.status.code(), Some(1), "{concurrent:?}");
+    assert_eq!(error(&concurrent)["data"]["code"], "backup_busy");
+    assert_eq!(error(&concurrent)["data"]["operation_id"], operation);
+    let replay = success(s3_continue(home.path(), &operation).output().unwrap());
+    assert_eq!(replay["snapshot_id"], committed["snapshot_id"]);
+}
+
+fn s3_continue(home: &Path, operation: &str) -> Command {
+    let mut command = gib(home, "json");
+    command.args([
+        "backup",
+        "-s",
+        "casa",
+        "-k",
+        "work",
+        "--continue",
+        operation,
+    ]);
+    command
+}
+
+#[test]
+fn uncertain_s3_publication_replays_the_same_slot_when_the_old_request_arrives_late() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    let report = home.path().join("source/report");
+    fs::write(&report, b"before interrupted publication").unwrap();
+    let previous = success(s3_backup(home.path()).output().unwrap());
+
+    fs::write(&report, b"staged before disconnect").unwrap();
+    server.bucket.lock().unwrap().generation_fault = s3::GenerationFault::DeliverLate;
+    let uncertain = s3_backup(home.path()).output().unwrap();
+    assert_eq!(uncertain.status.code(), Some(1), "{uncertain:?}");
+    let diagnostic = error(&uncertain);
+    assert_eq!(diagnostic["data"]["code"], "publication_uncertain");
+    let operation = diagnostic["data"]["operation_id"].as_str().unwrap();
+
+    let during = success(
+        s3_restore(home.path(), "latest", "during")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(during["snapshot_id"], previous["snapshot_id"]);
+    let pending = success(
+        gib(home.path(), "json")
+            .args(["backup", "pending", "-s", "casa", "-k", "work"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(pending["entries"][0]["status"], "resumable");
+    assert_eq!(pending["entries"][0]["operation_id"], operation);
+
+    fs::write(&report, b"changed after disconnect").unwrap();
+    let committed = success(s3_continue(home.path(), &operation[..12]).output().unwrap());
+    assert_eq!(committed["operation_id"], operation);
+    assert!(!server.deliver_late_generation());
+
+    let newest = success(s3_backup(home.path()).output().unwrap());
+    let replay = success(s3_continue(home.path(), operation).output().unwrap());
+    assert_eq!(replay["snapshot_id"], committed["snapshot_id"]);
+    assert_ne!(newest["snapshot_id"], committed["snapshot_id"]);
+    let restored = success(
+        s3_restore(
+            home.path(),
+            committed["snapshot_id"].as_str().unwrap(),
+            "restored",
+        )
+        .output()
+        .unwrap(),
+    );
+    assert_eq!(restored["snapshot_id"], committed["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("restored/report")).unwrap(),
+        b"staged before disconnect"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn s3_publication_confirms_a_lost_acknowledgement_even_after_interrupt() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"commit survives SIGINT").unwrap();
+
+    let (entered, release) = server.hold_next_generation();
+    server.bucket.lock().unwrap().generation_fault = s3::GenerationFault::LoseAcknowledgement;
+    let writer = s3_backup(home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    kill_process(
+        Pid::from_raw(writer.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    let committed = success(writer.wait_with_output().unwrap());
+    let operation = committed["operation_id"].as_str().unwrap();
+    let replay = success(s3_continue(home.path(), operation).output().unwrap());
+    assert_eq!(replay["snapshot_id"], committed["snapshot_id"]);
+    let latest = success(
+        s3_restore(home.path(), "latest", "latest")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(latest["snapshot_id"], committed["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("latest/report")).unwrap(),
+        b"commit survives SIGINT"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_s3_pending_backup_continues_after_its_same_host_process_is_killed() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(
+        home.path().join("source/report"),
+        b"staged by killed worker",
+    )
+    .unwrap();
+    let (entered, release) = server.hold_next_generation();
+    let mut writer = s3_backup(home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pending = || {
+        success(
+            gib(home.path(), "json")
+                .args(["backup", "pending", "-s", "casa", "-k", "work"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let active = pending();
+    assert_eq!(active["entries"][0]["status"], "active");
+    let operation = active["entries"][0]["operation_id"].as_str().unwrap();
+    writer.kill().unwrap();
+    assert!(!writer.wait().unwrap().success());
+    assert_eq!(pending()["entries"][0]["status"], "resumable");
+
+    let resumed = success(s3_continue(home.path(), operation).output().unwrap());
+    release.send(()).unwrap();
+    assert_eq!(resumed["operation_id"], operation);
+    let restored = success(
+        s3_restore(home.path(), "latest", "restored")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(restored["snapshot_id"], resumed["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("restored/report")).unwrap(),
+        b"staged by killed worker"
+    );
+    assert_eq!(pending()["entries"], json!([]));
+}
+
+#[test]
+fn a_failed_s3_cleanup_preserves_success_and_a_recheck_cleans_the_checkpoint() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"already committed").unwrap();
+    server.bucket.lock().unwrap().deny_pending_removal = true;
+    let output = s3_backup(home.path()).output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pending_cleanup_failed"));
+    let committed = success(output);
+    let operation = committed["operation_id"].as_str().unwrap();
+
+    let pending = success(
+        gib(home.path(), "json")
+            .args(["backup", "pending", "-s", "casa", "-k", "work"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(pending["entries"], json!([]));
+
+    server.bucket.lock().unwrap().deny_pending_removal = false;
+    let replay = s3_continue(home.path(), operation).output().unwrap();
+    assert!(replay.stderr.is_empty(), "{replay:?}");
+    assert_eq!(success(replay)["snapshot_id"], committed["snapshot_id"]);
+    assert!(
+        !server
+            .bucket
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .any(|key| key.contains("/pending/") || key.contains("/pending-work/"))
+    );
 }
