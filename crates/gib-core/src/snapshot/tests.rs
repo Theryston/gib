@@ -231,7 +231,7 @@ async fn a_persistently_unstable_source_does_not_publish() {
 
 mod pipeline {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::time::Duration;
 
     use super::*;
@@ -249,6 +249,15 @@ mod pipeline {
         local: Storage,
         traffic: Arc<Traffic>,
         delay: Duration,
+        metadata_failure: Option<Arc<MetadataFailure>>,
+    }
+
+    #[derive(Default)]
+    struct MetadataFailure {
+        prefix: &'static str,
+        started: AtomicUsize,
+        completed: AtomicUsize,
+        released: AtomicBool,
     }
 
     #[async_trait]
@@ -280,6 +289,28 @@ mod pipeline {
             if key.starts_with("locator-partition-") {
                 self.traffic.partition_writes.fetch_add(1, Relaxed);
             }
+            if let Some(fault) = &self.metadata_failure
+                && key.starts_with(fault.prefix)
+            {
+                if fault.started.fetch_add(1, Relaxed) == 0 {
+                    // Let the current-thread runtime enter the other scheduled writes.
+                    for _ in 0..16 {
+                        tokio::task::yield_now().await;
+                    }
+                    fault.released.store(true, Relaxed);
+                    fault.completed.fetch_add(1, Relaxed);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "metadata write failed",
+                    ));
+                }
+                while !fault.released.load(Relaxed) {
+                    tokio::task::yield_now().await;
+                }
+                let result = self.local.backend.create_if_absent(key, bytes).await;
+                fault.completed.fetch_add(1, Relaxed);
+                return result;
+            }
             self.local.backend.create_if_absent(key, bytes).await
         }
 
@@ -302,6 +333,53 @@ mod pipeline {
                 .backend
                 .create_file_if_absent(key, file, length, checksum)
                 .await
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_started_metadata_writes_when_a_required_write_fails() {
+        for prefix in ["tree-", "locator-partition-"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let source = fixture.path().join("source");
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("report"), b"committed").unwrap();
+            let local = Storage::local(fixture.path().join("repository")).unwrap();
+            let original = backup(BackupRequest::new(local.clone(), &source).without_cache())
+                .await
+                .unwrap();
+
+            for index in 0u32..100 {
+                fs::write(source.join(format!("file-{index:03}")), index.to_le_bytes()).unwrap();
+            }
+            let failure = Arc::new(MetadataFailure {
+                prefix,
+                ..MetadataFailure::default()
+            });
+            let storage = Storage::new(MeasuredStorage {
+                local: local.clone(),
+                traffic: Arc::default(),
+                delay: Duration::ZERO,
+                metadata_failure: Some(failure.clone()),
+            });
+            let error = backup(BackupRequest::new(storage, &source).without_cache())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, SnapshotError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied)
+            );
+            let started = failure.started.load(Relaxed);
+            assert!(
+                (2..=8).contains(&started),
+                "{prefix}: {started} writes started"
+            );
+            assert_eq!(failure.completed.load(Relaxed), started, "{prefix}");
+
+            let target = fixture.path().join("target");
+            let restored = restore(RestoreRequest::new(local, "latest", &target))
+                .await
+                .unwrap();
+            assert_eq!(restored.snapshot_id, original.snapshot_id);
+            assert_eq!(fs::read(target.join("report")).unwrap(), b"committed");
         }
     }
 
@@ -335,6 +413,7 @@ mod pipeline {
                 local: local.clone(),
                 traffic: traffic.clone(),
                 delay: Duration::from_millis(75),
+                metadata_failure: None,
             });
             let tuning = BackupTuning {
                 compress: 0,
@@ -374,6 +453,7 @@ mod pipeline {
             local,
             traffic: traffic.clone(),
             delay: Duration::ZERO,
+            metadata_failure: None,
         });
         let request = || {
             BackupRequest::new(storage.clone(), &source)
