@@ -238,15 +238,8 @@ fn a_failed_write_leaves_the_existing_preference_file_intact() {
     let existing = "author = 'Former Author <former@example.com>'\n";
     let path = write_config(home.path(), existing);
 
-    // Limit the new file to zero bytes while leaving the old file readable.
-    let error = Command::new("sh")
-        .current_dir(home.path())
-        .env("HOME", home.path())
+    let error = gib_with_zero_file_size_limit(home.path())
         .args([
-            "-c",
-            "ulimit -f 0 && trap '' XFSZ && exec \"$@\"",
-            "sh",
-            env!("CARGO_BIN_EXE_gib"),
             "config",
             "--author",
             "New Author <new@example.com>",
@@ -259,6 +252,22 @@ fn a_failed_write_leaves_the_existing_preference_file_intact() {
     assert!(message.contains(path.to_str().unwrap()), "{message:?}");
     assert!(message.contains("write"), "{message:?}");
     assert_eq!(std::fs::read_to_string(path).unwrap(), existing);
+}
+
+#[cfg(unix)]
+fn gib_with_zero_file_size_limit(home: &Path) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .current_dir(home)
+        .env("HOME", home)
+        .env("LC_ALL", "C")
+        .args([
+            "-c",
+            "ulimit -f 0 && trap '' XFSZ && exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_gib"),
+        ]);
+    command
 }
 
 fn write_config(home: &Path, contents: &str) -> std::path::PathBuf {
@@ -276,4 +285,273 @@ fn error_message(output: Output, code: &str) -> String {
     assert_eq!(response["type"], "error");
     assert_eq!(response["data"]["code"], code);
     response["data"]["message"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn whoami_migrates_an_author_written_by_gib_0_0_47() {
+    let home = tempfile::tempdir().unwrap();
+    // Produced by 0.0.47 with gib config --author 'Legacy Writer <legacy@example.com>'.
+    let legacy = include_bytes!("fixtures/v0.0.47-custom.msgpack");
+    let legacy_path = write_legacy_config(home.path(), legacy);
+    let toml_path = home.path().join(".gib/config.toml");
+
+    let output = gib(home.path(), home.path())
+        .args(["whoami", "--mode=json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        success_data(output),
+        json!({ "author": "Legacy Writer <legacy@example.com>" })
+    );
+    assert!(toml_path.is_file());
+    assert_eq!(std::fs::read(legacy_path).unwrap(), legacy);
+}
+
+fn write_legacy_config(home: &Path, contents: &[u8]) -> std::path::PathBuf {
+    let directory = home.join(".gib");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("config.msgpack");
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn legacy_preferences_with_trailing_bytes_are_reported_as_malformed() {
+    let home = tempfile::tempdir().unwrap();
+    let mut contents = include_bytes!("fixtures/v0.0.47-custom.msgpack").to_vec();
+    contents.push(0xc0);
+    let legacy_path = write_legacy_config(home.path(), &contents);
+
+    let output = gib(home.path(), home.path())
+        .args(["whoami", "--mode=json"])
+        .output()
+        .unwrap();
+
+    let message = error_message(output, "preferences_error");
+    assert!(
+        message.contains(legacy_path.to_str().unwrap()),
+        "{message:?}"
+    );
+    assert!(message.contains("trailing"), "{message:?}");
+    assert!(!home.path().join(".gib/config.toml").exists());
+    assert_eq!(std::fs::read(legacy_path).unwrap(), contents);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_concurrent_explicit_author_takes_precedence_over_migration() {
+    assert_concurrent_explicit_author_wins(include_bytes!("fixtures/v0.0.47-custom.msgpack"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_concurrent_toml_also_takes_precedence_over_a_legacy_decode_failure() {
+    assert_concurrent_explicit_author_wins(&[0xc1]);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_concurrent_explicit_author_wins(legacy: &[u8]) {
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let home = tempfile::tempdir().unwrap();
+    let legacy_path = write_legacy_config(home.path(), legacy);
+    let legacy_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&legacy_path)
+        .unwrap();
+    let fcntl = |operation, argument: libc::c_int| {
+        // The file descriptor stays open and these operations take integer arguments.
+        let result = unsafe { libc::fcntl(legacy_file.as_raw_fd(), operation, argument) };
+        assert_ne!(result, -1, "fcntl failed: {}", io::Error::last_os_error());
+        result
+    };
+
+    // A Linux write lease blocks whoami's open after it has found the TOML absent.
+    // Clear the lease's signal recipient so the test can poll for the blocked open.
+    fcntl(libc::F_SETLEASE, libc::F_WRLCK);
+    fcntl(libc::F_SETOWN, 0);
+    let mut migration = gib(home.path(), home.path())
+        .args(["whoami", "--mode=json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // A waiting reader requests a downgrade to a read lease.
+    let blocked = loop {
+        if fcntl(libc::F_GETLEASE, 0) == libc::F_RDLCK {
+            break true;
+        }
+        if migration.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let explicit_author = "Explicit Writer <explicit@example.com>";
+    let explicit = blocked.then(|| {
+        gib(home.path(), home.path())
+            .args(["config", "--author", explicit_author, "--mode=json"])
+            .output()
+    });
+    fcntl(libc::F_SETLEASE, libc::F_UNLCK);
+    let migrated = migration.wait_with_output().unwrap();
+
+    let explicit = explicit
+        .expect("whoami never waited to read config.msgpack")
+        .unwrap();
+    assert_eq!(success_data(explicit)["author"], explicit_author);
+    assert_eq!(success_data(migrated), json!({ "author": explicit_author }));
+    let subsequent = gib(home.path(), home.path())
+        .args(["whoami", "--mode=json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        success_data(subsequent),
+        json!({ "author": explicit_author })
+    );
+    assert_eq!(std::fs::read(legacy_path).unwrap(), legacy);
+}
+
+#[test]
+fn whoami_preserves_the_legacy_anonymous_author_and_reuses_the_toml() {
+    let home = tempfile::tempdir().unwrap();
+    // Produced by 0.0.47 with gib setup --no-recursive.
+    let legacy = include_bytes!("fixtures/v0.0.47-anonymous.msgpack");
+    let legacy_path = write_legacy_config(home.path(), legacy);
+    let toml_path = home.path().join(".gib/config.toml");
+    let author = "anonymous <anonymous@trygib.org>";
+
+    let output = gib(home.path(), home.path())
+        .arg("whoami")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), author);
+    let migrated = std::fs::read(&toml_path).unwrap();
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy);
+
+    std::fs::write(&legacy_path, [0xc1]).unwrap();
+    let later = gib(home.path(), home.path())
+        .args(["whoami", "--mode=json"])
+        .output()
+        .unwrap();
+    assert_eq!(success_data(later), json!({ "author": author }));
+    assert_eq!(std::fs::read(toml_path).unwrap(), migrated);
+}
+
+#[test]
+fn existing_toml_takes_precedence_over_a_valid_legacy_author() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = include_bytes!("fixtures/v0.0.47-custom.msgpack");
+    let legacy_path = write_legacy_config(home.path(), legacy);
+    let current_author = "Current Writer <current@example.com>";
+
+    for (toml, expected_author) in [
+        (
+            "author = 'Current Writer <current@example.com>'\n",
+            json!(current_author),
+        ),
+        ("color = false\n", Value::Null),
+    ] {
+        let toml_path = write_config(home.path(), toml);
+        let output = gib(home.path(), home.path())
+            .args(["whoami", "--mode=json"])
+            .output()
+            .unwrap();
+        assert_eq!(success_data(output), json!({ "author": expected_author }));
+        assert_eq!(std::fs::read_to_string(toml_path).unwrap(), toml);
+    }
+
+    for (toml, cause) in [
+        ("author = [\n", "parse"),
+        ("author = 'Invalid <email>'\n", "email address"),
+    ] {
+        let toml_path = write_config(home.path(), toml);
+        let output = gib(home.path(), home.path())
+            .args(["whoami", "--mode=json"])
+            .output()
+            .unwrap();
+        let message = error_message(output, "preferences_error");
+        assert!(message.contains(toml_path.to_str().unwrap()), "{message:?}");
+        assert!(message.contains(cause), "{message:?}");
+        assert_eq!(std::fs::read_to_string(toml_path).unwrap(), toml);
+    }
+    assert_eq!(std::fs::read(legacy_path).unwrap(), legacy);
+}
+
+#[test]
+fn legacy_preferences_report_decode_and_author_validation_errors() {
+    let home = tempfile::tempdir().unwrap();
+
+    for (contents, cause) in [
+        (b"\x91\xd9\x04abc".as_slice(), "unexpected end of file"),
+        (b"\x91\xa9not valid".as_slice(), "Name <email>"),
+    ] {
+        let legacy_path = write_legacy_config(home.path(), contents);
+        let output = gib(home.path(), home.path())
+            .args(["whoami", "--mode=json"])
+            .output()
+            .unwrap();
+        let message = error_message(output, "preferences_error");
+        assert!(
+            message.contains(legacy_path.to_str().unwrap()),
+            "{message:?}"
+        );
+        assert!(message.contains(cause), "{message:?}");
+        assert!(!home.path().join(".gib/config.toml").exists());
+        assert_eq!(std::fs::read(legacy_path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn an_unreadable_legacy_preference_reports_the_path_and_cause() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy_path = home.path().join(".gib/config.msgpack");
+    std::fs::create_dir_all(&legacy_path).unwrap();
+
+    let output = gib(home.path(), home.path())
+        .arg("whoami")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.contains(legacy_path.to_str().unwrap()),
+        "{message:?}"
+    );
+    assert!(message.contains("expected a regular file"), "{message:?}");
+    assert!(!home.path().join(".gib/config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_migration_write_leaves_no_partial_preference_file() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = include_bytes!("fixtures/v0.0.47-custom.msgpack");
+    let legacy_path = write_legacy_config(home.path(), legacy);
+    let toml_path = home.path().join(".gib/config.toml");
+
+    let output = gib_with_zero_file_size_limit(home.path())
+        .args(["whoami", "--mode=json"])
+        .output()
+        .unwrap();
+
+    let message = error_message(output, "preferences_error");
+    assert!(message.contains(toml_path.to_str().unwrap()), "{message:?}");
+    assert!(message.contains("File too large"), "{message:?}");
+    assert_eq!(std::fs::read(legacy_path).unwrap(), legacy);
+    assert_eq!(
+        std::fs::read_dir(home.path().join(".gib")).unwrap().count(),
+        1
+    );
 }
