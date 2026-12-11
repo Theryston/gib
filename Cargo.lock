@@ -695,6 +695,7 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "roxmltree",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

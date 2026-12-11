@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::format::{self, ChangeRecord, Digest, Manifest, TreeChange};
+use super::format::{self, ChangeRecord, Digest, Locator, Manifest, TreeChange};
 use super::source::Captured;
-use super::{SnapshotError, SnapshotId};
+use super::{BackupWarning, SnapshotError, SnapshotId};
 use crate::storage::CreateOutcome;
 use crate::{RepositoryId, Storage};
 
@@ -22,28 +22,55 @@ pub(super) struct Published {
     pub id: SnapshotId,
     pub file_count: u64,
     pub logical_bytes: u64,
+    pub source_bytes_read: u64,
+    pub reused_logical_bytes: u64,
+    pub warnings: Vec<BackupWarning>,
+}
+
+pub(super) struct Predecessor {
+    pub generation: Option<Generation>,
+    pub manifest: Option<Manifest>,
+    pub locator: Locator,
 }
 
 pub(super) async fn publish(
     storage: &Storage,
     repository_id: RepositoryId,
-    previous: Option<Generation>,
+    predecessor: Predecessor,
     captured: Captured,
     author: Option<String>,
     message: Option<String>,
 ) -> Result<Published, SnapshotError> {
+    let Predecessor {
+        generation: previous,
+        manifest: previous_snapshot,
+        mut locator,
+    } = predecessor;
     let sequence = next_generation(previous.as_ref().map_or(0, |previous| previous.sequence))?;
     let mut random = [0; 16];
     getrandom::fill(&mut random)
         .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
     let id = SnapshotId(uuid::Builder::from_random_bytes(random).into_uuid());
 
-    let locator = captured.pack.seal(storage).await?;
-    let tree = format::put_object(storage, format::TREE, &captured.tree).await?;
-    let locator = format::put_object(storage, format::LOCATOR, &locator).await?;
+    let new_records = captured.pack.seal(storage).await?;
+    let locator = match &previous_snapshot {
+        Some(manifest) if new_records.is_empty() => manifest.locator,
+        _ => {
+            locator.extend(new_records);
+            format::put_object(storage, format::LOCATOR, &locator).await?
+        }
+    };
+    let tree_bytes = format::encode(&captured.tree)?;
+    let tree = Digest::of(&tree_bytes);
+    if previous_snapshot
+        .as_ref()
+        .is_none_or(|manifest| manifest.tree != tree)
+    {
+        format::put_bytes(storage, format::TREE, &tree_bytes).await?;
+    }
     let predecessor = previous.as_ref().map(|previous| previous.snapshot_id);
-    let change = if let Some(previous) = &previous {
-        let before = load_snapshot(storage, previous).await?.tree;
+    let change = if let Some(previous) = previous_snapshot {
+        let before = previous.tree;
         if before == tree {
             TreeChange::Unchanged
         } else {
@@ -96,11 +123,20 @@ pub(super) async fn publish(
         .await
         .map_err(|error| format::storage_error(storage, &key, error))?
     {
-        CreateOutcome::Created => Ok(Published {
-            id,
-            file_count: captured.file_count,
-            logical_bytes: captured.logical_bytes,
-        }),
+        CreateOutcome::Created => {
+            if let Some(cache) = captured.cache {
+                // A disposable local write cannot change a confirmed publication.
+                let _ = tokio::task::spawn_blocking(move || cache.save(id)).await;
+            }
+            Ok(Published {
+                id,
+                file_count: captured.file_count,
+                logical_bytes: captured.logical_bytes,
+                source_bytes_read: captured.source_bytes_read,
+                reused_logical_bytes: captured.reused_logical_bytes,
+                warnings: captured.warnings,
+            })
+        }
         CreateOutcome::AlreadyExists => Err(SnapshotError::PublicationConflict),
     }
 }
@@ -208,7 +244,7 @@ async fn load_generation(
     Ok(generation)
 }
 
-async fn load_snapshot(
+pub(super) async fn load_snapshot(
     storage: &Storage,
     generation: &Generation,
 ) -> Result<Manifest, SnapshotError> {

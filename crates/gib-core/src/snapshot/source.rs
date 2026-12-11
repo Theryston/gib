@@ -1,23 +1,38 @@
-use std::collections::BTreeSet;
-use std::fs;
+mod cache;
+mod fs;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs as std_fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::format::{Digest, EntryKind, RelativePath, Tree, TreeEntry};
-use super::pack::PackBuilder;
-use super::{SnapshotError, at};
-use crate::{BackupExclusion, Storage};
+use self::fs::{Directory, Fingerprint, Info, Kind};
+use super::format::{Digest, EntryKind, Locator, RelativePath, Tree, TreeEntry};
+use super::native::{EntryMetadata, NativeString, Permissions};
+use super::pack::{self, PackBuilder};
+use super::{BackupWarning, SnapshotError, SnapshotId, at};
+use crate::{BackupExclusion, RepositoryId, Storage};
 
 pub(super) struct Captured {
     pub tree: Tree,
     pub pack: PackBuilder,
     pub file_count: u64,
     pub logical_bytes: u64,
+    pub source_bytes_read: u64,
+    pub reused_logical_bytes: u64,
+    pub warnings: Vec<BackupWarning>,
+    pub cache: Option<cache::Cache>,
 }
 
-pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<PathBuf, SnapshotError> {
+pub(super) struct SourceRoot {
+    path: PathBuf,
+    directory: Directory,
+}
+
+pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<SourceRoot, SnapshotError> {
     let root = at(source, source.canonicalize())?;
-    at(&root, fs::read_dir(&root))?;
+    let directory = at(&root, Directory::root(&root))?;
     if let Some(repository) = storage.backend.local_root() {
         let repository = at(repository, resolve_location(repository))?;
         if root.starts_with(&repository) || repository.starts_with(&root) {
@@ -27,11 +42,14 @@ pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<PathBuf, 
             });
         }
     }
-    Ok(root)
+    Ok(SourceRoot {
+        path: root,
+        directory,
+    })
 }
 
 pub(super) fn resolve_location(path: &Path) -> io::Result<PathBuf> {
-    match fs::symlink_metadata(path) {
+    match std_fs::symlink_metadata(path) {
         Ok(_) => path.canonicalize(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or(error)?;
@@ -47,21 +65,67 @@ pub(super) fn resolve_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+pub(super) struct ScanOptions<'a> {
+    pub exclusions: &'a BTreeSet<BackupExclusion>,
+    pub local_storage_roots: &'a [PathBuf],
+    pub cache_directory: Option<&'a Path>,
+    pub reuse_cache: bool,
+    pub repository_id: RepositoryId,
+    pub predecessor: Option<(SnapshotId, Tree)>,
+    pub locator: &'a Locator,
+}
+
 pub(super) fn capture(
-    root: &Path,
-    exclusions: &BTreeSet<BackupExclusion>,
-    local_storage_roots: &[PathBuf],
+    root: &SourceRoot,
+    options: ScanOptions<'_>,
 ) -> Result<Captured, SnapshotError> {
-    let policy = ScanPolicy {
-        exclusions,
-        storage_roots: local_storage_roots
-            .iter()
-            .filter_map(|root| {
-                let path = root.canonicalize().ok()?;
-                let metadata = fs::metadata(&path).ok()?;
-                metadata.is_dir().then_some((path, metadata))
+    let mut storage_roots = BTreeMap::new();
+    for registered in options.local_storage_roots {
+        if let Ok(path) = registered.canonicalize() {
+            let identity = fs::path_info(&path)
+                .ok()
+                .and_then(|info| info.fingerprint.identity);
+            storage_roots.insert(path, identity);
+        }
+    }
+    let root_info = at(&root.path, root.directory.info())?;
+    let cache = options.cache_directory.and_then(|directory| {
+        cache::Cache::prepare(
+            directory,
+            &root.path,
+            root_info.fingerprint.identity,
+            options.repository_id,
+            options.exclusions.iter(),
+            storage_roots
+                .iter()
+                .map(|(path, identity)| (path.clone(), *identity)),
+        )
+    });
+    let cache_directory = cache.as_ref().map(|cache| cache.directory().to_owned());
+    let reuse = if options.reuse_cache {
+        cache
+            .as_ref()
+            .zip(options.predecessor)
+            .and_then(|(cache, (snapshot, tree))| {
+                let fingerprints = cache.load(snapshot)?;
+                Some(Reuse {
+                    fingerprints,
+                    entries: tree
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.path, entry.kind))
+                        .collect(),
+                })
             })
-            .collect(),
+    } else {
+        None
+    };
+    let policy = ScanPolicy {
+        exclusions: options.exclusions,
+        storage_roots,
+        cache_directory,
+        locator: options.locator,
+        reuse,
     };
     let mut captured = Captured {
         tree: Tree {
@@ -70,115 +134,311 @@ pub(super) fn capture(
         pack: PackBuilder::new(),
         file_count: 0,
         logical_bytes: 0,
+        source_bytes_read: 0,
+        reused_logical_bytes: 0,
+        warnings: Vec::new(),
+        cache,
     };
-    walk(root, Path::new(""), &policy, &mut captured)?;
+    let mut entries = Vec::new();
+    walk_directory(
+        root,
+        Path::new(""),
+        root_info,
+        &policy,
+        &mut captured,
+        &mut entries,
+    )?;
+    let mut next = 0;
+    while let Some(entry) = entries.get(next) {
+        next += 1;
+        if let Some(info) = entry.directory {
+            let path = entry.tree.path.to_path()?;
+            walk_directory(root, &path, info, &policy, &mut captured, &mut entries)?;
+        }
+    }
+    captured.tree.entries = entries.into_iter().map(|entry| entry.tree).collect();
+    captured
+        .tree
+        .entries
+        .sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok(captured)
+}
+
+struct Reuse {
+    fingerprints: BTreeMap<RelativePath, Fingerprint>,
+    entries: BTreeMap<RelativePath, EntryKind>,
 }
 
 struct ScanPolicy<'a> {
     exclusions: &'a BTreeSet<BackupExclusion>,
-    storage_roots: Vec<(PathBuf, fs::Metadata)>,
+    storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
+    cache_directory: Option<PathBuf>,
+    locator: &'a Locator,
+    reuse: Option<Reuse>,
 }
 
 impl ScanPolicy<'_> {
-    fn is_registered_storage(&self, path: &Path, metadata: &fs::Metadata) -> bool {
-        self.storage_roots
-            .iter()
-            .any(|(registered, identity)| registered == path || same_directory(identity, metadata))
+    fn prune_directory(&self, path: &Path, info: Info) -> bool {
+        self.cache_directory.as_deref() == Some(path)
+            || self.storage_roots.contains_key(path)
+            || info.fingerprint.identity.is_some_and(|identity| {
+                self.storage_roots
+                    .values()
+                    .any(|registered| *registered == Some(identity))
+            })
+    }
+
+    fn known_chunk(&self, digest: &Digest) -> bool {
+        self.locator.get(digest).is_some_and(pack::valid_reference)
+    }
+
+    fn cached_entry(&self, path: &RelativePath, fingerprint: Fingerprint) -> Option<EntryKind> {
+        let reuse = self.reuse.as_ref()?;
+        if !fingerprint.is_trustworthy() || reuse.fingerprints.get(path) != Some(&fingerprint) {
+            return None;
+        }
+        let EntryKind::File {
+            content,
+            length,
+            chunks,
+        } = reuse.entries.get(path)?
+        else {
+            return None;
+        };
+        if *length != fingerprint.length
+            || (*length == 0) != chunks.is_empty()
+            || !chunks.iter().all(|chunk| self.known_chunk(chunk))
+        {
+            return None;
+        }
+        Some(EntryKind::File {
+            content: *content,
+            length: *length,
+            chunks: chunks.clone(),
+        })
     }
 }
 
-#[cfg(unix)]
-fn same_directory(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (left.dev(), left.ino()) == (right.dev(), right.ino())
+struct ScannedEntry {
+    tree: TreeEntry,
+    directory: Option<Info>,
 }
 
-#[cfg(not(unix))]
-fn same_directory(_: &fs::Metadata, _: &fs::Metadata) -> bool {
-    false
-}
-
-fn walk(
-    root: &Path,
+fn walk_directory(
+    root: &SourceRoot,
     parent: &Path,
+    expected: Info,
     policy: &ScanPolicy<'_>,
     captured: &mut Captured,
+    entries: &mut Vec<ScannedEntry>,
 ) -> Result<(), SnapshotError> {
-    let directory = root.join(parent);
-    let entries = at(&directory, fs::read_dir(&directory))?;
-    let mut names = at(
-        &directory,
-        entries
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<io::Result<Vec<_>>>(),
-    )?;
-    names.sort();
-
-    for name in names {
+    let path = root.path.join(parent);
+    let directory = at(&path, root.directory.open_relative(parent))?;
+    let before = at(&path, directory.info())?;
+    if !expected.is_same_directory(before) {
+        return Err(unstable(&path));
+    }
+    for name in at(&path, directory.names())? {
+        let name = at(&path, name)?;
         if policy.exclusions.contains(name.as_os_str()) {
             continue;
         }
-        let relative = parent.join(name);
-        let path = root.join(&relative);
-        let metadata = at(&path, fs::symlink_metadata(&path))?;
-        if metadata.is_dir() && policy.is_registered_storage(&path, &metadata) {
-            continue;
-        }
+        let relative = parent.join(&name);
+        let absolute = path.join(&name);
         let path_in_tree = RelativePath::from_path(&relative)?;
-        let kind = if metadata.is_dir() {
-            EntryKind::Directory
-        } else if metadata.is_file() {
-            let bytes = read_stable_file(&path, &metadata)?;
-            let length = bytes.len() as u64;
-            let content = Digest::of(&bytes);
-            let chunks = if bytes.is_empty() {
-                Vec::new()
-            } else {
-                captured.pack.add(content, &bytes);
-                vec![content]
-            };
-            captured.file_count += 1;
-            captured.logical_bytes += length;
-            EntryKind::File {
-                content,
-                length,
-                chunks,
-            }
-        } else {
-            return Err(SnapshotError::UnsupportedSourceEntry(path));
-        };
-        captured.tree.entries.push(TreeEntry {
-            path: path_in_tree,
-            kind,
-        });
-        if metadata.is_dir() {
-            walk(root, &relative, policy, captured)?;
+        if let Some((kind, metadata, info)) = capture_entry(
+            &directory,
+            &name,
+            &absolute,
+            &path_in_tree,
+            policy,
+            captured,
+        )? {
+            entries.push(ScannedEntry {
+                tree: TreeEntry {
+                    path: path_in_tree,
+                    kind,
+                    metadata,
+                },
+                directory: (info.kind == Kind::Directory).then_some(info),
+            });
         }
+    }
+    // If the directory was moved outside the root during the scan, a saved
+    // handle could still read it. Confirm the name still identifies it.
+    let after = at(
+        &path,
+        root.directory
+            .open_relative(parent)
+            .and_then(|directory| directory.info()),
+    )?;
+    if !before.is_same_directory(after) {
+        return Err(unstable(&path));
     }
     Ok(())
 }
 
-fn read_stable_file(path: &Path, metadata: &fs::Metadata) -> Result<Vec<u8>, SnapshotError> {
-    let mut file = at(path, fs::File::open(path))?;
+fn capture_entry(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    path_in_tree: &RelativePath,
+    policy: &ScanPolicy<'_>,
+    captured: &mut Captured,
+) -> Result<Option<(EntryKind, EntryMetadata, Info)>, SnapshotError> {
+    for _ in 0..3 {
+        let Some(info) = inspect(parent, name, path)? else {
+            return Ok(None);
+        };
+        let fingerprint = info.fingerprint;
+        let (kind, metadata) = match info.kind {
+            Kind::Directory if policy.prune_directory(path, info) => return Ok(None),
+            Kind::Directory => (
+                EntryKind::Directory,
+                EntryMetadata {
+                    permissions: fingerprint.mode.map(Permissions::Unix),
+                    modified: None,
+                },
+            ),
+            Kind::Unsupported(entry_type) => {
+                captured.warnings.push(BackupWarning::UnsupportedEntry {
+                    path: path_in_tree.to_path()?,
+                    entry_type,
+                });
+                return Ok(None);
+            }
+            Kind::Symlink { directory } => {
+                let target = match parent.read_link(name) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if entry_changed(parent, name, path, info)? {
+                            continue;
+                        }
+                        return Err(SnapshotError::io(path, error));
+                    }
+                };
+                if entry_changed(parent, name, path, info)? {
+                    continue;
+                }
+                (
+                    EntryKind::Symlink {
+                        target: NativeString::from_os(target.as_os_str()),
+                        directory,
+                    },
+                    EntryMetadata::default(),
+                )
+            }
+            Kind::Regular => {
+                let kind = if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
+                    if entry_changed(parent, name, path, info)? {
+                        continue;
+                    }
+                    captured.reused_logical_bytes += fingerprint.length;
+                    cached
+                } else {
+                    let Some(bytes) = read_stable_file(
+                        parent,
+                        name,
+                        path,
+                        info,
+                        &mut captured.source_bytes_read,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let content = Digest::of(&bytes);
+                    let chunks = if bytes.is_empty() {
+                        Vec::new()
+                    } else {
+                        if !policy.known_chunk(&content) {
+                            captured.pack.add(content, &bytes);
+                        }
+                        vec![content]
+                    };
+                    EntryKind::File {
+                        content,
+                        length: fingerprint.length,
+                        chunks,
+                    }
+                };
+                captured.file_count += 1;
+                captured.logical_bytes += fingerprint.length;
+                if fingerprint.is_trustworthy()
+                    && let Some(cache) = &mut captured.cache
+                {
+                    cache.entries.insert(path_in_tree.clone(), fingerprint);
+                }
+                (kind, fingerprint.file_metadata(name))
+            }
+        };
+        return Ok(Some((kind, metadata, info)));
+    }
+    Err(unstable(path))
+}
+
+fn inspect(parent: &Directory, name: &OsStr, path: &Path) -> Result<Option<Info>, SnapshotError> {
+    match parent.entry_info(name) {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent_path = path.parent().expect("source entry has a parent");
+            for entry in at(parent_path, parent.names())? {
+                if at(parent_path, entry)? == name {
+                    return at(path, parent.entry_info(name)).map(Some);
+                }
+            }
+            match parent.entry_info(name) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                result => at(path, result).map(Some),
+            }
+        }
+        Err(error) => Err(SnapshotError::io(path, error)),
+    }
+}
+
+fn entry_changed(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+) -> Result<bool, SnapshotError> {
+    Ok(inspect(parent, name, path)? != Some(before))
+}
+
+fn unstable(path: &Path) -> SnapshotError {
+    SnapshotError::io(path, io::Error::other("Source changed during backup"))
+}
+
+fn read_stable_file(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+    bytes_read: &mut u64,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
+    let mut file = match parent.open_file(name) {
+        Ok(file) => file,
+        Err(error) => {
+            if entry_changed(parent, name, path, before)? {
+                return Ok(None);
+            }
+            return Err(SnapshotError::io(path, error));
+        }
+    };
+    if at(path, fs::file_info(&file))? != before {
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     // A growing file must fail the capture instead of extending the read indefinitely.
-    at(
-        path,
-        (&mut file)
-            .take(metadata.len().saturating_add(1))
-            .read_to_end(&mut bytes),
-    )?;
-    let after = at(path, file.metadata())?;
-    if !after.is_file()
-        || after.len() != metadata.len()
-        || bytes.len() as u64 != after.len()
-        || at(path, metadata.modified())? != at(path, after.modified())?
-    {
-        return Err(SnapshotError::io(
-            path,
-            io::Error::other("Source changed during backup"),
-        ));
+    let read = (&mut file)
+        .take(before.fingerprint.length.saturating_add(1))
+        .read_to_end(&mut bytes);
+    *bytes_read += bytes.len() as u64;
+    if at(path, fs::file_info(&file))? != before || entry_changed(parent, name, path, before)? {
+        return Ok(None);
     }
-    Ok(bytes)
+    at(path, read)?;
+    if bytes.len() as u64 != before.fingerprint.length {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
