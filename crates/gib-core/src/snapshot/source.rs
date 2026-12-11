@@ -1,5 +1,7 @@
 mod cache;
 mod fs;
+
+use std::cell::Cell;
 mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,6 +9,7 @@ use std::ffi::OsStr;
 use std::fs as std_fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub(super) use self::fs::Fingerprint;
 use self::fs::{Directory, Info, Kind};
@@ -160,6 +163,41 @@ pub(super) struct ScanOptions<'a> {
     pub cancellation: &'a BackupCancellation,
     pub operation_id: super::BackupOperationId,
     pub pending_files: BTreeMap<RelativePath, CheckpointFile>,
+    pub report: Option<ScanReport>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ScanActivity {
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub source_bytes_read: u64,
+}
+
+pub(super) struct ScanReport {
+    updates: tokio::sync::watch::Sender<ScanActivity>,
+    activity: Cell<ScanActivity>,
+    last_update: Cell<Instant>,
+}
+
+impl ScanReport {
+    pub(super) fn new(updates: tokio::sync::watch::Sender<ScanActivity>) -> Self {
+        Self {
+            updates,
+            activity: Cell::default(),
+            last_update: Cell::new(Instant::now()),
+        }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut ScanActivity)) {
+        let mut activity = self.activity.get();
+        change(&mut activity);
+        self.activity.set(activity);
+        let now = Instant::now();
+        if now.duration_since(self.last_update.get()) >= Duration::from_millis(200) {
+            self.last_update.set(now);
+            self.updates.send_replace(activity);
+        }
+    }
 }
 
 pub(super) fn capture(
@@ -232,6 +270,7 @@ pub(super) fn capture(
         cancellation: options.cancellation,
         operation_id: options.operation_id,
         pending_files: options.pending_files,
+        report: options.report,
     };
     let mut captured = Captured {
         tree: Tree {
@@ -299,6 +338,7 @@ struct ScanPolicy<'a> {
     cancellation: &'a BackupCancellation,
     operation_id: super::BackupOperationId,
     pending_files: BTreeMap<RelativePath, CheckpointFile>,
+    report: Option<ScanReport>,
 }
 
 impl ScanPolicy<'_> {
@@ -504,6 +544,12 @@ fn capture_entry(
                     };
                 captured.file_count += 1;
                 captured.logical_bytes += fingerprint.length;
+                if let Some(report) = &policy.report {
+                    report.update(|activity| {
+                        activity.file_count = captured.file_count;
+                        activity.logical_bytes = captured.logical_bytes;
+                    });
+                }
                 if metadata.is_trustworthy() {
                     if let Some(cache) = &mut captured.cache {
                         cache.entries.insert(path_in_tree.clone(), metadata);
@@ -593,6 +639,7 @@ fn read_stable_file(
             file: &mut file,
             bytes_read,
             cancellation: policy.cancellation,
+            report: policy.report.as_ref(),
         },
         before.fingerprint.length.saturating_add(1),
     );
@@ -615,6 +662,7 @@ struct CountedReader<'a> {
     file: &'a mut std_fs::File,
     bytes_read: &'a mut u64,
     cancellation: &'a BackupCancellation,
+    report: Option<&'a ScanReport>,
 }
 
 impl Read for CountedReader<'_> {
@@ -622,6 +670,9 @@ impl Read for CountedReader<'_> {
         self.cancellation.check(None).map_err(io::Error::other)?;
         let bytes = self.file.read(buffer)?;
         *self.bytes_read += bytes as u64;
+        if let Some(report) = self.report {
+            report.update(|activity| activity.source_bytes_read = *self.bytes_read);
+        }
         Ok(bytes)
     }
 }

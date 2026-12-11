@@ -357,6 +357,9 @@ fn terminal_mode_reports_the_committed_snapshot_and_verified_restore() {
     let message = String::from_utf8(output.stdout).unwrap();
     assert!(message.contains("Committed snapshot"));
     assert!(message.contains(repository));
+    assert!(message.contains("1 file") && message.contains("in snapshot"));
+    assert!(message.contains("No new file data"));
+    assert!(!message.contains("Scanning source") && !message.contains('\x1b'));
 
     let output = run(
         "restore",
@@ -367,7 +370,8 @@ fn terminal_mode_reports_the_committed_snapshot_and_verified_restore() {
         "{output:?}"
     );
     let message = String::from_utf8(output.stdout).unwrap();
-    assert!(message.contains("Restored 1 files"));
+    assert!(message.contains("Restore complete  ·  ") && message.contains("1 file restored"));
+    assert!(!message.contains("Restoring files") && !message.contains('\x1b'));
     assert!(message.contains(snapshot) && message.contains(repository));
     assert_eq!(
         fs::read(fixture.root().join("terminal/report")).unwrap(),
@@ -918,6 +922,7 @@ fn json_progress_is_explicit_and_precedes_the_confirmed_backup() {
         assert_eq!(line["type"], "progress");
         assert_eq!(line["data"]["phase"], phase);
         assert_eq!(line["data"]["operation_id"], outcome["operation_id"]);
+        assert_eq!(line["data"].as_object().unwrap().len(), 5);
     }
     assert_eq!(lines.len(), 5);
 }
@@ -1710,7 +1715,7 @@ fn restores_overlapping_literal_selections_from_a_unique_snapshot_prefix() {
 }
 
 #[test]
-fn json_restore_requires_only_values_and_resolves_a_configured_target() {
+fn json_restore_defaults_to_the_working_directory_and_resolves_repository_keys() {
     let fixture = Fixture::new();
     let source = fixture.root().join("source");
     fs::create_dir(&source).unwrap();
@@ -1748,34 +1753,71 @@ fn json_restore_requires_only_values_and_resolves_a_configured_target() {
             .unwrap(),
     );
     assert_eq!(
-        fs::read_to_string(fixture.root().join("configured/report")).unwrap(),
+        fs::read_to_string(fixture.root().join("report")).unwrap(),
         "saved report"
     );
+    assert!(!fixture.root().join("configured").exists());
+
+    fs::write(
+        fixture.root().join("gib.toml"),
+        "[repository]\nstorage = 'local'\nkey = 'absent'\n",
+    )
+    .unwrap();
     success(
         fixture
             .command()
-            .args(["restore", "--backup", "latest", "--target-path", "explicit"])
+            .args([
+                "restore",
+                "--backup",
+                "latest",
+                "--key",
+                "work",
+                "--target-path",
+                "explicit",
+            ])
             .output()
             .unwrap(),
     );
     assert!(fixture.root().join("explicit/report").is_file());
 
-    let output = fixture
+    let working = fixture.root().join("Work");
+    fs::create_dir(&working).unwrap();
+    success(
+        fixture
+            .command()
+            .current_dir(&working)
+            .args([
+                "restore",
+                "--no-config",
+                "-s",
+                "local",
+                "--backup",
+                "latest",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(working.join("report")).unwrap(),
+        "saved report"
+    );
+    let invalid = fixture.root().join("Invalid key");
+    fs::create_dir(&invalid).unwrap();
+    let failure = fixture
         .command()
+        .current_dir(&invalid)
         .args([
             "restore",
             "--no-config",
             "-s",
             "local",
-            "-k",
-            "work",
             "--backup",
             "latest",
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--target-path"));
+    assert_eq!(failure.status.code(), Some(2), "{failure:?}");
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("--key"));
 }
 
 #[cfg(unix)]

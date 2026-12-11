@@ -81,6 +81,10 @@ impl PackBuilder {
         self.scratch.path()
     }
 
+    pub(super) fn work_bytes(&self) -> u64 {
+        self.ranges.values().map(|range| range.length as u64).sum()
+    }
+
     pub(super) fn stage_file(
         &mut self,
         path: &Path,
@@ -209,7 +213,7 @@ impl PackBuilder {
         cancellation: &BackupCancellation,
         operation_id: BackupOperationId,
         work: &mut super::pending::Work<'_>,
-        report_upload: impl FnMut(u64),
+        report_work: impl FnMut(u64, u64),
     ) -> Result<(Locator, TransferStats), SnapshotError> {
         cancellation.check(Some(operation_id))?;
         let mut salt = [0; REPAIR_SALT_SIZE];
@@ -232,7 +236,7 @@ impl PackBuilder {
             current: None,
             entries: Locator::new(),
             stats,
-            report_upload,
+            report_work,
             work,
             cancellation,
             operation_id,
@@ -248,6 +252,7 @@ impl PackBuilder {
                 candidates.next_if(|(digest, _)| locator::partition(*digest) == group)
             {
                 if staged.contains_key(&digest) {
+                    output.report_completed(range.length as u64);
                     continue;
                 }
                 if let Some(record) = existing.get(&digest) {
@@ -256,6 +261,7 @@ impl PackBuilder {
                             "invalid pack range for chunk {digest}"
                         )));
                     }
+                    output.report_completed(range.length as u64);
                     continue;
                 }
                 jobs.push((digest, range));
@@ -279,14 +285,18 @@ struct Assembler<'a, 'work, 'storage, F> {
     current: Option<OpenPack>,
     entries: Locator,
     stats: TransferStats,
-    report_upload: F,
+    report_work: F,
     work: &'work mut super::pending::Work<'storage>,
     cancellation: &'a BackupCancellation,
     operation_id: BackupOperationId,
     salt: Option<[u8; REPAIR_SALT_SIZE]>,
 }
 
-impl<F: FnMut(u64)> Assembler<'_, '_, '_, F> {
+impl<F: FnMut(u64, u64)> Assembler<'_, '_, '_, F> {
+    fn report_completed(&mut self, bytes: u64) {
+        (self.report_work)(bytes, self.stats.data_pack_bytes_uploaded);
+    }
+
     async fn transform(&mut self, jobs: &mut Vec<(Digest, RawRange)>) -> Result<(), SnapshotError> {
         self.cancellation.check(Some(self.operation_id))?;
         self.stats.peak_reserved_bytes = self
@@ -381,12 +391,12 @@ impl<F: FnMut(u64)> Assembler<'_, '_, '_, F> {
             CreateOutcome::Created => {
                 self.stats.uploaded_bytes += pack.length;
                 self.stats.data_pack_bytes_uploaded += pack.length;
-                (self.report_upload)(self.stats.data_pack_bytes_uploaded);
             }
             CreateOutcome::AlreadyExists => {
                 format::verify_file(self.storage, &key, digest, pack.length).await?;
             }
         }
+        self.report_completed(pack.raw_bytes);
         let records: Locator = pack
             .ranges
             .into_iter()
@@ -420,6 +430,7 @@ struct OpenPack {
     file: File,
     hash: Sha256,
     length: u64,
+    raw_bytes: u64,
     ranges: Vec<(Digest, u64, u64, Codec, Option<usize>)>,
 }
 
@@ -441,6 +452,7 @@ impl OpenPack {
             file,
             hash,
             length,
+            raw_bytes: 0,
             ranges: Vec::new(),
         })
     }
@@ -468,6 +480,7 @@ impl OpenPack {
         self.ranges
             .push((digest, self.length, stored_length, codec, decoded_length));
         self.length += stored_length;
+        self.raw_bytes += raw_length as u64;
         Ok(())
     }
 }

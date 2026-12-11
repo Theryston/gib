@@ -128,6 +128,13 @@ pub struct RestoreProgress<'a> {
     pub path: Option<&'a Path>,
     pub file_count: u64,
     pub logical_bytes: u64,
+    /// Regular files whose restore attempt has finished, including skipped and failed files.
+    pub files_checked: usize,
+    /// Regular files in the execution plan.
+    pub files_total: usize,
+    /// Logical bytes represented by the files checked and by the full file plan.
+    pub bytes_checked: u64,
+    pub bytes_total: u64,
 }
 
 /// A reviewed restore anchored to a committed snapshot and destination observations.

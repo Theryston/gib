@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,7 @@ use crate::mode::Mode;
 use crate::preferences::{Preferences, PreferencesError};
 use crate::project_config;
 use crate::storage_command;
+use crate::terminal::backup::BackupDisplay;
 
 pub(crate) fn backup_command() -> Command {
     repository_command("backup")
@@ -266,8 +268,22 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     let access = repository_access(mode, args, &storage, args.get_flag("encrypt"))?;
     let show_progress = args.get_flag("progress");
     let cancellation = BackupCancellation::default();
-    let report = |event| mode.present_backup_progress(event, show_progress);
-    if let Some(reference) = args.get_one::<String>("continue") {
+    let latest = Cell::new(None);
+    let report = |event| {
+        latest.set(Some(event));
+        mode.present_backup_progress(event, show_progress);
+    };
+    let resume = args.get_one::<String>("continue");
+    let display = BackupDisplay::new(
+        mode,
+        resume.map_or(Some(selection.source.as_path()), |_| {
+            overrides.source.as_deref()
+        }),
+        &storage_name,
+        &key,
+        resume.is_some(),
+    );
+    if let Some(reference) = resume {
         let mut request = ContinueBackupRequest::new(storage, reference)
             .with_access(access)
             .with_tuning(BackupTuningOverrides {
@@ -288,9 +304,12 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         if args.get_flag("no-cache") {
             request = request.without_cache();
         }
-        let outcome = run(cancellable(
-            cancellation,
-            gib_core::continue_backup_with_progress(request, report),
+        let outcome = run(display.drive(
+            &latest,
+            cancellable(
+                cancellation,
+                gib_core::continue_backup_with_progress(request, report),
+            ),
         ))?;
         return Ok(CommandOutput::SnapshotCommitted(outcome));
     }
@@ -312,9 +331,12 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     if let Some(message) = selection.message {
         request = request.with_message(message);
     }
-    let outcome = run(cancellable(
-        cancellation,
-        gib_core::backup_with_progress(request, report),
+    let outcome = run(display.drive(
+        &latest,
+        cancellable(
+            cancellation,
+            gib_core::backup_with_progress(request, report),
+        ),
     ))?;
     Ok(CommandOutput::SnapshotCommitted(outcome))
 }

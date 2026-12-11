@@ -217,7 +217,7 @@ pub(super) async fn publish(
             cancellation,
             provenance.operation,
             work,
-            |written| progress.uploaded(written),
+            |work, written| progress.stored(work, written),
         )
         .await?;
     transfer.uploaded_bytes += metadata_bytes;

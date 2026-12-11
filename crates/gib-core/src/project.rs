@@ -185,6 +185,22 @@ impl ProjectConfig {
         self.key.as_ref()
     }
 
+    /// Selects an explicit key, project key, or the invoking directory's lowercase name.
+    pub fn resolve_repository_key(
+        &self,
+        key: Option<&RepositoryKey>,
+        working_directory: &Path,
+    ) -> Option<RepositoryKey> {
+        key.or(self.key()).cloned().or_else(|| {
+            working_directory
+                .file_name()?
+                .to_str()?
+                .to_ascii_lowercase()
+                .parse()
+                .ok()
+        })
+    }
+
     /// Resolves the default restore target relative to the selected project's directory.
     pub fn restore_target(&self, project_directory: &Path) -> Option<PathBuf> {
         self.restore_target
@@ -204,14 +220,7 @@ impl ProjectConfig {
             .as_deref()
             .map(canonical_storage_name)
             .transpose()?;
-        let key = overrides.key.or(self.key).or_else(|| {
-            working_directory
-                .file_name()?
-                .to_str()?
-                .to_ascii_lowercase()
-                .parse()
-                .ok()
-        });
+        let key = self.resolve_repository_key(overrides.key.as_ref(), working_directory);
         let source = overrides
             .source
             .map(|path| working_directory.join(path))

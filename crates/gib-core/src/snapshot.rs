@@ -89,7 +89,7 @@ struct Provenance {
 }
 
 /// The current stage of a backup operation.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupPhase {
     Preparing,
@@ -107,11 +107,24 @@ pub struct BackupProgress {
     pub file_count: u64,
     pub logical_bytes: u64,
     pub uploaded_bytes: u64,
+    /// Source payload bytes read, including retries, while scanning.
+    #[serde(skip)]
+    pub source_bytes_read: u64,
+    /// Unique candidate bytes checked or stored in the current storing phase.
+    #[serde(skip)]
+    pub stored_work_bytes: u64,
+    /// Total candidate bytes for the storing phase, available once scanning finishes.
+    #[serde(skip)]
+    pub total_work_bytes: u64,
+    /// A live counters update between the established phase and upload events.
+    #[serde(skip)]
+    pub activity_only: bool,
 }
 
 struct Progress<F> {
     event: BackupProgress,
     emitted: Instant,
+    live_emitted: Instant,
     report: F,
 }
 
@@ -120,12 +133,28 @@ impl<F: FnMut(BackupProgress)> Progress<F> {
         self.event.phase = phase;
         (self.report)(self.event);
         self.emitted = Instant::now();
+        self.live_emitted = self.emitted;
     }
 
-    fn uploaded(&mut self, bytes: u64) {
-        self.event.uploaded_bytes = bytes;
-        if self.emitted.elapsed() >= Duration::from_millis(250) {
-            self.phase(BackupPhase::Storing);
+    fn activity(&mut self) {
+        (self.report)(BackupProgress {
+            activity_only: true,
+            ..self.event
+        });
+    }
+
+    fn stored(&mut self, work_bytes: u64, uploaded_bytes: u64) {
+        self.event.stored_work_bytes += work_bytes;
+        if uploaded_bytes != self.event.uploaded_bytes {
+            self.event.uploaded_bytes = uploaded_bytes;
+            if self.emitted.elapsed() >= Duration::from_millis(250) {
+                self.phase(BackupPhase::Storing);
+                return;
+            }
+        }
+        if self.live_emitted.elapsed() >= Duration::from_millis(250) {
+            self.activity();
+            self.live_emitted = Instant::now();
         }
     }
 }
@@ -816,12 +845,17 @@ fn preparing<F: FnMut(BackupProgress)>(
     let mut progress = Progress {
         report,
         emitted: start,
+        live_emitted: start,
         event: BackupProgress {
             operation_id: id,
             phase: BackupPhase::Preparing,
             file_count: 0,
             logical_bytes: 0,
             uploaded_bytes: 0,
+            source_bytes_read: 0,
+            stored_work_bytes: 0,
+            total_work_bytes: 0,
+            activity_only: false,
         },
     };
     progress.phase(BackupPhase::Preparing);
@@ -873,7 +907,8 @@ async fn run_backup(
     let scan_cancellation = cancellation.clone();
     let encryption = storage.encryption.clone();
     progress.phase(BackupPhase::Scanning);
-    let captured = tokio::task::spawn_blocking(move || {
+    let (scan_updates, mut reports) = tokio::sync::watch::channel(source::ScanActivity::default());
+    let mut scan = tokio::task::spawn_blocking(move || {
         source::capture(
             &source,
             source::ScanOptions {
@@ -888,14 +923,31 @@ async fn run_backup(
                 cancellation: &scan_cancellation,
                 operation_id,
                 pending_files: reusable.files,
+                report: Some(source::ScanReport::new(scan_updates)),
             },
         )
-    })
-    .await
+    });
+    let captured = loop {
+        tokio::select! {
+            result = &mut scan => break result,
+            report = reports.changed() => {
+                if report.is_err() {
+                    break scan.await;
+                }
+                let activity = *reports.borrow_and_update();
+                progress.event.file_count = activity.file_count;
+                progress.event.logical_bytes = activity.logical_bytes;
+                progress.event.source_bytes_read = activity.source_bytes_read;
+                progress.activity();
+            }
+        }
+    }
     .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
     cancellation.check(Some(operation_id))?;
     progress.event.file_count = captured.file_count;
     progress.event.logical_bytes = captured.logical_bytes;
+    progress.event.source_bytes_read = captured.source_bytes_read;
+    progress.event.total_work_bytes = captured.pack.work_bytes();
     progress.phase(BackupPhase::Storing);
     let outcome = publication::publish(
         storage,

@@ -27,6 +27,10 @@ pub(super) struct Applied {
     pub canceled: bool,
     pub file_count: u64,
     pub logical_bytes: u64,
+    files_checked: usize,
+    files_total: usize,
+    bytes_checked: u64,
+    bytes_total: u64,
     pub restored_paths: Vec<PathBuf>,
     pub created_directories: Vec<PathBuf>,
     pub unchanged_paths: Vec<PathBuf>,
@@ -47,6 +51,10 @@ impl Applied {
             path,
             file_count: self.file_count,
             logical_bytes: self.logical_bytes,
+            files_checked: self.files_checked,
+            files_total: self.files_total,
+            bytes_checked: self.bytes_checked,
+            bytes_total: self.bytes_total,
         })
         .is_continue()
     }
@@ -210,6 +218,11 @@ impl RestorePlan {
             }
         }
         let mut outcome = self.outcome;
+        outcome.files_total = self.files.len();
+        outcome.bytes_total = self
+            .files
+            .iter()
+            .fold(0u64, |total, file| total.saturating_add(file.length));
         if !outcome.proceed(report, RestorePhase::Preparing, None).await {
             return Ok(outcome.stop());
         }
@@ -260,6 +273,8 @@ impl RestorePlan {
             {
                 return Ok(outcome.stop());
             }
+            outcome.files_checked += 1;
+            outcome.bytes_checked = outcome.bytes_checked.saturating_add(file.length);
             if !matches!(
                 self.observed[&file.path],
                 Some(EntryState::File(_) | EntryState::Missing)

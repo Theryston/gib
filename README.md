@@ -30,15 +30,17 @@ WebDAV restore verifies ranged responses and can fall back to streaming whole pa
 
 ## Restore a snapshot
 
-`gib restore --storage local --key work --backup latest --target-path ./restored`
-restores a whole snapshot. Use its full ID or a unique prefix to choose an older one.
+`gib restore --storage local --backup latest` restores a whole snapshot into the
+working directory. Choose another destination with `--target-path <PATH>`. The
+repository key comes from `--key`, `[repository].key` in `gib.toml`, or the
+lowercase working-directory name, in that order. Use a full snapshot ID or
+unique prefix to choose an older snapshot.
 Repeat `--only <PATH>` for literal snapshot-relative files or directory subtrees.
 
 In a terminal, `--only` without a path opens the selector. Use the arrow keys to
 navigate, Space to select, `/` to search, Enter to review, and Esc to cancel. The
 review lists conflicting destination paths before anything is written. Outside a
-terminal, supply `--backup` and a destination through `--target-path` or
-`[restore].target_path` in `gib.toml`. Pass `--overwrite` to approve replacement
+terminal, supply `--backup`. Pass `--overwrite` to approve replacement
 of conflicting regular files and updates to selected directory metadata.
 
 ## Development

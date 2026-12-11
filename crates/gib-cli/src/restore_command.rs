@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::io::{self, Write};
+use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,6 @@ use crate::preferences::Preferences;
 use crate::snapshot_command::{
     invalid_storage_name, path, repository_command, run, select_repository, skip_project_config,
 };
-use crate::terminal::display_path;
 use crate::{project_config, storage_command, terminal};
 
 const BARE_ONLY: &str = "\0";
@@ -44,7 +43,7 @@ pub(crate) fn command() -> Command {
                 .value_name("ID|PREFIX|latest")
                 .help("Select a committed snapshot"),
         )
-        .arg(path("target-path").help("Restore destination"))
+        .arg(path("target-path").help("Restore destination (default: current directory)"))
         .arg(
             Arg::new("only")
                 .long("only")
@@ -78,7 +77,7 @@ pub(crate) fn command() -> Command {
             Arg::new("progress")
                 .long("progress")
                 .action(ArgAction::SetTrue)
-                .help("Report progress before applying each selected entry"),
+                .help("Emit structured progress in JSON mode"),
         )
         .arg(skip_project_config())
 }
@@ -95,7 +94,7 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
             "Could not determine the working directory: {error}"
         ))
     })?;
-    let (project, project_dir) = project_config::load(
+    let (project, _) = project_config::load(
         &cwd,
         args.get_one::<PathBuf>("config").map(Path::new),
         args.get_flag("no-config"),
@@ -104,10 +103,15 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
     let target = args
         .get_one::<PathBuf>("target-path")
         .map(|path| cwd.join(path))
-        .or_else(|| project.restore_target(&project_dir));
-    if target.is_none() && !mode.can_prompt() {
-        return Err(missing("--target-path <PATH>"));
-    }
+        .unwrap_or_else(|| cwd.clone());
+    let key = project
+        .resolve_repository_key(args.get_one::<RepositoryKey>("key"), &cwd)
+        .ok_or_else(|| {
+            CommandError::Usage(
+            "The working directory name cannot be used as a repository key. Specify --key <KEY>."
+                .to_owned(),
+        )
+        })?;
     let registrations = storage_command::registrations(&Preferences::discover()?)?;
     let name = match args
         .get_one::<String>("storage")
@@ -127,13 +131,6 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
                 .map(|item| item.name().to_owned())
                 .collect(),
         )?,
-    };
-    let key = match args
-        .get_one::<RepositoryKey>("key")
-        .or_else(|| project.key())
-    {
-        Some(key) => key.clone(),
-        None => mode.resolve_text(None, "restore", "--key <KEY>", "Repository key", str::parse)?,
     };
     let storage = select_repository(&registrations, &name, &key)?;
     let access = repository_access(mode, args, &storage, false)?;
@@ -159,22 +156,6 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
         repository, &reference,
     ))?;
 
-    let target = match target {
-        Some(target) => target,
-        None => cwd.join(mode.resolve_text(
-            None,
-            "restore",
-            "--target-path <PATH>",
-            "Restore destination",
-            |input| {
-                if input.is_empty() || input.contains('\0') {
-                    Err("expected a non-empty path")
-                } else {
-                    Ok(PathBuf::from(input))
-                }
-            },
-        )?),
-    };
     let paths = match selection {
         Selection::Full => None,
         Selection::Paths(paths) => Some(paths),
@@ -200,15 +181,18 @@ async fn execute(
     report: bool,
 ) -> Result<RestoreOutcome, SnapshotError> {
     let canceled = Cell::new(false);
+    let latest = Cell::new(None);
     let restore = plan.execute_with_progress(|progress| {
         if canceled.get() {
             return ControlFlow::Break(());
         }
-        if report {
+        latest.set(Some(progress.into()));
+        if report && mode == Mode::Json {
             mode.present_restore_progress(progress);
         }
         ControlFlow::Continue(())
     });
+    let restore = terminal::restore::progress(mode, &latest, restore);
     tokio::pin!(restore);
     tokio::select! {
         biased;
@@ -251,27 +235,7 @@ fn selection(mode: Mode, args: &ArgMatches) -> Result<Selection, CommandError> {
 }
 
 fn review(plan: &RestorePlan) -> Result<(), CommandError> {
-    let write_review = || -> io::Result<()> {
-        let mut output = io::stderr().lock();
-        writeln!(output, "Restore review")?;
-        writeln!(output, "Snapshot  {}", plan.snapshot_id())?;
-        writeln!(output, "Target    {}", display_path(plan.target()))?;
-        match plan.selected_paths() {
-            None => writeln!(output, "Selection  Entire snapshot")?,
-            Some(paths) => {
-                writeln!(output, "Selection  {} selected paths", paths.len())?;
-                for path in paths {
-                    writeln!(output, "  {}", display_path(path))?;
-                }
-            }
-        }
-        writeln!(output, "Collisions  {}", plan.collisions().len())?;
-        for path in plan.collisions() {
-            writeln!(output, "  {}", display_path(path))?;
-        }
-        Ok(())
-    };
-    write_review().map_err(CommandError::Terminal)?;
+    terminal::restore::review(io::stderr().lock(), plan).map_err(CommandError::Terminal)?;
     let question = if plan.collisions().is_empty() {
         "Restore this selection?"
     } else {

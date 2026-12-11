@@ -8,7 +8,7 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
-use gib_core::{BackupPhase, BackupProgress, PendingBackupStatus, RestoreProgress, SnapshotError};
+use gib_core::{BackupProgress, PendingBackupStatus, RestoreProgress, SnapshotError};
 use inquire::validator::Validation;
 use inquire::{InquireError, Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Value, json};
@@ -242,50 +242,22 @@ impl Mode {
     }
 
     pub(crate) fn present_backup_progress(self, progress: BackupProgress, structured: bool) {
-        match self {
-            Self::Interactive => {
-                let mut stdout = io::stdout().lock();
-                let _ = match progress.phase {
-                    BackupPhase::Preparing => {
-                        writeln!(stdout, "Preparing backup {}", progress.operation_id)
-                    }
-                    BackupPhase::Scanning => writeln!(stdout, "Scanning source"),
-                    BackupPhase::Storing => writeln!(
-                        stdout,
-                        "Storing data for {} files ({} logical bytes, {} uploaded)",
-                        progress.file_count, progress.logical_bytes, progress.uploaded_bytes,
-                    ),
-                    BackupPhase::Publishing => writeln!(stdout, "Publishing snapshot"),
-                };
-            }
-            Self::Json if structured => {
-                write_json(io::stdout().lock(), "progress", json!(progress))
-            }
-            Self::Json => {}
+        if self == Self::Json && structured && !progress.activity_only {
+            write_json(io::stdout().lock(), "progress", json!(progress));
         }
     }
 
     pub(crate) fn present_restore_progress(self, progress: RestoreProgress<'_>) {
-        let mut stdout = io::stdout().lock();
-        match self {
-            Self::Interactive => {
-                if let Some(path) = progress.path {
-                    let _ = writeln!(stdout, "Restoring {}", path.display());
-                } else {
-                    let _ = writeln!(stdout, "Preparing restore");
-                }
-            }
-            Self::Json => write_json(
-                stdout,
-                "progress",
-                json!({
-                    "phase": progress.phase,
-                    "path": progress.path.map(|path| path.to_string_lossy()),
-                    "file_count": progress.file_count,
-                    "logical_bytes": progress.logical_bytes,
-                }),
-            ),
-        }
+        write_json(
+            io::stdout().lock(),
+            "progress",
+            json!({
+                "phase": progress.phase,
+                "path": progress.path.map(|path| path.to_string_lossy()),
+                "file_count": progress.file_count,
+                "logical_bytes": progress.logical_bytes,
+            }),
+        );
     }
 
     fn present_output(self, output: CommandOutput) {
@@ -318,18 +290,7 @@ impl Mode {
         match (self, output) {
             (_, CommandOutput::TuiClosed) => {}
             (Self::Interactive, CommandOutput::SnapshotCommitted(outcome)) => {
-                let _ = writeln!(
-                    stdout,
-                    "Committed snapshot {} in repository {} ({} files, {} logical bytes, {} reused, {} uploaded, {} ms, backup {})",
-                    outcome.snapshot_id,
-                    outcome.repository_id,
-                    outcome.file_count,
-                    outcome.logical_bytes,
-                    outcome.reused_logical_bytes,
-                    outcome.uploaded_bytes,
-                    outcome.elapsed.as_millis(),
-                    outcome.operation_id
-                );
+                let _ = terminal::backup::summary(stdout, &outcome);
             }
             (Self::Interactive, CommandOutput::PendingBackups(backups)) => {
                 if backups.entries.is_empty() {
@@ -371,14 +332,7 @@ impl Mode {
                 );
             }
             (Self::Interactive, CommandOutput::SnapshotRestored(outcome)) => {
-                let _ = writeln!(
-                    stdout,
-                    "Restored {} files ({} bytes) from snapshot {} in repository {}",
-                    outcome.file_count,
-                    outcome.logical_bytes,
-                    outcome.snapshot_id,
-                    outcome.repository_id
-                );
+                let _ = terminal::restore::summary(stdout, &outcome);
             }
             (Self::Json, CommandOutput::SnapshotCommitted(outcome)) => write_json(
                 stdout,
@@ -493,30 +447,14 @@ impl Mode {
         let mut stderr = io::stderr().lock();
         match self {
             Self::Interactive => {
-                if outcome.canceled {
-                    let _ = writeln!(stderr, "Restore canceled");
-                    for path in &outcome.created_directories {
-                        let _ = writeln!(stderr, "Created directory {}", path.display());
-                    }
-                }
-                for failure in &outcome.failures {
-                    let _ = writeln!(
-                        stderr,
-                        "error: {}: {}",
-                        failure.path.display(),
-                        failure.error
-                    );
-                }
+                let _ = terminal::restore::summary(&mut stderr, outcome);
                 for warning in &outcome.warnings {
                     let _ = writeln!(
                         stderr,
                         "warning: {}: {}",
-                        warning.path.display(),
+                        terminal::display_path(&warning.path),
                         warning.kind
                     );
-                }
-                for path in &outcome.restored_paths {
-                    let _ = writeln!(stderr, "Restored {}", path.display());
                 }
             }
             Self::Json => {

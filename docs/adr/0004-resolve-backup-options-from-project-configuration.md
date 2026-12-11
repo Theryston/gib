@@ -20,6 +20,8 @@ Treat a missing `version` as version `1`. Every table and option is optional. Ve
 | `[live]` | `message`, `debounce_ms`, `poll_ms` |
 | `[restore]` | `target_path` |
 
+The restore CLI accepts the legacy `[restore].target_path` field in the schema. It uses the working directory as its destination unless `--target-path` is supplied. [Restore destination selection](0011-select-and-restore-one-snapshot.md#select-the-snapshot-and-paths)
+
 Reject malformed TOML, duplicate or unknown keys and tables, wrong types, unsupported versions and invalid field values throughout the selected file. For example, reject `backup.concurrency = 0` even when `--concurrency 4` is present. [Versioned configuration scope](https://github.com/Theryston/gib/issues/30) · [Backup tuning rules](0006-configure-backup-tuning-and-resource-limits.md)
 
 For scalar options, an explicit flag takes precedence over the file, and the file takes precedence over a built-in default. Preserve omission through argument parsing so a parser default cannot override the file. After resolution, check the environment for the effective settings, including source access and storage lookup. A valid `--root-path` can replace a configured path that is absent on this machine. Discovery and precedence are the same in terminal and JSON modes.

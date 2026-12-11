@@ -29,6 +29,7 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             cancellation: &cancellation,
             operation_id: operation,
             pending_files: Default::default(),
+            report: None,
         },
     )
     .unwrap();
@@ -36,12 +37,17 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
     let mut progress = Progress {
         report: |_| {},
         emitted: Instant::now(),
+        live_emitted: Instant::now(),
         event: BackupProgress {
             operation_id: operation,
             phase: BackupPhase::Publishing,
             file_count: captured.file_count,
             logical_bytes: captured.logical_bytes,
             uploaded_bytes: 0,
+            source_bytes_read: captured.source_bytes_read,
+            stored_work_bytes: 0,
+            total_work_bytes: captured.pack.work_bytes(),
+            activity_only: false,
         },
     };
     publication::publish(

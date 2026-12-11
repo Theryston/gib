@@ -916,6 +916,116 @@ fn dashboard_retries_a_rejected_s3_check_without_reentering_fields() {
 }
 
 #[test]
+fn backup_and_restore_update_a_single_terminal_line_then_keep_the_summary() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    std::fs::create_dir(root.join("source")).unwrap();
+    std::fs::write(root.join("source/report"), b"backup contents").unwrap();
+    let server = s3::S3Fixture::start();
+    let registration = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .args([
+            "--mode",
+            "json",
+            "storage",
+            "add",
+            "--name",
+            "remote",
+            "--type",
+            "s3",
+            "--region",
+            s3::REGION,
+            "--bucket",
+            s3::BUCKET,
+            "--access-key",
+            s3::ACCESS_KEY,
+            "--secret-key",
+            s3::SECRET_KEY,
+            "--endpoint",
+            &server.endpoint,
+        ])
+        .output()
+        .unwrap();
+    assert!(registration.status.success(), "{registration:?}");
+    for (width, key) in [(80, "wide"), (32, "narrow")] {
+        let (entered, release) = server.hold_next_generation();
+        let mut terminal = Terminal::spawn_with_width(
+            root,
+            &[
+                "backup",
+                "--no-config",
+                "-s",
+                "remote",
+                "-k",
+                key,
+                "-r",
+                "source",
+            ],
+            width,
+            |command| {
+                command.current_dir(root);
+            },
+        );
+        entered.recv_timeout(Duration::from_secs(4)).unwrap();
+        terminal.wait_for_screen("Publishing snapshot");
+        terminal.wait_for_after("Publishing snapshot", "Publishing snapshot");
+        release.send(()).unwrap();
+        assert!(terminal.finish().success(), "{}", terminal.output());
+
+        let mut parser = vt100::Parser::new(24, width, 0);
+        parser.process(&terminal.output);
+        let screen = parser.screen().contents();
+        assert!(screen.contains("Committed snapshot"), "{screen}");
+        assert!(
+            screen.contains("1 file") && screen.contains("data packs"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Publishing snapshot"), "{screen}");
+        assert!(!terminal.output().contains("\x1b[?1049h"));
+
+        let target = root.join(key);
+        std::fs::create_dir(&target).unwrap();
+        let (entered, release) = server.hold_next_pack_read();
+        let mut terminal = Terminal::spawn_with_width(
+            root,
+            &[
+                "restore",
+                "--no-config",
+                "-s",
+                "remote",
+                "--backup",
+                "latest",
+            ],
+            width,
+            |command| {
+                command.current_dir(&target);
+            },
+        );
+        terminal.wait_for("Restore this selection?");
+        assert!(!terminal.output().contains("Repository key"));
+        assert!(!terminal.output().contains("Restore destination"));
+        terminal.send("y\r");
+        entered.recv_timeout(Duration::from_secs(4)).unwrap();
+        terminal.wait_for_screen("Restoring files");
+        terminal.wait_for_after("Restoring files", "Restoring files");
+        release.send(()).unwrap();
+        assert!(terminal.finish().success(), "{}", terminal.output());
+
+        let mut parser = vt100::Parser::new(24, width, 0);
+        parser.process(&terminal.output);
+        let screen = parser.screen().contents();
+        assert!(screen.contains("Restore complete  ·  "), "{screen}");
+        assert!(screen.contains("1 file restored"), "{screen}");
+        assert!(!screen.contains("Restoring files"), "{screen}");
+        assert_eq!(
+            std::fs::read(target.join("report")).unwrap(),
+            b"backup contents"
+        );
+    }
+}
+
+#[test]
 fn backup_prompts_to_select_the_only_storage_and_to_replace_an_invalid_directory_key() {
     let home = tempfile::tempdir().unwrap();
     let source = home.path().join("Project name");
@@ -952,6 +1062,71 @@ fn backup_prompts_to_select_the_only_storage_and_to_replace_an_invalid_directory
     terminal.wait_for("Committed snapshot");
     assert!(terminal.finish().success(), "{}", terminal.output());
     assert!(destination.join("chosen-key").is_dir());
+}
+
+#[test]
+fn restore_review_previews_collisions_and_applies_the_full_selection() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    std::fs::create_dir(root.join("source")).unwrap();
+    std::fs::create_dir(root.join("target")).unwrap();
+    for index in 0..8 {
+        let name = format!("conflict-{index:02}.txt");
+        std::fs::write(root.join("source").join(&name), b"saved").unwrap();
+        std::fs::write(root.join("target").join(&name), b"existing").unwrap();
+    }
+    for args in [
+        &[
+            "storage", "add", "-n", "local", "-t", "local", "--path", "storage",
+        ][..],
+        &["backup", "-s", "local", "-k", "work", "-r", "source"][..],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_gib"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .current_dir(root)
+            .args(["--mode", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let mut terminal = Terminal::spawn_with(
+        root,
+        &[
+            "restore",
+            "-s",
+            "local",
+            "-k",
+            "work",
+            "--backup",
+            "latest",
+            "--target-path",
+            "target",
+        ],
+        |command| {
+            command.current_dir(root);
+        },
+    );
+    terminal.wait_for("Approve these collisions");
+    let preview = terminal.output();
+    assert!(preview.contains("8 existing entries differ"), "{preview}");
+    assert!(
+        preview.contains("conflict-04.txt") && preview.contains("and 3 more items"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains("conflict-05.txt") && !preview.contains("conflict-07.txt"),
+        "{preview}"
+    );
+    terminal.send("y\r");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    for index in 0..8 {
+        assert_eq!(
+            std::fs::read(root.join(format!("target/conflict-{index:02}.txt"))).unwrap(),
+            b"saved"
+        );
+    }
 }
 
 #[test]
@@ -1016,7 +1191,16 @@ fn restore_selector_searches_nested_paths_and_reviews_collisions_before_writing(
             .contains("--only")
     );
 
-    let arguments = ["restore", "-s", "local", "-k", "work", "--only"];
+    let arguments = [
+        "restore",
+        "-s",
+        "local",
+        "-k",
+        "work",
+        "--target-path",
+        "target",
+        "--only",
+    ];
     let start = || {
         Terminal::spawn_with(root, &arguments, |command| {
             command.current_dir(root);
@@ -1025,8 +1209,6 @@ fn restore_selector_searches_nested_paths_and_reviews_collisions_before_writing(
     let mut cancelled = start();
     cancelled.wait_for("Select snapshot");
     cancelled.send("\r");
-    cancelled.wait_for("Restore destination");
-    cancelled.send("target\r");
     cancelled.wait_for_screen("Select restore paths");
     cancelled.send("\x1b");
     assert!(!cancelled.finish().success());
@@ -1038,8 +1220,6 @@ fn restore_selector_searches_nested_paths_and_reviews_collisions_before_writing(
     let review = |session: &mut Terminal| {
         session.wait_for("Select snapshot");
         session.send("\r");
-        session.wait_for("Restore destination");
-        session.send("target\r");
         session.wait_for_screen("[ ] alpha");
         session.send(" ");
         session.wait_for_screen("[x] alpha");
@@ -1055,7 +1235,10 @@ fn restore_selector_searches_nested_paths_and_reviews_collisions_before_writing(
         session.wait_for("Approve these collisions");
         let output = session.output();
         assert!(output.contains("Restore review"), "{output:?}");
-        assert!(output.contains("Collisions  1"), "{output:?}");
+        assert!(
+            output.contains("Collisions") && output.contains("1 existing entry differs"),
+            "{output:?}"
+        );
         assert!(output.contains("quarterly"), "{output:?}");
         assert!(!root.join("target/docs").exists());
     };
