@@ -119,6 +119,9 @@ fn encrypted_repository_unlocks_across_cli_processes_without_persisting_paths() 
     let fixture = Fixture::new();
     let source = fixture.root().join("source");
     fs::create_dir(&source).unwrap();
+    for number in 0..80 {
+        fs::create_dir(source.join(format!("private-dir-{number:02}"))).unwrap();
+    }
     let filename = "concealed-plan-path.txt";
     let contents = b"concealed uncompressed payload";
     fs::write(source.join(filename), contents).unwrap();
@@ -180,6 +183,9 @@ fn encrypted_repository_unlocks_across_cli_processes_without_persisting_paths() 
     let restored = success(child.wait_with_output().unwrap());
     assert_eq!(restored["snapshot_id"], backup["snapshot_id"]);
     assert_eq!(fs::read(target.join(filename)).unwrap(), contents);
+    for number in 0..80 {
+        assert!(target.join(format!("private-dir-{number:02}")).is_dir());
+    }
 }
 
 struct Fixture(tempfile::TempDir);
@@ -1121,6 +1127,77 @@ fn an_inaccessible_file_does_not_replace_the_previous_snapshot() {
     let restore = success(fixture.restore("latest", &destination).output().unwrap());
     assert_eq!(restore["snapshot_id"], first["snapshot_id"]);
     assert_eq!(fs::read(destination.join("report")).unwrap(), b"published");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wide_source_restores_every_directory_and_preserves_the_snapshot_on_walk_failure() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    for number in 0..144 {
+        let branch = source.join(format!("branch-{number:03}"));
+        fs::create_dir_all(branch.join("empty")).unwrap();
+        fs::create_dir(branch.join("skip")).unwrap();
+        fs::write(branch.join("value"), format!("value {number}")).unwrap();
+        symlink("value", branch.join("link")).unwrap();
+    }
+    let scratch = source.join("branch-000/empty");
+    let backup = || {
+        fixture
+            .command()
+            .env("TMPDIR", &scratch)
+            .args([
+                "backup", "-s", "local", "-k", "work", "-r", "source", "-i", "skip",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = success(backup());
+    assert_eq!(first["file_count"], 144);
+    let target = root.join("wide");
+    success(fixture.restore("latest", &target).output().unwrap());
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 144);
+    for number in 0..144 {
+        let branch = target.join(format!("branch-{number:03}"));
+        assert_eq!(
+            fs::read_to_string(branch.join("value")).unwrap(),
+            format!("value {number}")
+        );
+        assert_eq!(fs::read_dir(branch.join("empty")).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_link(branch.join("link")).unwrap(),
+            Path::new("value")
+        );
+        assert!(!branch.join("skip").exists());
+    }
+
+    let inaccessible = source.join("branch-143/empty");
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&inaccessible).is_ok() {
+        return;
+    }
+    let failure = backup();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failure.status.code(), Some(1), "{failure:?}");
+    let error: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    assert_eq!(error["data"]["code"], "snapshot_io_error");
+    assert!(
+        error["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("branch-143/empty")
+    );
+
+    let second = root.join("after-failure");
+    let restored = success(fixture.restore("latest", &second).output().unwrap());
+    assert_eq!(restored["snapshot_id"], first["snapshot_id"]);
+    assert_eq!(
+        fs::read(second.join("branch-143/value")).unwrap(),
+        b"value 143"
+    );
 }
 
 #[cfg(unix)]
