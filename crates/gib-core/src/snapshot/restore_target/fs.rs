@@ -66,6 +66,12 @@ pub(super) fn changed() -> io::Error {
     io::Error::other("Restore destination changed during verification")
 }
 
+fn temporary_name() -> io::Result<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    Ok(format!(".gib-restore-{}", hex::encode(random)))
+}
+
 fn wrong_type() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -91,7 +97,7 @@ mod platform {
 
     impl Directory {
         pub(super) fn open_root(path: &Path) -> io::Result<Self> {
-            Self::open(&fs::CWD, path)
+            Self::open(fs::CWD, path)
         }
 
         pub(super) fn open_child(&self, name: &OsStr) -> io::Result<Self> {
@@ -198,9 +204,7 @@ mod platform {
     impl<'a> Temporary<'a> {
         pub(in super::super) fn new(parent: &'a Directory) -> io::Result<Self> {
             loop {
-                let mut random = [0; 16];
-                getrandom::fill(&mut random).map_err(io::Error::other)?;
-                let name = format!(".gib-restore-{}", hex::encode(random));
+                let name = temporary_name()?;
                 match fs::openat(
                     &parent.0,
                     &name,
@@ -266,7 +270,13 @@ mod platform {
 
     impl Drop for Temporary<'_> {
         fn drop(&mut self) {
-            if self.remove {
+            if self.remove
+                && let Ok(open) = fingerprint(&self.file)
+                && self
+                    .parent
+                    .existing_file(OsStr::new(&self.name))
+                    .is_ok_and(|named| named == Some(open))
+            {
                 let _ = fs::unlinkat(&self.parent.0, &self.name, AtFlags::empty());
             }
         }
@@ -457,9 +467,7 @@ mod platform {
     impl<'a> Temporary<'a> {
         pub(in super::super) fn new(parent: &'a Directory) -> io::Result<Self> {
             loop {
-                let mut random = [0; 16];
-                getrandom::fill(&mut random).map_err(io::Error::other)?;
-                let name = format!(".gib-restore-{}", hex::encode(random));
+                let name = temporary_name()?;
                 match File::options()
                     .read(true)
                     .write(true)
@@ -526,6 +534,11 @@ mod platform {
     impl Drop for Temporary<'_> {
         fn drop(&mut self) {
             if self.remove
+                && let Ok(open) = fingerprint(&self.file)
+                && self
+                    .parent
+                    .existing_file(OsStr::new(&self.name))
+                    .is_ok_and(|named| named == Some(open))
                 && let Ok(metadata) = self.file.metadata()
             {
                 let mut permissions = metadata.permissions();

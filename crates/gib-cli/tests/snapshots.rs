@@ -1104,6 +1104,11 @@ fn repairs_permissions_from_verified_local_bytes_without_changing_hard_link_alia
     assert_ne!(fs::metadata(&report).unwrap().ino(), original);
     assert_eq!(fs::metadata(&alias).unwrap().ino(), original);
     assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o444);
+
+    let unchanged = success(fixture.restore("latest", &destination).output().unwrap());
+    assert_eq!(unchanged["unchanged_paths"], serde_json::json!(["report"]));
+    assert_eq!(unchanged["file_count"], 0);
+    assert_eq!(fs::metadata(&alias).unwrap().ino(), original);
 }
 
 #[test]
@@ -1133,4 +1138,104 @@ fn excludes_its_exact_temporary_file_when_the_source_contains_temp_storage() {
         b"a file belonging to the user"
     );
     assert_eq!(fs::read_dir(target.join("scratch")).unwrap().count(), 1);
+}
+
+#[test]
+fn preserves_an_existing_readonly_file_when_its_replacement_cannot_be_verified() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    let destination = root.join("restored");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(source.join("report"), b"verified replacement").unwrap();
+    fs::write(source.join("empty"), b"").unwrap();
+    let existing = destination.join("report");
+    fs::write(&existing, b"original").unwrap();
+    let original_permissions = fs::metadata(&existing).unwrap().permissions();
+    let mut readonly_permissions = original_permissions.clone();
+    readonly_permissions.set_readonly(true);
+    fs::set_permissions(&existing, readonly_permissions).unwrap();
+    fixture.backup();
+
+    let repository = root.join("storage/work");
+    let pack = fs::read_dir(&repository)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("pack-"))
+        .unwrap();
+    let mut damaged = fs::read(pack.path()).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(pack.path(), damaged).unwrap();
+
+    let result = fixture
+        .restore("latest", &destination)
+        .arg("--overwrite")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let diagnostic: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(diagnostic["data"]["failures"][0]["path"], "report");
+    assert_eq!(
+        diagnostic["data"]["restored_paths"],
+        serde_json::json!(["empty"])
+    );
+    assert_eq!(fs::read(destination.join("empty")).unwrap(), b"");
+    assert_eq!(fs::read(&existing).unwrap(), b"original");
+    assert!(fs::metadata(&existing).unwrap().permissions().readonly());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 2);
+    fs::set_permissions(existing, original_permissions).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn restores_native_windows_readonly_metadata_and_preserves_a_locked_target() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, SystemTime};
+
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    let destination = fixture.root().join("restored");
+    fs::create_dir(&source).unwrap();
+    let source_file = source.join("report.Ps1");
+    fs::write(&source_file, b"script").unwrap();
+    let modified = SystemTime::UNIX_EPOCH + Duration::new(1_650_000_000, 600);
+    fs::File::options()
+        .write(true)
+        .open(&source_file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let writable = fs::metadata(&source_file).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&source_file, readonly).unwrap();
+    fixture.backup();
+    success(fixture.restore("latest", &destination).output().unwrap());
+    let restored = destination.join("report.Ps1");
+    assert!(fs::metadata(&restored).unwrap().permissions().readonly());
+    assert_eq!(
+        fs::metadata(&restored).unwrap().modified().unwrap(),
+        modified
+    );
+
+    fs::set_permissions(&source_file, writable.clone()).unwrap();
+    fs::write(&source_file, b"new script").unwrap();
+    fixture.backup();
+    let locked = fs::File::options()
+        .read(true)
+        .share_mode(0b011)
+        .open(&restored)
+        .unwrap();
+    let result = fixture
+        .restore("latest", &destination)
+        .arg("--overwrite")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert_eq!(fs::read(&restored).unwrap(), b"script");
+    assert!(fs::metadata(&restored).unwrap().permissions().readonly());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 1);
+    drop(locked);
+    fs::set_permissions(restored, writable).unwrap();
 }
