@@ -218,15 +218,15 @@ impl Mode {
                 if let CommandError::ProjectConfig(diagnostic) = &error {
                     diagnostic.add_location(data.as_object_mut().expect("error data is an object"));
                 }
-                match &error {
-                    CommandError::Snapshot(
-                        SnapshotError::BackupCanceled {
-                            operation_id: Some(id),
-                        }
-                        | SnapshotError::PublicationConflict { operation_id: id }
-                        | SnapshotError::BackupBusy(id),
-                    ) => data["operation_id"] = json!(id),
-                    _ => {}
+                if let CommandError::Snapshot(
+                    SnapshotError::BackupCanceled {
+                        operation_id: Some(id),
+                    }
+                    | SnapshotError::PublicationConflict { operation_id: id }
+                    | SnapshotError::BackupBusy(id),
+                ) = &error
+                {
+                    data["operation_id"] = json!(id);
                 }
                 self.present_error_data(data, &message);
                 error.exit_code()
