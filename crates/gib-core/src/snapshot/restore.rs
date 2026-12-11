@@ -141,6 +141,9 @@ impl RestorePlan {
     }
 
     /// Revalidates destination observations and applies this plan once.
+    ///
+    /// Each verified file is installed atomically. Restore does not force the destination
+    /// filesystem to persist the installed entries before returning.
     pub async fn execute(self) -> Result<RestoreOutcome, SnapshotError> {
         let Self {
             snapshot,
