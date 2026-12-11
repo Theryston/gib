@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
-use gib_core::storage::{StorageRegistration, StorageSettings};
+use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
 use inquire::ui::RenderConfig;
 use inquire::validator::Validation;
 use inquire::{InquireError, Password, PasswordDisplayMode, Text};
@@ -284,6 +284,14 @@ impl Mode {
                 json!({ "code": "storage_replaced", "message": message, "name": name }),
             ),
         }
+    }
+
+    pub(crate) fn present_storage_retry(self, error: &StorageRegistrationError) {
+        self.present_error("storage_error", &error.to_string());
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Re-enter the prompted storage settings."
+        );
     }
 
     fn present_error(self, code: &str, message: &str) {

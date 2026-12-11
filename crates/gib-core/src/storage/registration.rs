@@ -4,25 +4,28 @@ use std::fs;
 use std::io;
 use std::path::{self, Path};
 
-use toml_edit::{DocumentMut, Item, Table, TableLike, value};
-
 use super::Storage;
+#[cfg(feature = "s3")]
 use super::s3::{S3Settings, S3Storage};
+#[cfg(feature = "webdav")]
 use super::webdav::WebDavSettings;
-
-const REGISTRY: &str = "storage";
 
 /// The backend settings for a named destination root.
 pub enum StorageSettings {
     /// An absolute directory path.
     Local { path: String },
     /// An S3 bucket.
+    #[cfg(feature = "s3")]
     S3(S3Settings),
     /// A WebDAV collection and its Basic authentication settings.
+    #[cfg(feature = "webdav")]
     WebDav(WebDavSettings),
 }
 
-impl StorageSettings {
+/// Destination settings verified by a read-only access check.
+pub struct ValidatedStorage(pub(super) StorageSettings);
+
+impl ValidatedStorage {
     /// Resolves and reads a directory without creating or opening a Repository.
     pub fn local(path: &str) -> Result<Self, StorageRegistrationError> {
         use StorageRegistrationError::{InvalidLocalPath, LocalAccess};
@@ -32,47 +35,17 @@ impl StorageSettings {
         }
         let absolute = path::absolute(path).map_err(LocalAccess)?;
         let path = absolute.to_str().ok_or(InvalidLocalPath)?;
+        // Resolving "." checks search access even when the directory is empty.
+        #[cfg(unix)]
+        fs::metadata(absolute.join(".")).map_err(LocalAccess)?;
         fs::read_dir(&absolute)
             .map_err(LocalAccess)?
             .next()
             .transpose()
             .map_err(LocalAccess)?;
-        Ok(Self::Local {
+        Ok(Self(StorageSettings::Local {
             path: path.to_owned(),
-        })
-    }
-
-    fn from_table(table: &dyn TableLike) -> Result<Self, StorageRegistrationError> {
-        use StorageRegistrationError::InvalidConfig;
-
-        match table.get("type").and_then(Item::as_str) {
-            Some("local") => {
-                let path = table
-                    .get("path")
-                    .and_then(Item::as_str)
-                    .filter(|path| Path::new(path).is_absolute())
-                    .ok_or(InvalidConfig("Local storage needs an absolute path"))?;
-                Ok(Self::Local {
-                    path: path.to_owned(),
-                })
-            }
-            Some("s3") => S3Settings::from_table(table).map(Self::S3),
-            Some("webdav") => WebDavSettings::from_table(table).map(Self::WebDav),
-            _ => Err(InvalidConfig("storage needs a supported backend type")),
-        }
-    }
-
-    fn into_table(self) -> Table {
-        let mut table = Table::new();
-        match self {
-            Self::Local { path } => {
-                table["type"] = value("local");
-                table["path"] = value(path);
-            }
-            Self::S3(settings) => settings.into_table(&mut table),
-            Self::WebDav(settings) => settings.into_table(&mut table),
-        }
-        table
+        }))
     }
 }
 
@@ -83,8 +56,19 @@ pub struct StorageRegistration {
 }
 
 impl StorageRegistration {
-    /// Binds the settings to a canonical storage name.
-    pub fn new(name: &str, settings: StorageSettings) -> Result<Self, StorageRegistrationError> {
+    /// Loads previously configured settings without contacting the destination.
+    pub fn from_config(
+        name: &str,
+        settings: StorageSettings,
+    ) -> Result<Self, StorageRegistrationError> {
+        match &settings {
+            StorageSettings::Local { path } if !Path::new(path).is_absolute() => {
+                return Err(StorageRegistrationError::InvalidConfig(
+                    "Local storage needs an absolute path",
+                ));
+            }
+            _ => {}
+        }
         Ok(Self {
             name: canonical_storage_name(name)?,
             settings,
@@ -120,90 +104,26 @@ impl StorageRegistration {
                 }
                 Storage::local(location).map_err(StorageRegistrationError::LocalAccess)
             }
+            #[cfg(feature = "s3")]
             StorageSettings::S3(settings) => S3Storage::select(settings, child),
+            #[cfg(feature = "webdav")]
             StorageSettings::WebDav(settings) => settings.repository_storage(child),
         }
     }
 }
 
-/// Reads and stages named destinations in a caller-supplied general TOML document.
-pub struct StorageRegistry<'a> {
-    document: &'a mut DocumentMut,
+/// Indexes named destinations while preserving their original configuration keys.
+pub struct StorageRegistry {
+    names: BTreeMap<String, String>,
 }
 
-impl<'a> StorageRegistry<'a> {
-    /// Uses the supplied document without discovering or writing a file.
-    pub fn new(document: &'a mut DocumentMut) -> Self {
-        Self { document }
-    }
-
-    /// Resolves a configured name without contacting the destination.
-    pub fn get(&self, name: &str) -> Result<StorageRegistration, StorageRegistrationError> {
-        let name = canonical_storage_name(name)?;
-        let key = self
-            .keys()?
-            .remove(&name)
-            .ok_or_else(|| StorageRegistrationError::UnknownName(name.clone()))?;
-        self.registration(name, &key)
-    }
-
-    /// Stages a validated registration. Calls the warning hook before replacing an existing name.
-    pub fn add(
-        &mut self,
-        registration: StorageRegistration,
-        warn_if_replacing: impl FnOnce(&str),
-    ) -> Result<(), StorageRegistrationError> {
-        let name = &registration.name;
-        let previous = self.keys()?.remove(name);
-        if previous.is_some() {
-            warn_if_replacing(name);
-        }
-
-        if self.document.get(REGISTRY).is_none() {
-            self.document[REGISTRY] = Item::Table(Table::new());
-        }
-        let registry = self.registry_mut();
-        if let Some(previous) = previous {
-            registry.remove(&previous);
-        }
-        registry.insert(name, Item::Table(registration.settings.into_table()));
-        Ok(())
-    }
-
-    /// Returns configured destinations in canonical name order, without contacting their roots.
-    pub fn list(&self) -> Result<Vec<StorageRegistration>, StorageRegistrationError> {
-        self.keys()?
-            .into_iter()
-            .map(|(name, key)| self.registration(name, &key))
-            .collect()
-    }
-
-    /// Stages removal of a configured name without contacting its destination.
-    pub fn remove(&mut self, name: &str) -> Result<(), StorageRegistrationError> {
-        let name = canonical_storage_name(name)?;
-        let key = self
-            .keys()?
-            .remove(&name)
-            .ok_or(StorageRegistrationError::UnknownName(name))?;
-        let registry = self.registry_mut();
-        registry.remove(&key);
-        if registry.is_empty() {
-            self.document.remove(REGISTRY);
-        }
-        Ok(())
-    }
-
-    fn keys(&self) -> Result<BTreeMap<String, String>, StorageRegistrationError> {
-        let Some(registry) = self.document.get(REGISTRY) else {
-            return Ok(BTreeMap::new());
-        };
-        let table = registry
-            .as_table_like()
-            .ok_or(StorageRegistrationError::InvalidConfig(
-                "expected a storage table",
-            ))?;
+impl StorageRegistry {
+    /// Indexes the names supplied by the host's configuration without contacting destinations.
+    pub fn new<'a>(
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, StorageRegistrationError> {
         let mut names = BTreeMap::new();
-        for (key, _) in table.iter() {
+        for key in keys {
             let name = canonical_storage_name(key)?;
             if names.insert(name, key.to_owned()).is_some() {
                 return Err(StorageRegistrationError::InvalidConfig(
@@ -211,25 +131,60 @@ impl<'a> StorageRegistry<'a> {
                 ));
             }
         }
-        Ok(names)
+        Ok(Self { names })
     }
 
-    fn registration(
-        &self,
-        name: String,
-        key: &str,
-    ) -> Result<StorageRegistration, StorageRegistrationError> {
-        let table = self.document[REGISTRY][key].as_table_like().ok_or(
-            StorageRegistrationError::InvalidConfig("expected a storage entry table"),
-        )?;
-        let settings = StorageSettings::from_table(table)?;
-        Ok(StorageRegistration { name, settings })
+    /// Resolves a storage name to the host's original configuration key.
+    pub fn get(&self, name: &str) -> Result<&str, StorageRegistrationError> {
+        let name = canonical_storage_name(name)?;
+        self.names
+            .get(&name)
+            .map(String::as_str)
+            .ok_or(StorageRegistrationError::UnknownName(name))
     }
 
-    fn registry_mut(&mut self) -> &mut dyn TableLike {
-        self.document[REGISTRY]
-            .as_table_like_mut()
-            .expect("registry table already checked")
+    /// Returns the original configuration keys in canonical name order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.names.values().map(String::as_str)
+    }
+
+    /// Stages an access-validated registration for the host to save.
+    ///
+    /// Calls the warning hook before staging a replacement and returns the old key for removal.
+    ///
+    /// ```compile_fail
+    /// use gib_core::storage::{StorageRegistry, StorageSettings};
+    ///
+    /// let mut registry = StorageRegistry::new([]).unwrap();
+    /// let unchecked = StorageSettings::Local { path: "/backups".to_owned() };
+    /// registry.add("backups", unchecked, |_| {}).unwrap();
+    /// ```
+    pub fn add(
+        &mut self,
+        name: &str,
+        settings: ValidatedStorage,
+        warn_if_replacing: impl FnOnce(&str),
+    ) -> Result<(StorageRegistration, Option<String>), StorageRegistrationError> {
+        let name = canonical_storage_name(name)?;
+        if self.names.contains_key(&name) {
+            warn_if_replacing(&name);
+        }
+        let previous = self.names.insert(name.clone(), name.clone());
+        Ok((
+            StorageRegistration {
+                name,
+                settings: settings.0,
+            },
+            previous,
+        ))
+    }
+
+    /// Stages removal and returns the original configuration key for the host to delete.
+    pub fn remove(&mut self, name: &str) -> Result<String, StorageRegistrationError> {
+        let name = canonical_storage_name(name)?;
+        self.names
+            .remove(&name)
+            .ok_or(StorageRegistrationError::UnknownName(name))
     }
 }
 
@@ -253,9 +208,13 @@ pub enum StorageRegistrationError {
     InvalidRepositoryName,
     InvalidLocalPath,
     LocalAccess(io::Error),
+    #[cfg(feature = "s3")]
     InvalidS3Settings(&'static str),
+    #[cfg(feature = "s3")]
     S3Access(io::Error),
+    #[cfg(feature = "webdav")]
     InvalidWebDav(&'static str),
+    #[cfg(feature = "webdav")]
     WebDavAccess(io::Error),
     InvalidConfig(&'static str),
     UnknownName(String),
@@ -270,9 +229,15 @@ impl fmt::Display for StorageRegistrationError {
             Self::InvalidRepositoryName => formatter.write_str("expected a Repository child name"),
             Self::InvalidLocalPath => formatter.write_str("expected a nonempty UTF-8 directory path"),
             Self::LocalAccess(error) => write!(formatter, "could not read the Local directory: {error}"),
+            #[cfg(feature = "s3")]
             Self::S3Access(error) => write!(formatter, "could not read the S3 bucket: {error}"),
+            #[cfg(feature = "webdav")]
             Self::WebDavAccess(error) => write!(formatter, "{error}"),
-            Self::InvalidConfig(message) | Self::InvalidS3Settings(message) | Self::InvalidWebDav(message) => formatter.write_str(message),
+            Self::InvalidConfig(message) => formatter.write_str(message),
+            #[cfg(feature = "s3")]
+            Self::InvalidS3Settings(message) => formatter.write_str(message),
+            #[cfg(feature = "webdav")]
+            Self::InvalidWebDav(message) => formatter.write_str(message),
             Self::UnknownName(name) => write!(formatter, "storage '{name}' is not registered"),
         }
     }

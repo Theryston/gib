@@ -1,7 +1,7 @@
 use clap::{Arg, ArgMatches};
-use gib_core::storage::{S3Settings, StorageSettings};
+use gib_core::storage::{S3Settings, ValidatedStorage};
 
-use super::{argument, validate};
+use super::{SensitiveOption, argument, probe_with_retry, validate};
 use crate::command::CommandError;
 use crate::mode::Mode;
 
@@ -11,28 +11,46 @@ pub(super) fn arguments() -> [Arg; 5] {
     [
         Arg::new("region")
             .long("region")
+            .short('r')
             .value_name("REGION")
             .help("S3 signing region"),
         Arg::new("bucket")
             .long("bucket")
+            .short('b')
             .value_name("BUCKET")
             .help("S3 bucket name"),
-        Arg::new("access-key")
-            .long("access-key")
+        SensitiveOption::AccessKey
+            .argument()
             .value_name("KEY")
             .help("S3 access key"),
-        Arg::new("secret-key")
-            .long("secret-key")
+        SensitiveOption::SecretKey
+            .argument()
             .value_name("KEY")
             .help("S3 secret key"),
-        Arg::new("endpoint")
-            .long("endpoint")
+        SensitiveOption::Endpoint
+            .argument()
             .value_name("URL")
             .help("Optional S3-compatible endpoint"),
     ]
 }
 
-pub(super) fn settings(mode: Mode, matches: &ArgMatches) -> Result<StorageSettings, CommandError> {
+pub(super) fn settings(mode: Mode, matches: &ArgMatches) -> Result<ValidatedStorage, CommandError> {
+    let prompted = mode.can_prompt()
+        && [
+            argument(matches, "region"),
+            argument(matches, "bucket"),
+            SensitiveOption::AccessKey.value(matches),
+            SensitiveOption::SecretKey.value(matches),
+        ]
+        .contains(&None);
+    probe_with_retry(mode, prompted, || probe(mode, matches, prompted))
+}
+
+fn probe(
+    mode: Mode,
+    matches: &ArgMatches,
+    prompted: bool,
+) -> Result<ValidatedStorage, CommandError> {
     let region = mode.resolve_text(
         argument(matches, "region"),
         ADD,
@@ -48,22 +66,22 @@ pub(super) fn settings(mode: Mode, matches: &ArgMatches) -> Result<StorageSettin
         |input| S3Settings::validate_bucket(input).map(|_| input.to_owned()),
     )?;
     let access_key = mode.resolve_text(
-        argument(matches, "access-key"),
+        SensitiveOption::AccessKey.value(matches),
         ADD,
         "--access-key <KEY>",
         "S3 access key",
         |input| S3Settings::validate_access_key(input).map(|_| input.to_owned()),
     )?;
     let secret_key = mode.resolve_secret(
-        argument(matches, "secret-key"),
+        SensitiveOption::SecretKey.value(matches),
         ADD,
         "--secret-key <KEY>",
         "S3 secret key",
         |input| S3Settings::validate_secret_key(input).map(|_| input.to_owned()),
     )?;
-    let endpoint = argument(matches, "endpoint");
+    let endpoint = SensitiveOption::Endpoint.value(matches);
     let use_default = endpoint.is_none();
-    let endpoint = if !use_default || mode.can_prompt() {
+    let endpoint = if !use_default || prompted {
         mode.resolve_text(
             endpoint,
             ADD,
@@ -87,5 +105,5 @@ pub(super) fn settings(mode: Mode, matches: &ArgMatches) -> Result<StorageSettin
         &secret_key,
         endpoint.as_deref(),
     )?;
-    validate(StorageSettings::s3(settings))
+    validate(ValidatedStorage::s3(settings))
 }

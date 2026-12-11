@@ -38,6 +38,50 @@ fn registers_a_relative_local_path_without_touching_the_destination() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn local_registration_requires_directory_search_access_and_can_run_without_write_access() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("backups");
+    fs::create_dir(&destination).unwrap();
+
+    if !rustix::process::geteuid().is_root() {
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o400)).unwrap();
+        let output = add(home.path(), "Casa", "backups");
+        assert!(
+            errors(&output)[0]["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not read the Local directory")
+        );
+        assert!(!home.path().join(".gib").exists());
+    }
+
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = add(home.path(), "Casa", "backups");
+    assert_eq!(success(output)["path"], json!(destination));
+    assert!(fs::read_dir(&destination).unwrap().next().is_none());
+    fs::set_permissions(&destination, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn accepts_the_legacy_local_short_flags() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join("backups")).unwrap();
+    let add = gib(home.path())
+        .args(["storage", "add", "-nCasa", "-t", "local", "-p=backups"])
+        .output()
+        .unwrap();
+    assert_eq!(success(add)["name"], "casa");
+    let remove = gib(home.path())
+        .args(["storage", "remove", "-n", "CASA"])
+        .output()
+        .unwrap();
+    assert_eq!(success(remove)["removed"], true);
+}
+
 #[test]
 fn lists_manual_and_added_registrations_in_order_and_removes_offline() {
     let home = tempfile::tempdir().unwrap();

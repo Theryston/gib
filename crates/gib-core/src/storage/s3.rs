@@ -11,9 +11,12 @@ use aws_sigv4::sign::v4;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
 use reqwest::{Client, Method, Response, StatusCode, Url};
-use toml_edit::{Item, Table, TableLike, value};
 
-use super::{CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings};
+use super::http::read_prefix;
+use super::{
+    CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
+    ValidatedStorage,
+};
 
 const LIST_QUERY: &str = "encoding-type=url&list-type=2&max-keys=1";
 const LIST_BODY_LIMIT: usize = 64 * 1024;
@@ -170,38 +173,9 @@ impl S3Settings {
         Ok(url)
     }
 
-    pub(super) fn from_table(table: &dyn TableLike) -> Result<Self, StorageRegistrationError> {
-        let required = |field, error| {
-            table
-                .get(field)
-                .and_then(Item::as_str)
-                .ok_or_else(|| invalid(error))
-        };
-        let endpoint = table
-            .get("endpoint")
-            .map(|item| {
-                item.as_str()
-                    .ok_or_else(|| invalid("S3 endpoint must be a string"))
-            })
-            .transpose()?;
-        Self::new(
-            required("region", "S3 storage needs a region")?,
-            required("bucket", "S3 storage needs a bucket")?,
-            required("access_key", "S3 storage needs an access key")?,
-            required("secret_key", "S3 storage needs a secret key")?,
-            endpoint,
-        )
-    }
-
-    pub(super) fn into_table(self, table: &mut Table) {
-        table["type"] = value("s3");
-        table["region"] = value(self.region);
-        table["bucket"] = value(self.bucket);
-        table["access_key"] = value(self.access_key);
-        table["secret_key"] = value(self.secret_key);
-        if let Some(endpoint) = self.endpoint {
-            table["endpoint"] = value(endpoint.as_str());
-        }
+    /// Returns the access key and secret key for use by a host's credential store.
+    pub fn credentials(&self) -> (&str, &str) {
+        (&self.access_key, &self.secret_key)
     }
 
     fn bucket_url(&self) -> Url {
@@ -234,7 +208,7 @@ impl S3Settings {
     }
 }
 
-impl StorageSettings {
+impl ValidatedStorage {
     /// Validates signed read access to the bucket without writing any objects.
     /// Runs on the caller's Tokio runtime.
     pub async fn s3(settings: S3Settings) -> Result<Self, StorageRegistrationError> {
@@ -243,7 +217,7 @@ impl StorageSettings {
             .validate(&settings.bucket)
             .await
             .map_err(StorageRegistrationError::S3Access)?;
-        Ok(Self::S3(settings))
+        Ok(Self(StorageSettings::S3(settings)))
     }
 }
 
@@ -293,7 +267,7 @@ impl S3Client {
             return Err(status_error(response.status()));
         }
 
-        let body = read_prefix(response, LIST_BODY_LIMIT + 1).await?;
+        let body = read_prefix(response, LIST_BODY_LIMIT + 1, transport_error).await?;
         let xml = (body.len() <= LIST_BODY_LIMIT)
             .then(|| std::str::from_utf8(&body).ok())
             .flatten()
@@ -408,7 +382,9 @@ impl StorageBackend for S3Storage {
             .await?;
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
-                read_prefix(response, limit).await.map(Some)
+                read_prefix(response, limit, transport_error)
+                    .await
+                    .map(Some)
             }
             StatusCode::NOT_FOUND => Ok(None),
             // A range that starts at zero is unsatisfiable on an empty object.
@@ -438,18 +414,6 @@ impl StorageBackend for S3Storage {
             }
         }
     }
-}
-
-async fn read_prefix(mut response: Response, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while bytes.len() < limit {
-        let Some(chunk) = response.chunk().await.map_err(transport_error)? else {
-            break;
-        };
-        let count = chunk.len().min(limit - bytes.len());
-        bytes.extend_from_slice(&chunk[..count]);
-    }
-    Ok(bytes)
 }
 
 fn invalid_bucket_response() -> io::Error {

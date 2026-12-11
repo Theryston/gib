@@ -83,6 +83,64 @@ fn registers_a_webdav_collection_read_only_then_lists_and_removes_it_offline() {
     assert_eq!(fs::read_to_string(existing).unwrap(), "existing content");
 }
 
+#[cfg(unix)]
+#[test]
+fn removing_an_offline_registration_updates_a_symlinked_preferences_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let contents = format!(
+        "author = 'Former Author <author@example.com>'\n[storage.Casa]\ntype = 'webdav'\nurl = 'http://127.0.0.1:9/vault/'\nusername = '{USERNAME}'\npassword = '{PASSWORD}'\n"
+    );
+    let target = shared.path().join("shared-config.toml");
+    fs::write(&target, contents).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = home.path().join(".gib/config.toml");
+    fs::create_dir(link.parent().unwrap()).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let output = gib(home.path())
+        .args(["storage", "remove", "--name", "casa"])
+        .output()
+        .unwrap();
+    assert_eq!(success(output), json!({"name": "casa", "removed": true}));
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    let remaining = fs::read_to_string(target).unwrap();
+    assert!(!remaining.contains(PASSWORD));
+    assert!(remaining.contains("Former Author"));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_use_an_exposed_manual_registration_and_leaves_the_file_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let contents = format!(
+        "[storage.casa]\ntype = 'webdav'\nurl = 'http://127.0.0.1:9/vault/'\nusername = '{USERNAME}'\npassword = '{PASSWORD}'\n"
+    );
+    let config = write_config(home.path(), &contents);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let output = gib(home.path()).args(["storage", "list"]).output().unwrap();
+    let error = diagnostic(&output);
+    assert_eq!(error["code"], "preferences_error");
+    assert!(error["message"].as_str().unwrap().contains("chmod 600"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), contents);
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = gib(home.path()).args(["storage", "list"]).output().unwrap();
+    assert_eq!(
+        success(output),
+        json!([{"name": "casa", "storage_type": "webdav", "url": "http://127.0.0.1:9/vault/"}]),
+    );
+}
+
 #[test]
 fn failed_authentication_leaves_the_old_registration_and_credentials_in_place() {
     let home = tempfile::tempdir().unwrap();
@@ -330,6 +388,11 @@ fn write_config(home: &Path, contents: &str) -> std::path::PathBuf {
     fs::create_dir_all(home.join(".gib")).unwrap();
     let config = home.join(".gib/config.toml");
     fs::write(&config, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     config
 }
 

@@ -2,6 +2,22 @@
 
 Gib preserves file history for backup, recovery and synchronization. `gib-core` is the Rust library. `gib-cli` provides the `gib` executable and uses the library's public interface.
 
+## Storage registrations
+
+Use `gib storage add` to register a destination, `gib storage list` to inspect registrations offline, and `gib storage remove --name NAME` to remove a registration while preserving its Repository data.
+
+To configure a destination by hand, add a `[storage.NAME]` table to `~/.gib/config.toml`.
+
+```toml
+[storage.casa]
+type = "webdav"
+url = "https://dav.example.org/backups/"
+username = "your-user"
+password = "your-app-password"
+```
+
+For `type = "local"`, use an absolute `path`. For `type = "s3"`, provide `region`, `bucket`, `access_key` and `secret_key`, plus an optional `endpoint` for S3-compatible services. Remote credentials are stored as plain text. On Unix, ensure your user owns the file and run `chmod 600 ~/.gib/config.toml` before adding credentials by hand.
+
 ## Development
 
 Use stable Rust with Cargo and run from the workspace root.
@@ -13,7 +29,7 @@ cargo test --workspace
 
 Repository initialization belongs to the core. The backup flow will call `Repository::init` with the selected destination storage to open or create a repository. The metadata format is versioned independently of the Cargo packages.
 
-`Repository` uses the storage adapter for bounded reads and conditional object creation. The local adapter supplies filesystem behavior. Future adapters can supply the same operations for other destinations.
+`Repository` uses the storage adapter for bounded reads and conditional object creation. The Local adapter is always available. Rust consumers can enable the `s3` and `webdav` features independently. The CLI enables both.
 
 The standalone Rust consumer opens the repository through `gib-core` and prints its ID. Its manifest depends on the library directly, outside the Gib workspace.
 

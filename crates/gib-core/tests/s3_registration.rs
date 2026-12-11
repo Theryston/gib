@@ -1,7 +1,9 @@
+#![cfg(feature = "s3")]
+
 #[path = "support/s3.rs"]
 mod s3;
 
-use gib_core::storage::StorageRegistry;
+use gib_core::storage::{S3Settings, StorageRegistration, StorageSettings};
 use gib_core::{Repository, RepositoryError};
 
 use s3::{ACCESS_KEY, BUCKET, REGION, S3Fixture, SECRET_KEY};
@@ -9,8 +11,7 @@ use s3::{ACCESS_KEY, BUCKET, REGION, S3Fixture, SECRET_KEY};
 #[tokio::test]
 async fn opens_two_independent_repositories_under_a_registered_bucket() {
     let server = S3Fixture::start();
-    let mut document = config(&server).parse().unwrap();
-    let storage = StorageRegistry::new(&mut document).get("CASA").unwrap();
+    let storage = configured_registration(&server);
     let photos = storage.repository_storage("photos + #2026").unwrap();
     let reports = storage.repository_storage("reports").unwrap();
     assert!(server.bucket.lock().unwrap().requests.is_empty());
@@ -50,8 +51,7 @@ async fn opens_two_independent_repositories_under_a_registered_bucket() {
 #[tokio::test]
 async fn rejects_unreadable_and_oversized_s3_repository_markers() {
     let server = S3Fixture::start();
-    let mut document = config(&server).parse().unwrap();
-    let storage = StorageRegistry::new(&mut document).get("casa").unwrap();
+    let storage = configured_registration(&server);
     let photos = storage.repository_storage("photos").unwrap();
 
     server.bucket.lock().unwrap().deny_read = true;
@@ -78,10 +78,14 @@ async fn rejects_unreadable_and_oversized_s3_repository_markers() {
     ));
 }
 
-fn config(server: &S3Fixture) -> String {
-    format!(
-        "[storage.Casa]\ntype = 's3'\nregion = '{REGION}'\nbucket = '{BUCKET}'\n\
-         access_key = '{ACCESS_KEY}'\nsecret_key = '{SECRET_KEY}'\nendpoint = '{}'\n",
-        server.endpoint,
+fn configured_registration(server: &S3Fixture) -> StorageRegistration {
+    let settings = S3Settings::new(
+        REGION,
+        BUCKET,
+        ACCESS_KEY,
+        SECRET_KEY,
+        Some(&server.endpoint),
     )
+    .unwrap();
+    StorageRegistration::from_config("Casa", StorageSettings::S3(settings)).unwrap()
 }

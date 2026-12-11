@@ -210,6 +210,90 @@ fn corrects_an_empty_webdav_password_without_echoing_it() {
     assert_eq!(server.stop().len(), 1);
 }
 
+#[test]
+fn retries_a_prompted_webdav_password_after_the_server_rejects_it() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let rejected = "previous-app-password";
+    let server = Server::start(move |request| {
+        assert_eq!(request.path, "/vault/");
+        if request.header("Authorization") == Some(BASIC_AUTH) {
+            Reply::new("207 Multi-Status", collection_xml(&request.path))
+        } else {
+            Reply::new("401 Unauthorized", rejected)
+        }
+    });
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "-n",
+            "casa",
+            "-t",
+            "webdav",
+            "--url",
+            &server.url("/vault/"),
+            "--username",
+            USERNAME,
+        ],
+    );
+    terminal.wait_for("WebDAV password");
+    terminal.send(&format!("{rejected}\r"));
+    terminal.wait_for("401");
+    terminal.wait_for_after("401", "WebDAV password");
+    terminal.send(&format!("{PASSWORD}\r"));
+
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(rejected));
+    assert!(!terminal.output().contains(PASSWORD));
+    assert_eq!(server.stop().len(), 2);
+}
+
+#[test]
+fn retries_a_prompted_webdav_url_after_collection_probe_failure() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start(|request| {
+        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
+        if request.path == "/vault/" {
+            Reply::new("207 Multi-Status", collection_xml(&request.path))
+        } else {
+            Reply::new("404 Not Found", PASSWORD)
+        }
+    });
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "-n",
+            "casa",
+            "-t",
+            "webdav",
+            "--username",
+            USERNAME,
+            "--password",
+            PASSWORD,
+        ],
+    );
+    terminal.wait_for("WebDAV collection URL");
+    terminal.send(&format!("{}\r", server.url("/missing/")));
+    terminal.wait_for_after("404", "WebDAV collection URL");
+    terminal.send(&format!("{}\r", server.url("/vault/")));
+
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(PASSWORD));
+    let requests = server.stop();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/missing/");
+    assert_eq!(requests[1].path, "/vault/");
+}
+
 struct Terminal {
     child: Child,
     master: File,
@@ -267,15 +351,19 @@ impl Terminal {
     }
 
     fn wait_for(&mut self, message: &str) {
+        self.wait_for_after("", message);
+    }
+
+    fn wait_for_after(&mut self, previous: &str, message: &str) {
         let contains = |bytes: &[u8]| {
-            bytes
-                .windows(message.len())
-                .any(|window| window == message.as_bytes())
+            let text = String::from_utf8_lossy(bytes);
+            text.split_once(previous)
+                .is_some_and(|(_, after)| after.contains(message))
         };
         while !contains(&self.output) && self.read() {}
         assert!(
             contains(&self.output),
-            "expected {message:?} in {:?}",
+            "expected {message:?} after {previous:?} in {:?}",
             self.output()
         );
     }

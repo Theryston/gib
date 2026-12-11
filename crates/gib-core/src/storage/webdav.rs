@@ -6,9 +6,12 @@ use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, header, redirect};
 use roxmltree::{Document, Node};
-use toml_edit::{Item, Table, TableLike, value};
 
-use super::{CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings};
+use super::http::read_prefix;
+use super::{
+    CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
+    ValidatedStorage,
+};
 
 const DAV: &str = "DAV:";
 const PROPFIND_BODY: &str =
@@ -23,14 +26,14 @@ pub struct WebDavSettings {
     password: String,
 }
 
-impl StorageSettings {
+impl ValidatedStorage {
     /// Verifies read access to the collection without modifying it.
     pub async fn webdav(settings: WebDavSettings) -> Result<Self, StorageRegistrationError> {
         settings
             .validate_access()
             .await
             .map_err(StorageRegistrationError::WebDavAccess)?;
-        Ok(Self::WebDav(settings))
+        Ok(Self(StorageSettings::WebDav(settings)))
     }
 }
 
@@ -81,23 +84,9 @@ impl WebDavSettings {
         self.root.as_str()
     }
 
-    pub(super) fn from_table(table: &dyn TableLike) -> Result<Self, StorageRegistrationError> {
-        let field = |name| {
-            table
-                .get(name)
-                .and_then(Item::as_str)
-                .ok_or(StorageRegistrationError::InvalidConfig(
-                    "WebDAV storage needs a URL, username and password",
-                ))
-        };
-        Self::new(field("url")?, field("username")?, field("password")?)
-    }
-
-    pub(super) fn into_table(self, table: &mut Table) {
-        table["type"] = value("webdav");
-        table["url"] = value(self.root.as_str());
-        table["username"] = value(self.username);
-        table["password"] = value(self.password);
+    /// Returns the username and password for use by a host's credential store.
+    pub fn credentials(&self) -> (&str, &str) {
+        (&self.username, &self.password)
     }
 
     pub(super) fn repository_storage(
@@ -123,7 +112,7 @@ impl WebDavSettings {
     async fn validate_access(&self) -> io::Result<()> {
         let server = WebDavStorage::new(self.clone())?;
         let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
-        let mut response = send(
+        let response = send(
             server
                 .request(method, self.root.clone())
                 .header("Depth", "0")
@@ -135,15 +124,12 @@ impl WebDavSettings {
             return Err(status_error("collection verification", response.status()));
         }
 
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-            if chunk.len() > MAX_PROPFIND_BYTES - body.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "WebDAV collection response exceeded the size limit",
-                ));
-            }
-            body.extend_from_slice(&chunk);
+        let body = read_prefix(response, MAX_PROPFIND_BYTES + 1, request_error).await?;
+        if body.len() > MAX_PROPFIND_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebDAV collection response exceeded the size limit",
+            ));
         }
         let xml = std::str::from_utf8(&body)
             .ok()
@@ -327,21 +313,14 @@ impl StorageBackend for WebDavStorage {
     }
 
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
-        let mut response = send(self.request(Method::GET, self.object_url(key))).await?;
+        let response = send(self.request(Method::GET, self.object_url(key))).await?;
         match response.status() {
             StatusCode::NOT_FOUND => return Ok(None),
             StatusCode::OK => {}
             status => return Err(status_error("metadata read", status)),
         }
 
-        let mut prefix = Vec::new();
-        while prefix.len() < limit {
-            let Some(chunk) = response.chunk().await.map_err(request_error)? else {
-                break;
-            };
-            prefix.extend_from_slice(&chunk[..chunk.len().min(limit - prefix.len())]);
-        }
-        Ok(Some(prefix))
+        Ok(Some(read_prefix(response, limit, request_error).await?))
     }
 
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {

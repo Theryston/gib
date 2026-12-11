@@ -1,7 +1,9 @@
+#![cfg(feature = "webdav")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use gib_core::storage::StorageRegistry;
+use gib_core::storage::{StorageRegistration, StorageSettings, WebDavSettings};
 use gib_core::{Repository, RepositoryError};
 
 #[path = "support/webdav.rs"]
@@ -43,12 +45,9 @@ async fn initializes_and_reopens_independent_repositories_under_a_webdav_collect
         }
     });
     let root = server.url("/vault/");
-    let mut document = format!(
-        "[storage.Casa]\ntype = 'webdav'\nurl = '{root}'\nusername = '{USERNAME}'\npassword = '{PASSWORD}'\n"
-    )
-    .parse()
-    .unwrap();
-    let registration = StorageRegistry::new(&mut document).get("CASA").unwrap();
+    let settings = WebDavSettings::new(&root, USERNAME, PASSWORD).unwrap();
+    let registration =
+        StorageRegistration::from_config("Casa", StorageSettings::WebDav(settings)).unwrap();
     let reports = registration.repository_storage("reports #1").unwrap();
     let photos = registration.repository_storage("photos").unwrap();
 

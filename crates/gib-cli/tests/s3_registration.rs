@@ -53,6 +53,46 @@ fn registers_an_s3_bucket_without_writes_and_manages_its_entry_offline() {
 }
 
 #[test]
+fn accepts_the_legacy_s3_short_flags() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    let output = gib(home.path(), "json")
+        .args([
+            "storage", "add", "-n", "Casa", "-t", "s3", "-r", REGION, "-b", BUCKET,
+        ])
+        .arg(format!("-a={ACCESS_KEY}"))
+        .arg(format!("-s{SECRET_KEY}"))
+        .args(["-e", &server.endpoint])
+        .output()
+        .unwrap();
+    assert_redacted(&output);
+    assert_eq!(success(output)["storage_type"], "s3");
+}
+
+#[test]
+fn short_credential_arguments_are_redacted_from_parser_errors() {
+    let home = tempfile::tempdir().unwrap();
+    for mode in ["json", "interactive"] {
+        for flags in [
+            &["-s", "--fake-sensitive-value"][..],
+            &["-sfake-sensitive-value", "-s", "duplicate"][..],
+            &["-a=fake-sensitive-value", "-a", "duplicate"][..],
+            &["-e=fake-sensitive-value", "-e", "duplicate"][..],
+        ] {
+            let output = gib(home.path(), mode)
+                .args(["storage", "add", "--type", "s3"])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty());
+            let diagnostic = String::from_utf8(output.stderr).unwrap();
+            assert!(!diagnostic.contains("fake-sensitive-value"), "{diagnostic}");
+        }
+    }
+}
+
+#[test]
 fn clap_errors_do_not_echo_a_secret_parsed_as_an_option() {
     let home = tempfile::tempdir().unwrap();
     let flagged_secret = "--fake-sensitive-value";
@@ -195,6 +235,12 @@ fn lists_a_manually_authored_s3_entry_with_no_endpoint() {
         ),
     )
     .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let output = gib(home.path(), "json")
         .args(["storage", "list"])

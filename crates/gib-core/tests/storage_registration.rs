@@ -1,20 +1,21 @@
 use std::fs;
 
 use gib_core::Repository;
-use gib_core::storage::StorageRegistry;
+use gib_core::storage::{StorageRegistration, StorageRegistry, StorageSettings, ValidatedStorage};
 
 #[tokio::test]
 async fn selects_distinct_repositories_under_a_destination_separate_from_the_source() {
     let source = tempfile::tempdir().unwrap();
     fs::write(source.path().join("source.txt"), "file to back up").unwrap();
     let destination = tempfile::tempdir().unwrap();
-    let mut document = format!(
-        "[storage.Casa]\ntype = 'local'\npath = {:?}\n",
-        destination.path(),
+    let registry = StorageRegistry::new(["Casa"]).unwrap();
+    let registration = StorageRegistration::from_config(
+        registry.get("CASA").unwrap(),
+        StorageSettings::Local {
+            path: destination.path().to_str().unwrap().to_owned(),
+        },
     )
-    .parse()
     .unwrap();
-    let registration = StorageRegistry::new(&mut document).get("CASA").unwrap();
     let reports = registration.repository_storage("reports").unwrap();
     let photos = registration.repository_storage("photos").unwrap();
 
@@ -35,4 +36,23 @@ async fn selects_distinct_repositories_under_a_destination_separate_from_the_sou
     for child in ["", ".", "..", "../source", "reports/photos"] {
         assert!(registration.repository_storage(child).is_err());
     }
+}
+
+#[test]
+fn stages_a_validated_candidate_and_warns_using_its_canonical_name() {
+    let destination = tempfile::tempdir().unwrap();
+    let mut registry = StorageRegistry::new(["Casa"]).unwrap();
+    let candidate = ValidatedStorage::local(destination.path().to_str().unwrap()).unwrap();
+    let mut warned = false;
+    let (registration, previous_key) = registry
+        .add("CASA", candidate, |name| {
+            assert_eq!(name, "casa");
+            warned = true;
+        })
+        .unwrap();
+
+    assert!(warned);
+    assert_eq!(previous_key.as_deref(), Some("Casa"));
+    assert_eq!(registration.name(), "casa");
+    assert_eq!(registry.get("CASA").unwrap(), "casa");
 }

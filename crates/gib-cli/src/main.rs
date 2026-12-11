@@ -2,8 +2,8 @@ mod command;
 mod mode;
 mod preferences;
 mod storage_command;
+mod storage_preferences;
 
-use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
@@ -13,7 +13,7 @@ use mode::{Mode, ModeSelection, no_color};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
-    let includes_sensitive_arguments = args.iter().skip(1).any(sensitive_argument);
+    let includes_sensitive_arguments = storage_command::uses_sensitive_options(&args);
     let ModeSelection {
         mode,
         repeated,
@@ -72,20 +72,6 @@ fn main() -> ExitCode {
             ))),
         Err(diagnostic) => mode.present_parser_result(diagnostic),
     }
-}
-
-fn sensitive_argument(argument: &OsString) -> bool {
-    let bytes = argument.as_encoded_bytes();
-    let name = bytes.split(|byte| *byte == b'=').next().unwrap_or(bytes);
-    matches!(
-        name,
-        b"--access-key"
-            | b"--secret-key"
-            | b"--username"
-            | b"--password"
-            | b"--endpoint"
-            | b"--url"
-    )
 }
 
 fn dispatch(mode: Mode, matches: ArgMatches, cli: &mut Command) -> ExitCode {
