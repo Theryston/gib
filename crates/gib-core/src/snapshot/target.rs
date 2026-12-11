@@ -6,16 +6,16 @@ use std::path::{self, Component, Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use super::format::{Digest, EntryKind, Locator, RelativePath, Tree};
+use super::format::{Digest, EntryKind, RelativePath, Tree};
 use super::native::{EntryMetadata, Permissions};
-use super::{SnapshotError, at, pack, source};
+use super::{SnapshotError, at, locator, pack, source};
 use crate::Storage;
 
 pub(super) async fn restore(
     storage: &Storage,
     target: &Path,
     tree: Tree,
-    locator: &Locator,
+    locator: &mut locator::Reader<'_>,
     selection: Option<RelativePath>,
 ) -> Result<(u64, u64), SnapshotError> {
     let plan = plan(storage, target, tree, selection)?;
@@ -217,7 +217,7 @@ fn check_path(path: &Path, directory: bool) -> Result<(), SnapshotError> {
 
 async fn install(
     storage: &Storage,
-    locator: &Locator,
+    locator: &mut locator::Reader<'_>,
     file: &FilePlan,
 ) -> Result<(), SnapshotError> {
     let parent = file
@@ -228,7 +228,10 @@ async fn install(
     let mut hash = Sha256::new();
     let mut length = 0u64;
     for chunk in &file.chunks {
-        let bytes = pack::read_record(storage, locator, *chunk).await?;
+        let record = locator.get(*chunk).await?.ok_or_else(|| {
+            SnapshotError::Integrity(format!("no pack location for chunk {chunk}"))
+        })?;
+        let bytes = pack::read_record(storage, record, *chunk).await?;
         length = length
             .checked_add(bytes.len() as u64)
             .filter(|length| *length <= file.length)

@@ -667,6 +667,120 @@ fn requires_storage_without_a_terminal_even_with_one_registration() {
     assert!(!root.join("storage/work").exists());
 }
 
+#[test]
+fn rejects_an_insufficient_budget_before_creating_the_repository() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), b"must remain unpublished").unwrap();
+    fs::write(
+        fixture.root().join("gib.toml"),
+        "[repository]\nstorage = 'local'\nkey = 'work'\n[backup]\nroot_path = 'source'\nchunk_size = '16 KiB'\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .command()
+        .args(["backup", "--memory-budget", "1B"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["data"]["code"], "invalid_backup_tuning");
+    let message = error["data"]["message"].as_str().unwrap();
+    assert!(message.contains("minimum"), "{message}");
+    assert!(message.contains("--memory-budget"), "{message}");
+    assert!(!fixture.root().join("storage/work").exists());
+}
+
+#[test]
+fn restores_compressed_and_raw_records_after_tuning_changes() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    let text = b"daily report\n".repeat(65_536);
+    fs::write(source.join("report"), &text).unwrap();
+    fs::write(source.join("marker"), [0xff]).unwrap();
+    let invoke = |options: &[&str]| {
+        success(
+            fixture
+                .command()
+                .args(["backup", "-s", "local", "-k", "work", "-r", "source"])
+                .args(options)
+                .output()
+                .unwrap(),
+        )
+    };
+    let first = invoke(&["--compress", "6", "--chunk-size", "16KiB"]);
+    let pack_bytes = fs::read_dir(fixture.root().join("storage/work"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("pack-"))
+        .map(|entry| entry.metadata().unwrap().len())
+        .sum::<u64>();
+    assert!(pack_bytes < 16 * 1024, "{pack_bytes}");
+
+    let raw = b"new data stored without compression".repeat(256);
+    fs::write(source.join("raw"), &raw).unwrap();
+    invoke(&["-z", "0", "--chunk-size", "4KB", "-c", "2"]);
+    for reference in [first["snapshot_id"].as_str().unwrap(), "latest"] {
+        let target = fixture.root().join(reference);
+        success(fixture.restore(reference, &target).output().unwrap());
+        assert_eq!(fs::read(target.join("report")).unwrap(), text);
+        assert_eq!(fs::read(target.join("marker")).unwrap(), [0xff]);
+        if reference == "latest" {
+            assert_eq!(fs::read(target.join("raw")).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
+fn json_progress_is_explicit_and_precedes_the_confirmed_backup() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), b"data").unwrap();
+    let plain = fixture.backup();
+
+    let result = fixture
+        .command()
+        .args([
+            "backup",
+            "-s",
+            "local",
+            "-k",
+            "work",
+            "-r",
+            "source",
+            "--progress",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    let lines: Vec<Value> = String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.last().unwrap()["type"], "output");
+    let outcome = &lines.last().unwrap()["data"];
+    assert_ne!(outcome["operation_id"], plain["operation_id"]);
+    assert!(outcome["uploaded_bytes"].as_u64().unwrap() > 0);
+    for (line, phase) in lines
+        .iter()
+        .zip(["preparing", "scanning", "storing", "publishing"])
+    {
+        assert_eq!(line["type"], "progress");
+        assert_eq!(line["data"]["phase"], phase);
+        assert_eq!(line["data"]["operation_id"], outcome["operation_id"]);
+    }
+    assert_eq!(lines.len(), 5);
+}
+
 #[cfg(unix)]
 #[test]
 fn unchanged_backups_publish_fresh_snapshots_without_source_payload_reads() {
@@ -934,4 +1048,33 @@ fn restore_skips_escaping_link_chains_and_installs_independent_entries() {
         Path::new(".")
     );
     assert_eq!(fs::read(target.join("report")).unwrap(), b"safe file");
+}
+
+#[test]
+fn excludes_its_exact_temporary_file_when_the_source_contains_temp_storage() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    let temp = source.join("scratch");
+    fs::create_dir_all(&temp).unwrap();
+    fs::write(temp.join(".tmp-user-file"), b"a file belonging to the user").unwrap();
+
+    let outcome = success(
+        fixture
+            .command()
+            .env("TMPDIR", &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .args(["backup", "-s", "local", "-k", "work", "-r", "source"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(outcome["file_count"], 1);
+
+    let target = fixture.root().join("restored");
+    success(fixture.restore("latest", &target).output().unwrap());
+    assert_eq!(
+        fs::read(target.join("scratch/.tmp-user-file")).unwrap(),
+        b"a file belonging to the user"
+    );
+    assert_eq!(fs::read_dir(target.join("scratch")).unwrap().count(), 1);
 }

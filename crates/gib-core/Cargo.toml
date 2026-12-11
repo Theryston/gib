@@ -8,7 +8,7 @@ readme.workspace = true
 description = "The Rust library for Gib repositories"
 
 [features]
-s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:reqwest", "dep:roxmltree", "tokio/macros"]
+s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:reqwest", "dep:roxmltree", "dep:tokio-util", "reqwest/stream", "tokio/fs", "tokio/io-util", "tokio/macros"]
 webdav = ["dep:percent-encoding", "dep:reqwest", "dep:roxmltree"]
 
 [dependencies]
@@ -26,8 +26,10 @@ serde_json = "1"
 sha2 = "0.11"
 tempfile.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"], optional = true }
 toml_edit = "0.25"
 uuid = { version = "1", features = ["serde"] }
+zstd = { version = "0.13", default-features = false, features = ["experimental"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

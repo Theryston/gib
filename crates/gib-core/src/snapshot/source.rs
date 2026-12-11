@@ -8,9 +8,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use self::fs::{Directory, Fingerprint, Info, Kind};
-use super::format::{Digest, EntryKind, Locator, RelativePath, Tree, TreeEntry};
+use super::format::{EntryKind, RelativePath, Tree, TreeEntry};
 use super::native::{EntryMetadata, NativeString, Permissions};
-use super::pack::{self, PackBuilder};
+use super::pack::{PackBuilder, StagedFile};
+use super::tuning::Limits;
 use super::{BackupWarning, SnapshotError, SnapshotId, at};
 use crate::{BackupExclusion, RepositoryId, Storage};
 
@@ -72,7 +73,7 @@ pub(super) struct ScanOptions<'a> {
     pub reuse_cache: bool,
     pub repository_id: RepositoryId,
     pub predecessor: Option<(SnapshotId, Tree)>,
-    pub locator: &'a Locator,
+    pub limits: Limits,
 }
 
 pub(super) fn capture(
@@ -120,18 +121,20 @@ pub(super) fn capture(
     } else {
         None
     };
+    let pack = PackBuilder::new(options.limits)?;
+    let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
     let policy = ScanPolicy {
+        scratch_path,
         exclusions: options.exclusions,
         storage_roots,
         cache_directory,
-        locator: options.locator,
         reuse,
     };
     let mut captured = Captured {
         tree: Tree {
             entries: Vec::new(),
         },
-        pack: PackBuilder::new(),
+        pack,
         file_count: 0,
         logical_bytes: 0,
         source_bytes_read: 0,
@@ -170,10 +173,10 @@ struct Reuse {
 }
 
 struct ScanPolicy<'a> {
+    scratch_path: PathBuf,
     exclusions: &'a BTreeSet<BackupExclusion>,
     storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
     cache_directory: Option<PathBuf>,
-    locator: &'a Locator,
     reuse: Option<Reuse>,
 }
 
@@ -186,10 +189,6 @@ impl ScanPolicy<'_> {
                     .values()
                     .any(|registered| *registered == Some(identity))
             })
-    }
-
-    fn known_chunk(&self, digest: &Digest) -> bool {
-        self.locator.get(digest).is_some_and(pack::valid_reference)
     }
 
     fn cached_entry(&self, path: &RelativePath, fingerprint: Fingerprint) -> Option<EntryKind> {
@@ -205,10 +204,10 @@ impl ScanPolicy<'_> {
         else {
             return None;
         };
-        if *length != fingerprint.length
-            || (*length == 0) != chunks.is_empty()
-            || !chunks.iter().all(|chunk| self.known_chunk(chunk))
-        {
+        // A matching fingerprint proves the cached file is current. Its
+        // references come from the checksummed tree of the committed generation,
+        // which established their reachability at publication.
+        if *length != fingerprint.length || (*length == 0) != chunks.is_empty() {
             return None;
         }
         Some(EntryKind::File {
@@ -245,6 +244,9 @@ fn walk_directory(
         }
         let relative = parent.join(&name);
         let absolute = path.join(&name);
+        if absolute == policy.scratch_path {
+            continue;
+        }
         let path_in_tree = RelativePath::from_path(&relative)?;
         if let Some((kind, metadata, info)) = capture_entry(
             &directory,
@@ -336,28 +338,21 @@ fn capture_entry(
                     captured.reused_logical_bytes += fingerprint.length;
                     cached
                 } else {
-                    let Some(bytes) = read_stable_file(
+                    let Some(staged) = read_stable_file(
                         parent,
                         name,
                         path,
                         info,
                         &mut captured.source_bytes_read,
+                        &mut captured.pack,
                     )?
                     else {
                         continue;
                     };
-                    let content = Digest::of(&bytes);
-                    let chunks = if bytes.is_empty() {
-                        Vec::new()
-                    } else {
-                        if !policy.known_chunk(&content) {
-                            captured.pack.add(content, &bytes);
-                        }
-                        vec![content]
-                    };
+                    let (content, length, chunks) = captured.pack.accept(staged);
                     EntryKind::File {
                         content,
-                        length: fingerprint.length,
+                        length,
                         chunks,
                     }
                 };
@@ -414,7 +409,8 @@ fn read_stable_file(
     path: &Path,
     before: Info,
     bytes_read: &mut u64,
-) -> Result<Option<Vec<u8>>, SnapshotError> {
+    pack: &mut PackBuilder,
+) -> Result<Option<StagedFile>, SnapshotError> {
     let mut file = match parent.open_file(name) {
         Ok(file) => file,
         Err(error) => {
@@ -427,18 +423,37 @@ fn read_stable_file(
     if at(path, fs::file_info(&file))? != before {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    // A growing file must fail the capture instead of extending the read indefinitely.
-    let read = (&mut file)
-        .take(before.fingerprint.length.saturating_add(1))
-        .read_to_end(&mut bytes);
-    *bytes_read += bytes.len() as u64;
+    let read = pack.stage_file(
+        path,
+        CountedReader {
+            file: &mut file,
+            bytes_read,
+        },
+        before.fingerprint.length.saturating_add(1),
+    );
     if at(path, fs::file_info(&file))? != before || entry_changed(parent, name, path, before)? {
+        if let Ok(staged) = read {
+            pack.discard(staged)?;
+        }
         return Ok(None);
     }
-    at(path, read)?;
-    if bytes.len() as u64 != before.fingerprint.length {
+    let staged = read?;
+    if staged.length != before.fingerprint.length {
+        pack.discard(staged)?;
         return Ok(None);
     }
-    Ok(Some(bytes))
+    Ok(Some(staged))
+}
+
+struct CountedReader<'a> {
+    file: &'a mut std_fs::File,
+    bytes_read: &'a mut u64,
+}
+
+impl Read for CountedReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.file.read(buffer)?;
+        *self.bytes_read += bytes as u64;
+        Ok(bytes)
+    }
 }
