@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="Gib">
+  <title>Gib</title>
+  <g fill="#5540DA">
+    <path d="M15 61C10 61 7 53 8 45C9 27 24 14 40 9C53 5 73 7 81 17C89 26 77 34 64 35C50 36 37 41 27 49C20 55 18 61 15 61Z"/>
+    <path d="M15 61C10 61 7 53 8 45C9 27 24 14 40 9C53 5 73 7 81 17C89 26 77 34 64 35C50 36 37 41 27 49C20 55 18 61 15 61Z" transform="rotate(180 48 48)"/>
+  </g>
+</svg>
