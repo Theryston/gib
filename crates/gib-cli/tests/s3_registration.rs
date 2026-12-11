@@ -630,3 +630,27 @@ fn backs_up_and_reopens_snapshots_on_a_real_s3_endpoint() {
     );
     assert!(!home.path().join("latest/other").exists());
 }
+
+#[test]
+fn refuses_to_initialize_over_legacy_s3_indexes() {
+    let fixture = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &fixture.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    let expected = {
+        let mut bucket = fixture.bucket.lock().unwrap();
+        for name in ["backups", "chunks"] {
+            bucket.objects.insert(
+                format!("/s3/{BUCKET}/work/indexes/{name}"),
+                format!("legacy {name}").into_bytes(),
+            );
+        }
+        bucket.objects.clone()
+    };
+
+    let output = s3_backup(home.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["data"]["code"], "legacy_repository");
+    assert_eq!(fixture.bucket.lock().unwrap().objects, expected);
+}
