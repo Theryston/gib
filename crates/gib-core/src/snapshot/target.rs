@@ -577,7 +577,6 @@ async fn install(
         }
     }
     let warning = file.projection.apply(&absolute, temporary.file())?;
-    at(&absolute, temporary.file().sync_all())?;
     at(
         &absolute,
         directory.verify_location(destination.path, parent),
