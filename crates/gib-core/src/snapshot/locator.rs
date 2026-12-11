@@ -105,17 +105,27 @@ impl<'a> Reader<'a> {
                 Partitions::new()
             }
         };
-        for (group, records) in groups {
-            let mut entries = match self.index {
-                Index::Partitioned { .. } => self.load(group).await?,
-                Index::Flat(_) => Locator::new(),
-            };
-            entries.extend(records);
-            let digest =
-                format::write_object(self.storage, format::LOCATOR_PARTITION, &entries, uploaded)
-                    .await?;
-            partitions.insert(format!("{group:02x}"), digest);
-        }
+        let reader = &self;
+        let updated = groups.into_iter().map(|(group, records)| {
+            (group, async move {
+                let mut entries = match reader.index {
+                    Index::Partitioned { .. } => reader.load(group).await?,
+                    Index::Flat(_) => Locator::new(),
+                };
+                entries.extend(records);
+                Ok(entries)
+            })
+        });
+        format::write_objects(
+            self.storage,
+            format::LOCATOR_PARTITION,
+            updated,
+            uploaded,
+            |group, digest| {
+                partitions.insert(format!("{group:02x}"), digest);
+            },
+        )
+        .await?;
         format::write_object(
             self.storage,
             format::LOCATOR,

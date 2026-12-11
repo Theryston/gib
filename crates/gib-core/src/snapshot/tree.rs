@@ -227,9 +227,10 @@ pub(super) async fn stage(
             }
         },
     };
-    for digest in needed {
-        format::write_object(storage, format::TREE, &prepared.pages[&digest], uploaded).await?;
-    }
+    let pages = needed
+        .into_iter()
+        .map(|digest| ((), std::future::ready(Ok(&prepared.pages[&digest]))));
+    format::write_objects(storage, format::TREE, pages, uploaded, |(), _| {}).await?;
     Ok((root, change))
 }
 
