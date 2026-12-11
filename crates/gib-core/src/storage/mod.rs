@@ -72,6 +72,24 @@ pub(crate) trait StorageBackend: Send + Sync {
     /// Returns a label suitable for user-facing errors and diagnostics.
     fn location(&self) -> &str;
 
+    /// Returns the filesystem root for Local storage.
+    fn local_root(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Indicates whether the backend may publish snapshot generations.
+    fn supports_snapshot_publication(&self) -> bool {
+        false
+    }
+
+    /// Reads one byte range from a sealed pack.
+    async fn read_range(&self, _key: &str, _offset: u64, _length: usize) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Pack ranges are unavailable",
+        ))
+    }
+
     /// Returns up to `limit` bytes from the beginning of an object, or `None`
     /// if it is absent.
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>>;

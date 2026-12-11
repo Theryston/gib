@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
+use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Storage;
@@ -13,12 +15,39 @@ const ID_SIZE: usize = 16;
 const MARKER_SIZE: usize = MAGIC.len() + size_of::<u32>() + ID_SIZE;
 
 /// The persistent identity of a repository.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct RepositoryId(Uuid);
 
 impl fmt::Display for RepositoryId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
+    }
+}
+
+/// A portable name selecting one repository within a storage root.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct RepositoryKey(String);
+
+impl RepositoryKey {
+    /// Returns the validated key.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for RepositoryKey {
+    type Err = crate::storage::StorageRegistrationError;
+
+    fn from_str(key: &str) -> Result<Self, Self::Err> {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        {
+            return Err(Self::Err::InvalidRepositoryKey);
+        }
+        Ok(Self(key.to_owned()))
     }
 }
 

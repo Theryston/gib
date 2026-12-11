@@ -213,6 +213,50 @@ impl Mode {
         let mut stdout = io::stdout().lock();
         match (self, output) {
             (_, CommandOutput::TuiClosed) => {}
+            (Self::Interactive, CommandOutput::SnapshotCommitted(outcome)) => {
+                let _ = writeln!(
+                    stdout,
+                    "Committed snapshot {} in repository {} ({} files, {} bytes)",
+                    outcome.snapshot_id,
+                    outcome.repository_id,
+                    outcome.file_count,
+                    outcome.logical_bytes
+                );
+            }
+            (Self::Interactive, CommandOutput::SnapshotRestored(outcome)) => {
+                let _ = writeln!(
+                    stdout,
+                    "Restored {} files ({} bytes) from snapshot {} in repository {}",
+                    outcome.file_count,
+                    outcome.logical_bytes,
+                    outcome.snapshot_id,
+                    outcome.repository_id
+                );
+            }
+            (Self::Json, CommandOutput::SnapshotCommitted(outcome)) => write_json(
+                stdout,
+                "output",
+                json!({
+                    "status": "committed",
+                    "repository_id": outcome.repository_id,
+                    "snapshot_id": outcome.snapshot_id,
+                    "file_count": outcome.file_count,
+                    "logical_bytes": outcome.logical_bytes,
+                    "elapsed_ms": outcome.elapsed.as_millis(),
+                }),
+            ),
+            (Self::Json, CommandOutput::SnapshotRestored(outcome)) => write_json(
+                stdout,
+                "output",
+                json!({
+                    "status": "restored",
+                    "repository_id": outcome.repository_id,
+                    "snapshot_id": outcome.snapshot_id,
+                    "file_count": outcome.file_count,
+                    "logical_bytes": outcome.logical_bytes,
+                    "elapsed_ms": outcome.elapsed.as_millis(),
+                }),
+            ),
             (Self::Interactive, CommandOutput::AuthorSaved { author, path }) => {
                 let _ = writeln!(stdout, "Saved author {author} in {}", path.display());
             }
