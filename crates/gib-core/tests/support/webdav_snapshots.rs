@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::webdav::{BASIC_AUTH, Reply, Request, Server, collection_xml};
+use super::webdav::{BASIC_AUTH, Reply, Request, Server, collection_xml_with_objects};
 
 pub struct SnapshotEndpoint {
     pub server: Server,
@@ -51,7 +51,15 @@ impl SnapshotEndpointState {
                 ..Reply::new("200 OK", [])
             },
             "PROPFIND" if self.collections.contains(path) => {
-                Reply::new("207 Multi-Status", collection_xml(path))
+                let objects = self.objects.keys().filter_map(|key| {
+                    let name = key.strip_prefix(path)?;
+                    (request.header("Depth") == Some("1") && !name.contains('/'))
+                        .then_some(key.as_str())
+                });
+                Reply::new(
+                    "207 Multi-Status",
+                    collection_xml_with_objects(path, objects),
+                )
             }
             "PROPFIND" => Reply::new("404 Not Found", []),
             "MKCOL" if self.collections.insert(path.clone()) => Reply::new("201 Created", []),
@@ -94,7 +102,12 @@ impl SnapshotEndpointState {
                 }
             }
             "DELETE" => {
-                assert!(path.contains("/.gib-staging/"), "canonical DELETE: {path}");
+                assert!(
+                    path.contains("/.gib-staging/")
+                        || path.contains("/pending/")
+                        || path.contains("/pending-work/"),
+                    "canonical DELETE: {path}"
+                );
                 if self.objects.remove(path).is_some() {
                     Reply::new("204 No Content", [])
                 } else {

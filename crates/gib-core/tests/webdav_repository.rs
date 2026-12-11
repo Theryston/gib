@@ -313,6 +313,72 @@ async fn declines_to_install_a_file_from_a_corrupt_webdav_fallback_pack() {
 }
 
 #[tokio::test]
+async fn resumes_a_pending_webdav_backup_and_cleans_up_its_checkpoint() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    let report = source.path().join("report");
+    fs::write(&report, b"checkpointed report").unwrap();
+    let cancellation = gib_core::BackupCancellation::default();
+    let result = gib_core::backup_with_progress(
+        gib_core::BackupRequest::new(storage.clone(), source.path())
+            .with_cancellation(cancellation.clone()),
+        |progress| {
+            if matches!(progress.phase, gib_core::BackupPhase::Publishing) {
+                cancellation.cancel();
+            }
+        },
+    )
+    .await;
+    let Err(gib_core::SnapshotError::BackupCanceled {
+        operation_id: Some(operation_id),
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+
+    let reopened = snapshot_storage(&endpoint.server, "/vault/");
+    let pending = gib_core::pending_backups(reopened.clone()).await.unwrap();
+    let [entry] = pending.entries.as_slice() else {
+        panic!("{pending:?}");
+    };
+    assert_eq!(entry.operation_id, Some(operation_id));
+    assert_eq!(entry.status, gib_core::PendingBackupStatus::Resumable);
+
+    let resumed = gib_core::continue_backup(gib_core::ContinueBackupRequest::new(
+        reopened.clone(),
+        &operation_id.to_string()[..12],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resumed.operation_id, operation_id);
+    assert!(resumed.cleanup_warnings.is_empty());
+    #[cfg(unix)]
+    assert_eq!(resumed.source_bytes_read, 0);
+    assert!(
+        gib_core::pending_backups(reopened.clone())
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    let target = tempfile::tempdir().unwrap();
+    let restored = gib_core::restore(gib_core::RestoreRequest::new(
+        reopened,
+        "latest",
+        target.path(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.snapshot_id, resumed.snapshot_id);
+    assert_eq!(
+        fs::read(target.path().join("report")).unwrap(),
+        b"checkpointed report"
+    );
+}
+
+#[tokio::test]
 async fn reconciles_a_lost_move_acknowledgment_and_rejects_a_stale_backup() {
     use std::sync::mpsc;
     use std::thread;

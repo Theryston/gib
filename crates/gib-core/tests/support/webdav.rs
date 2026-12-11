@@ -163,6 +163,22 @@ impl Reply {
 }
 
 pub fn collection_xml(href: &str) -> String {
+    collection_xml_with_objects(href, std::iter::empty())
+}
+
+pub fn collection_xml_with_objects<'a>(
+    href: &str,
+    objects: impl Iterator<Item = &'a str>,
+) -> String {
+    let objects: String = objects
+        .map(|object| {
+            format!(
+                "<response><href>{object}</href><propstat>\
+            <prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status>\
+            </propstat></response>"
+            )
+        })
+        .collect();
     format!(
         r#"<multistatus xmlns="DAV:">
             <response>
@@ -172,6 +188,7 @@ pub fn collection_xml(href: &str) -> String {
                     <status>HTTP/1.1 200 OK</status>
                 </propstat>
             </response>
+            {objects}
         </multistatus>"#,
     )
 }

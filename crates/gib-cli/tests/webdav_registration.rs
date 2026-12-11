@@ -529,6 +529,8 @@ fn refuses_cli_backup_on_a_registered_webdav_provider_without_atomic_moves() {
 fn backs_up_and_restores_retained_webdav_snapshots_after_provider_restart() {
     use std::net::{SocketAddr, TcpListener};
 
+    use gib_core::storage::{StorageRegistration, StorageSettings, WebDavSettings};
+
     let binary = std::env::var_os("GIB_TEST_RCLONE_BIN").expect("set GIB_TEST_RCLONE_BIN");
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().join("storage");
@@ -553,7 +555,62 @@ fn backs_up_and_restores_retained_webdav_snapshots_after_provider_restart() {
     fs::write(&report, b"original report\x00\xff").unwrap();
     let first = success(webdav_backup(home.path()));
     fs::write(report, b"amended report\x00\xff").unwrap();
-    let second = success(webdav_backup(home.path()));
+    let storage = StorageRegistration::from_config(
+        "casa",
+        StorageSettings::WebDav(WebDavSettings::new(&collection, USERNAME, PASSWORD).unwrap()),
+    )
+    .unwrap()
+    .repository_storage("work")
+    .unwrap();
+    let cancellation = gib_core::BackupCancellation::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let interrupted = runtime.block_on(gib_core::backup_with_progress(
+        gib_core::BackupRequest::new(storage, &source).with_cancellation(cancellation.clone()),
+        |progress| {
+            if matches!(progress.phase, gib_core::BackupPhase::Publishing) {
+                cancellation.cancel();
+            }
+        },
+    ));
+    let Err(gib_core::SnapshotError::BackupCanceled {
+        operation_id: Some(operation_id),
+    }) = interrupted
+    else {
+        panic!("{interrupted:?}");
+    };
+    let pending = || {
+        success(
+            gib(home.path())
+                .current_dir(home.path())
+                .args(["backup", "pending", "-s", "casa", "-k", "work"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let operation_id = operation_id.to_string();
+    let entries = pending();
+    assert_eq!(entries["entries"][0]["operation_id"], operation_id);
+    assert_eq!(entries["entries"][0]["status"], "resumable");
+    let second = success(
+        gib(home.path())
+            .current_dir(home.path())
+            .args([
+                "backup",
+                "-s",
+                "casa",
+                "-k",
+                "work",
+                "--continue",
+                &operation_id[..12],
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(second["operation_id"], operation_id);
+    assert_eq!(pending()["entries"], json!([]));
     assert_ne!(first["snapshot_id"], second["snapshot_id"]);
     assert_eq!(first["repository_id"], second["repository_id"]);
 
