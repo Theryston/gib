@@ -935,7 +935,7 @@ fn an_inaccessible_file_does_not_replace_the_previous_snapshot() {
     let report = root.join("source/report");
     fs::write(&report, b"published").unwrap();
     let first = fixture.backup();
-    fs::set_permissions(&report, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&report, fs::Permissions::from_mode(0o000)).unwrap();
     // Root can read a mode-000 file, so there is no access failure to exercise.
     if fs::File::open(&report).is_ok() {
         return;
