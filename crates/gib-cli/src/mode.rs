@@ -10,7 +10,7 @@ use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageSettings};
 use inquire::ui::RenderConfig;
 use inquire::validator::Validation;
-use inquire::{InquireError, Password, Text};
+use inquire::{InquireError, Password, PasswordDisplayMode, Text};
 use serde_json::{Value, json};
 
 use crate::command::{CommandError, CommandOutput};
@@ -112,6 +112,13 @@ impl Mode {
         self.resolve_input(value, command, argument, prompt, validate, true)
     }
 
+    pub(crate) fn can_prompt(self) -> bool {
+        self == Self::Interactive
+            && io::stdin().is_terminal()
+            && io::stderr().is_terminal()
+            && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+    }
+
     fn resolve_input<T, E: fmt::Display>(
         self,
         value: Option<&str>,
@@ -135,11 +142,7 @@ impl Mode {
                 "the required argument {argument} was not provided\n\nUsage: gib {command} {argument}"
             ))
         };
-        if self == Self::Json
-            || !io::stdin().is_terminal()
-            || !io::stderr().is_terminal()
-            || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
-        {
+        if !self.can_prompt() {
             return Err(missing_argument());
         }
 
@@ -148,26 +151,27 @@ impl Mode {
         } else {
             RenderConfig::default_colored()
         };
-        let prompt_validator = validate.clone();
-        let validate_edit = move |input: &str| {
-            Ok(match prompt_validator(input) {
+        let help = "Enter to submit, Esc or Ctrl+C to cancel";
+        let prompt_validate = validate.clone();
+        let validator = move |input: &str| {
+            Ok(match prompt_validate(input) {
                 Ok(_) => Validation::Valid,
                 Err(error) => Validation::Invalid(error.to_string().into()),
             })
         };
-        let help = "Enter to submit, Esc or Ctrl+C to cancel";
         let edited = if secret {
             Password::new(prompt)
+                .with_display_mode(PasswordDisplayMode::Hidden)
                 .without_confirmation()
                 .with_help_message(help)
                 .with_render_config(render)
-                .with_validator(validate_edit)
+                .with_validator(validator)
                 .prompt()
         } else {
             Text::new(prompt)
                 .with_help_message(help)
                 .with_render_config(render)
-                .with_validator(validate_edit)
+                .with_validator(validator)
                 .prompt()
         };
         match edited {
@@ -227,6 +231,19 @@ impl Mode {
                     match storage.settings() {
                         StorageSettings::Local { path } => {
                             let _ = writeln!(stdout, "{}\tlocal\t{path}", storage.name());
+                        }
+                        StorageSettings::S3(settings) => {
+                            let _ = write!(
+                                stdout,
+                                "{}\ts3\ts3://{} ({})",
+                                storage.name(),
+                                settings.bucket(),
+                                settings.region(),
+                            );
+                            if let Some(endpoint) = settings.endpoint() {
+                                let _ = write!(stdout, " {endpoint}");
+                            }
+                            let _ = writeln!(stdout);
                         }
                         StorageSettings::WebDav(settings) => {
                             let _ =
@@ -301,6 +318,18 @@ fn storage_json(storage: &StorageRegistration) -> Value {
             "storage_type": "local",
             "path": path,
         }),
+        StorageSettings::S3(settings) => {
+            let mut destination = json!({
+                "name": storage.name(),
+                "storage_type": "s3",
+                "region": settings.region(),
+                "bucket": settings.bucket(),
+            });
+            if let Some(endpoint) = settings.endpoint() {
+                destination["endpoint"] = json!(endpoint);
+            }
+            destination
+        }
         StorageSettings::WebDav(settings) => json!({
             "name": storage.name(),
             "storage_type": "webdav",

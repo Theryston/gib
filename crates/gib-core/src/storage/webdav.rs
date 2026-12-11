@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, header, redirect};
 use roxmltree::{Document, Node};
+use toml_edit::{Item, Table, TableLike, value};
 
-use super::{CreateOutcome, Storage, StorageBackend, StorageRegistrationError};
+use super::{CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings};
 
 const DAV: &str = "DAV:";
 const PROPFIND_BODY: &str =
@@ -18,8 +19,19 @@ const MAX_PROPFIND_BYTES: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct WebDavSettings {
     root: Url,
-    pub(super) username: String,
-    pub(super) password: String,
+    username: String,
+    password: String,
+}
+
+impl StorageSettings {
+    /// Verifies read access to the collection without modifying it.
+    pub async fn webdav(settings: WebDavSettings) -> Result<Self, StorageRegistrationError> {
+        settings
+            .validate_access()
+            .await
+            .map_err(StorageRegistrationError::WebDavAccess)?;
+        Ok(Self::WebDav(settings))
+    }
 }
 
 impl WebDavSettings {
@@ -69,6 +81,25 @@ impl WebDavSettings {
         self.root.as_str()
     }
 
+    pub(super) fn from_table(table: &dyn TableLike) -> Result<Self, StorageRegistrationError> {
+        let field = |name| {
+            table
+                .get(name)
+                .and_then(Item::as_str)
+                .ok_or(StorageRegistrationError::InvalidConfig(
+                    "WebDAV storage needs a URL, username and password",
+                ))
+        };
+        Self::new(field("url")?, field("username")?, field("password")?)
+    }
+
+    pub(super) fn into_table(self, table: &mut Table) {
+        table["type"] = value("webdav");
+        table["url"] = value(self.root.as_str());
+        table["username"] = value(self.username);
+        table["password"] = value(self.password);
+    }
+
     pub(super) fn repository_storage(
         &self,
         child: &str,
@@ -89,7 +120,7 @@ impl WebDavSettings {
         ))
     }
 
-    pub(super) async fn validate_access(&self) -> io::Result<()> {
+    async fn validate_access(&self) -> io::Result<()> {
         let server = WebDavStorage::new(self.clone())?;
         let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
         let mut response = send(

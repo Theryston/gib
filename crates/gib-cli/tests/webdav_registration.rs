@@ -296,6 +296,16 @@ fn malformed_inputs_and_config_do_not_disclose_webdav_credentials() {
     assert_eq!(diagnostic(&output)["code"], "storage_error");
 }
 
+#[test]
+fn parser_diagnostics_omit_rejected_webdav_password_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    let attempted_value = format!("--{PASSWORD}");
+    let output = add_webdav(home.path(), "http://example.com", &attempted_value);
+    let data = diagnostic(&output);
+    assert_eq!(data["code"], "cli_error");
+    assert!(!home.path().join(".gib").exists());
+}
+
 fn add_webdav(home: &Path, url: &str, password: &str) -> Output {
     gib(home)
         .args([

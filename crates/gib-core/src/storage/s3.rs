@@ -1,0 +1,478 @@
+use std::io;
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+    UriPathNormalizationMode, sign,
+};
+use aws_sigv4::sign::v4;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
+use reqwest::{Client, Method, Response, StatusCode, Url};
+use toml_edit::{Item, Table, TableLike, value};
+
+use super::{CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings};
+
+const LIST_QUERY: &str = "encoding-type=url&list-type=2&max-keys=1";
+const LIST_BODY_LIMIT: usize = 64 * 1024;
+const S3_XML: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+const AWS_ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// Settings for a general-purpose S3 bucket or S3-compatible endpoint.
+pub struct S3Settings {
+    region: String,
+    bucket: String,
+    access_key: String,
+    secret_key: String,
+    endpoint: Option<Url>,
+}
+
+impl S3Settings {
+    /// Checks the supplied settings without contacting the destination.
+    pub fn new(
+        region: &str,
+        bucket: &str,
+        access_key: &str,
+        secret_key: &str,
+        endpoint: Option<&str>,
+    ) -> Result<Self, StorageRegistrationError> {
+        Self::validate_region(region)?;
+        Self::validate_bucket(bucket)?;
+        Self::validate_access_key(access_key)?;
+        Self::validate_secret_key(secret_key)?;
+        Ok(Self {
+            region: region.to_owned(),
+            bucket: bucket.to_owned(),
+            access_key: access_key.to_owned(),
+            secret_key: secret_key.to_owned(),
+            endpoint: endpoint.map(Self::parse_endpoint).transpose()?,
+        })
+    }
+
+    /// Returns the configured signing region.
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    /// Returns the bucket name.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// Returns the custom endpoint, if supplied.
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_ref().map(Url::as_str)
+    }
+
+    /// Checks that the region can be used for addressing and signing.
+    pub fn validate_region(region: &str) -> Result<(), StorageRegistrationError> {
+        if region.len() <= 63
+            && region
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && region
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && region
+                .bytes()
+                .all(|byte| dns_character(byte) || byte == b'-')
+        {
+            Ok(())
+        } else {
+            Err(invalid(
+                "expected an S3 region made of lowercase letters, digits and hyphens",
+            ))
+        }
+    }
+
+    /// Checks the syntax of a general-purpose bucket name.
+    pub fn validate_bucket(bucket: &str) -> Result<(), StorageRegistrationError> {
+        if (3..=63).contains(&bucket.len())
+            && bucket.split('.').all(|label| {
+                label
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && label
+                        .as_bytes()
+                        .last()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && label
+                        .bytes()
+                        .all(|byte| dns_character(byte) || byte == b'-')
+            })
+            && bucket.parse::<std::net::Ipv4Addr>().is_err()
+        {
+            Ok(())
+        } else {
+            Err(invalid(
+                "expected an S3 bucket name with 3 to 63 lowercase letters, digits, dots or hyphens",
+            ))
+        }
+    }
+
+    /// Checks that the access key can be included in a SigV4 credential scope.
+    pub fn validate_access_key(key: &str) -> Result<(), StorageRegistrationError> {
+        if !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b',' | b'/'))
+        {
+            Ok(())
+        } else {
+            Err(invalid(
+                "expected a nonempty S3 access key without spaces, commas or slashes",
+            ))
+        }
+    }
+
+    /// Checks that a secret key has been supplied.
+    pub fn validate_secret_key(key: &str) -> Result<(), StorageRegistrationError> {
+        if !key.trim().is_empty() && !key.chars().any(char::is_control) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "expected a nonempty S3 secret key without control characters",
+            ))
+        }
+    }
+
+    /// Checks that the endpoint can be used as a safe destination address.
+    pub fn validate_endpoint(endpoint: &str) -> Result<(), StorageRegistrationError> {
+        Self::parse_endpoint(endpoint).map(|_| ())
+    }
+
+    fn parse_endpoint(endpoint: &str) -> Result<Url, StorageRegistrationError> {
+        let error = || {
+            invalid("expected an HTTP or HTTPS S3 endpoint without credentials, query or fragment")
+        };
+        if endpoint.chars().any(char::is_control) {
+            return Err(error());
+        }
+        let url = Url::parse(endpoint).map_err(|_| error())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(error());
+        }
+        Ok(url)
+    }
+
+    pub(super) fn from_table(table: &dyn TableLike) -> Result<Self, StorageRegistrationError> {
+        let required = |field, error| {
+            table
+                .get(field)
+                .and_then(Item::as_str)
+                .ok_or_else(|| invalid(error))
+        };
+        let endpoint = table
+            .get("endpoint")
+            .map(|item| {
+                item.as_str()
+                    .ok_or_else(|| invalid("S3 endpoint must be a string"))
+            })
+            .transpose()?;
+        Self::new(
+            required("region", "S3 storage needs a region")?,
+            required("bucket", "S3 storage needs a bucket")?,
+            required("access_key", "S3 storage needs an access key")?,
+            required("secret_key", "S3 storage needs a secret key")?,
+            endpoint,
+        )
+    }
+
+    pub(super) fn into_table(self, table: &mut Table) {
+        table["type"] = value("s3");
+        table["region"] = value(self.region);
+        table["bucket"] = value(self.bucket);
+        table["access_key"] = value(self.access_key);
+        table["secret_key"] = value(self.secret_key);
+        if let Some(endpoint) = self.endpoint {
+            table["endpoint"] = value(endpoint.as_str());
+        }
+    }
+
+    fn bucket_url(&self) -> Url {
+        if let Some(mut endpoint) = self.endpoint.clone() {
+            let base = endpoint.path().trim_end_matches('/');
+            let base = base
+                .split('/')
+                .map(|segment| {
+                    percent_encode(&percent_decode_str(segment).collect::<Vec<_>>(), AWS_ENCODE)
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            endpoint.set_path(&format!("{base}/{}", self.bucket));
+            return endpoint;
+        }
+        let domain = match self.region.as_str() {
+            region if region.starts_with("cn-") => "amazonaws.com.cn",
+            region if region.starts_with("eusc-") => "amazonaws.eu",
+            _ => "amazonaws.com",
+        };
+        let base = format!("s3.{}.{domain}", self.region);
+        // A virtual-hosted bucket with dots would not match the TLS wildcard.
+        let url = if self.bucket.contains('.') {
+            format!("https://{base}/{}", self.bucket)
+        } else {
+            format!("https://{}.{base}/", self.bucket)
+        };
+        Url::parse(&url).expect("region and bucket syntax already checked")
+    }
+}
+
+impl StorageSettings {
+    /// Validates signed read access to the bucket without writing any objects.
+    /// Runs on the caller's Tokio runtime.
+    pub async fn s3(settings: S3Settings) -> Result<Self, StorageRegistrationError> {
+        S3Client::new(&settings)
+            .map_err(StorageRegistrationError::S3Access)?
+            .validate(&settings.bucket)
+            .await
+            .map_err(StorageRegistrationError::S3Access)?;
+        Ok(Self::S3(settings))
+    }
+}
+
+fn invalid(message: &'static str) -> StorageRegistrationError {
+    StorageRegistrationError::InvalidS3Settings(message)
+}
+
+fn dns_character(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit()
+}
+
+struct S3Client {
+    http: Client,
+    credentials: Credentials,
+    region: String,
+    bucket_url: Url,
+}
+
+impl S3Client {
+    fn new(settings: &S3Settings) -> io::Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .build()
+            .map_err(transport_error)?;
+        Ok(Self {
+            http,
+            credentials: Credentials::new(
+                &settings.access_key,
+                &settings.secret_key,
+                None,
+                None,
+                "Gib",
+            ),
+            region: settings.region.clone(),
+            bucket_url: settings.bucket_url(),
+        })
+    }
+
+    async fn validate(&self, bucket: &str) -> io::Result<()> {
+        let mut url = self.bucket_url.clone();
+        url.set_query(Some(LIST_QUERY));
+        let response = self.send(Method::GET, url, &[], &[]).await?;
+        if response.status() != StatusCode::OK {
+            return Err(status_error(response.status()));
+        }
+
+        let body = read_prefix(response, LIST_BODY_LIMIT + 1).await?;
+        let xml = (body.len() <= LIST_BODY_LIMIT)
+            .then(|| std::str::from_utf8(&body).ok())
+            .flatten()
+            .and_then(|text| roxmltree::Document::parse(text).ok())
+            .ok_or_else(invalid_bucket_response)?;
+        let root = xml.root_element();
+        if root.tag_name().name() != "ListBucketResult"
+            || !matches!(root.tag_name().namespace(), None | Some(S3_XML))
+            || !root.children().any(|node| {
+                node.tag_name().name() == "Name"
+                    && node.tag_name().namespace() == root.tag_name().namespace()
+                    && node.text() == Some(bucket)
+            })
+        {
+            return Err(invalid_bucket_response());
+        }
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        url: Url,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> io::Result<Response> {
+        let identity = self.credentials.clone().into();
+        let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        let parameters = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.region)
+            .name("s3")
+            .time(SystemTime::now())
+            .settings(settings)
+            .build()
+            .map_err(|_| signing_error())?
+            .into();
+        let signable = SignableRequest::new(
+            method.as_str(),
+            url.as_str(),
+            headers.iter().copied(),
+            SignableBody::Bytes(body),
+        )
+        .map_err(|_| signing_error())?;
+        let (signed, _) = sign(signable, &parameters)
+            .map_err(|_| signing_error())?
+            .into_parts();
+        let mut request = self.http.request(method, url);
+        for (name, value) in headers.iter().copied().chain(signed.headers()) {
+            let mut value = HeaderValue::from_str(value).map_err(|_| signing_error())?;
+            if name == AUTHORIZATION.as_str() {
+                value.set_sensitive(true);
+            }
+            request = request.header(name, value);
+        }
+        if !body.is_empty() {
+            request = request.body(body.to_vec());
+        }
+        request.send().await.map_err(transport_error)
+    }
+}
+
+pub(super) struct S3Storage {
+    client: S3Client,
+    child: String,
+    location: String,
+}
+
+impl S3Storage {
+    pub(super) fn select(
+        settings: &S3Settings,
+        child: &str,
+    ) -> Result<Storage, StorageRegistrationError> {
+        let client = S3Client::new(settings).map_err(StorageRegistrationError::S3Access)?;
+        let child = percent_encode(child.as_bytes(), AWS_ENCODE).to_string();
+        let location = format!("s3://{}/{child}", settings.bucket);
+        Ok(Storage::new(Self {
+            client,
+            child,
+            location,
+        }))
+    }
+
+    fn object_url(&self, key: &str) -> Url {
+        let mut url = self.client.bucket_url.clone();
+        let root = url.path().trim_end_matches('/');
+        let key = percent_encode(key.as_bytes(), AWS_ENCODE);
+        url.set_path(&format!("{root}/{}/{key}", self.child));
+        url
+    }
+}
+
+#[async_trait]
+impl StorageBackend for S3Storage {
+    fn location(&self) -> &str {
+        &self.location
+    }
+
+    async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let range = format!("bytes=0-{}", limit.saturating_sub(1));
+        let response = self
+            .client
+            .send(
+                Method::GET,
+                self.object_url(key),
+                &[(RANGE.as_str(), &range)],
+                &[],
+            )
+            .await?;
+        match response.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
+                read_prefix(response, limit).await.map(Some)
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            // A range that starts at zero is unsatisfiable on an empty object.
+            StatusCode::RANGE_NOT_SATISFIABLE => Ok(Some(Vec::new())),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let response = self
+                .client
+                .send(
+                    Method::PUT,
+                    self.object_url(key),
+                    &[(IF_NONE_MATCH.as_str(), "*")],
+                    bytes,
+                )
+                .await?;
+            match response.status() {
+                StatusCode::OK => return Ok(CreateOutcome::Created),
+                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
+                StatusCode::CONFLICT if attempts < 3 => {}
+                status => return Err(status_error(status)),
+            }
+        }
+    }
+}
+
+async fn read_prefix(mut response: Response, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while bytes.len() < limit {
+        let Some(chunk) = response.chunk().await.map_err(transport_error)? else {
+            break;
+        };
+        let count = chunk.len().min(limit - bytes.len());
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    Ok(bytes)
+}
+
+fn invalid_bucket_response() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "expected an S3 bucket listing")
+}
+
+fn signing_error() -> io::Error {
+    io::Error::other("could not sign the S3 request")
+}
+
+fn transport_error(error: reqwest::Error) -> io::Error {
+    if error.is_timeout() {
+        io::Error::new(io::ErrorKind::TimedOut, "the S3 request timed out")
+    } else {
+        io::Error::other("could not complete the S3 request")
+    }
+}
+
+fn status_error(status: StatusCode) -> io::Error {
+    let kind = match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => io::ErrorKind::PermissionDenied,
+        StatusCode::NOT_FOUND => io::ErrorKind::NotFound,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, format!("S3 returned HTTP {}", status.as_u16()))
+}

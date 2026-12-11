@@ -1,3 +1,4 @@
+mod s3;
 mod webdav;
 
 use std::future::Future;
@@ -25,7 +26,7 @@ pub(crate) fn command() -> Command {
                     Arg::new("type")
                         .long("type")
                         .value_name("TYPE")
-                        .help("Storage backend (local, webdav)"),
+                        .help("Storage backend (local, s3, webdav)"),
                 )
                 .arg(
                     Arg::new("path")
@@ -33,6 +34,7 @@ pub(crate) fn command() -> Command {
                         .value_name("PATH")
                         .help("Local directory"),
                 )
+                .args(s3::arguments())
                 .args(webdav::arguments()),
         )
         .subcommand(Command::new("list").about("List configured storage destinations"))
@@ -90,13 +92,15 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
         argument(matches, "type"),
         "storage add",
         "--type <TYPE>",
-        "Storage type (local, webdav)",
+        "Storage type (local, s3, webdav)",
         |input| match input {
-            "local" | "webdav" => Ok(input.to_owned()),
-            _ => Err("expected local or webdav"),
+            "local" => Ok("local"),
+            "s3" => Ok("s3"),
+            "webdav" => Ok("webdav"),
+            _ => Err("expected local, s3 or webdav"),
         },
     )?;
-    let settings = match backend.as_str() {
+    let settings = match backend {
         "local" => mode.resolve_text(
             argument(matches, "path"),
             "storage add",
@@ -104,8 +108,9 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
             "Local directory",
             StorageSettings::local,
         )?,
+        "s3" => s3::settings(mode, matches)?,
         "webdav" => webdav::settings(mode, matches)?,
-        _ => unreachable!("backend has already been validated"),
+        _ => unreachable!("storage backend already checked"),
     };
 
     let registration = StorageRegistration::new(&name, settings)?;
@@ -116,16 +121,18 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
     })
 }
 
-fn argument<'a>(matches: &'a ArgMatches, name: &str) -> Option<&'a str> {
-    matches.get_one::<String>(name).map(String::as_str)
-}
-
-fn validate<T>(
+pub(super) fn validate<T>(
     future: impl Future<Output = Result<T, StorageRegistrationError>>,
 ) -> Result<T, CommandError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| CommandError::Usage("could not initialize the storage runtime".to_owned()))?;
+        .map_err(|_| {
+            CommandError::Usage("could not start the storage validation runtime".to_owned())
+        })?;
     Ok(runtime.block_on(future)?)
+}
+
+fn argument<'a>(matches: &'a ArgMatches, name: &str) -> Option<&'a str> {
+    matches.get_one::<String>(name).map(String::as_str)
 }

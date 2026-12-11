@@ -18,7 +18,6 @@ pub(super) fn arguments() -> [Arg; 3] {
         Arg::new("password")
             .long("password")
             .value_name("PASSWORD")
-            .allow_hyphen_values(true)
             .help("WebDAV password"),
     ]
 }

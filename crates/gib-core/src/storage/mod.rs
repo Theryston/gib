@@ -1,5 +1,6 @@
 mod local;
 mod registration;
+mod s3;
 mod webdav;
 
 pub use registration::{
@@ -7,6 +8,7 @@ pub use registration::{
     canonical_storage_name,
 };
 
+pub use s3::S3Settings;
 pub use webdav::WebDavSettings;
 
 use std::fmt;
