@@ -480,7 +480,8 @@ fn install_link(
     let absolute = root_path.join(&link.path);
     let (parent, name) = location(&link.path);
     let directory = at(&absolute, root.open_relative(parent))?;
-    at(&absolute, verify_link_target(root, link, link_targets))?;
+    let target = at(&absolute, resolve_link_target(root, link, link_targets))?;
+    let target_directory = at(&absolute, link_directory(root, &target, link.directory))?;
     at(&absolute, directory.verify_location(root_path, parent))?;
     match directory.link_target(name) {
         Ok(Some(current)) if current == link.target => return Ok(false),
@@ -490,9 +491,31 @@ fn install_link(
     }
     at(
         &absolute,
-        directory.symlink(name, &link.target, link.directory),
+        directory.symlink(name, &link.target, target_directory),
     )?;
     Ok(true)
+}
+
+fn link_directory(root: &Directory, target: &Path, recorded: bool) -> io::Result<bool> {
+    #[cfg(windows)]
+    if !recorded {
+        // Unix symbolic links do not carry a file or directory type.
+        return match root.open_relative(target) {
+            Ok(_) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    #[cfg(unix)]
+    let _ = (root, target);
+    Ok(recorded)
 }
 
 enum LinkPart {
@@ -514,11 +537,11 @@ fn add_link_parts(path: &Path, pending: &mut VecDeque<LinkPart>) -> io::Result<(
     Ok(())
 }
 
-fn verify_link_target(
+fn resolve_link_target(
     root: &Directory,
     link: &LinkPlan,
     link_targets: &BTreeMap<&Path, &Path>,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     let mut resolved = location(&link.path).0.to_owned();
     let mut pending = VecDeque::new();
     add_link_parts(&link.target, &mut pending)?;
@@ -560,7 +583,7 @@ fn verify_link_target(
             }
         }
     }
-    Ok(())
+    Ok(resolved)
 }
 
 fn escaping_link() -> io::Error {
