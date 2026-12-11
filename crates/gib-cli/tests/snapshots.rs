@@ -47,6 +47,73 @@ fn backs_up_and_restores_a_local_snapshot_across_cli_processes() {
     assert!(!selected.join("empty").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn restores_verified_files_when_explicit_sync_is_unavailable() {
+    use std::io;
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), b"saved report").unwrap();
+    fs::set_permissions(source.join("report"), fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(source.join("summary"), b"saved summary").unwrap();
+    fixture.backup();
+
+    let target = fixture.root().join("restored");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("report"), b"original report").unwrap();
+    let mut restore = fixture.restore("latest", &target);
+    restore.arg("--overwrite");
+
+    // SAFETY: The child installs a filter before exec using only its stack and syscalls.
+    unsafe {
+        restore.pre_exec(|| {
+            let load = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+            let equals = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+            let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+            let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+            let mut filter = [
+                // The syscall number is the first field of seccomp_data.
+                instruction(load, 0, 0, 0),
+                instruction(equals, 2, 0, libc::SYS_fsync as u32),
+                instruction(equals, 1, 0, libc::SYS_fdatasync as u32),
+                instruction(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
+                instruction(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EOPNOTSUPP as u32),
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            let zero: libc::c_ulong = 0;
+            let enabled: libc::c_ulong = 1;
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, enabled, zero, zero, zero) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                    &program,
+                    zero,
+                    zero,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let restored = success(restore.output().unwrap());
+    assert_eq!(restored["file_count"], 2);
+    let report = target.join("report");
+    assert_eq!(fs::read(&report).unwrap(), b"saved report");
+    assert_eq!(
+        fs::metadata(report).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(fs::read(target.join("summary")).unwrap(), b"saved summary");
+}
+
 #[test]
 fn encrypted_repository_unlocks_across_cli_processes_without_persisting_paths() {
     let fixture = Fixture::new();
@@ -863,6 +930,28 @@ fn unchanged_backups_publish_fresh_snapshots_without_source_payload_reads() {
     assert_eq!(first["source_bytes_read"], 14);
     assert_eq!(unchanged["source_bytes_read"], 0);
     assert_eq!(unchanged["reused_logical_bytes"], 14);
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_backup_checkpoint_uploads_stay_small_for_a_wide_source() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    fs::create_dir(root.join("source")).unwrap();
+    for index in 0..400 {
+        fs::write(root.join(format!("source/item-{index:04}")), b"committed").unwrap();
+    }
+    let first = fixture.backup();
+    let unchanged = fixture.backup();
+
+    assert_ne!(first["snapshot_id"], unchanged["snapshot_id"]);
+    assert_eq!(unchanged["source_bytes_read"], 0);
+    assert_eq!(unchanged["data_pack_bytes_uploaded"], 0);
+    let uploaded = unchanged["uploaded_bytes"].as_u64().unwrap();
+    assert!(
+        uploaded < 8 * 1024,
+        "unchanged backup uploaded {uploaded} bytes despite having no file work to checkpoint"
+    );
 }
 
 #[cfg(unix)]

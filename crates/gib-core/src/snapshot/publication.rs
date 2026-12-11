@@ -201,8 +201,12 @@ pub(super) async fn publish(
         }
     }
     let mut metadata_bytes = 0;
-    work.save_files(&captured.tree, &captured.fingerprints, &mut metadata_bytes)
-        .await?;
+    work.save_files(
+        &captured.tree,
+        &captured.checkpoint_fingerprints,
+        &mut metadata_bytes,
+    )
+    .await?;
     let (sealed_packs, mut transfer) = captured
         .pack
         .seal(

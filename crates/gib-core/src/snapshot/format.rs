@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use tokio::task::JoinSet;
 
 use super::native::{EntryMetadata, NativeString};
 use super::{BackupOperationId, SnapshotError, SnapshotId};
@@ -332,12 +334,17 @@ pub(super) fn object_key(kind: &str, digest: Digest) -> String {
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, SnapshotError> {
     let bytes =
         serde_json::to_vec(value).map_err(|error| SnapshotError::Integrity(error.to_string()))?;
-    if bytes.len() > METADATA_LIMIT {
+    check_metadata_size(bytes.len())?;
+    Ok(bytes)
+}
+
+fn check_metadata_size(size: usize) -> Result<(), SnapshotError> {
+    if size > METADATA_LIMIT {
         return Err(SnapshotError::Integrity(
             "snapshot metadata exceeds the object size limit".to_owned(),
         ));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 pub(super) fn decode<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T, SnapshotError> {
@@ -357,6 +364,96 @@ pub(super) async fn write_object<T: Serialize>(
 ) -> Result<Digest, SnapshotError> {
     let bytes = encode(value)?;
     write_bytes(storage, kind, bytes, uploaded).await
+}
+
+/// Stages independent immutable objects in batches. Objects prepared outside the
+/// concurrent buffer limit use the same single-write path as other metadata.
+pub(super) async fn write_objects<K: Send + 'static, T: Serialize>(
+    storage: &Storage,
+    kind: &'static str,
+    objects: impl IntoIterator<Item = (K, impl Future<Output = Result<T, SnapshotError>>)>,
+    uploaded: &mut u64,
+    mut record: impl FnMut(K, Digest),
+) -> Result<(), SnapshotError> {
+    const MAX_WRITES: usize = 8;
+    const MAX_BUFFER_BYTES: usize = 512 * 1024;
+
+    let mut batch = Vec::with_capacity(MAX_WRITES);
+    let mut reserved = 0;
+    for (key, object) in objects {
+        let object = object.await?;
+        let mut size = EncodedSize::default();
+        serde_json::to_writer(&mut size, &object)
+            .map_err(|error| SnapshotError::Integrity(error.to_string()))?;
+        check_metadata_size(size.0)?;
+        // Account for object-body copies during sealing, backend writes and
+        // collision checks before allocating the serialized object.
+        let reservation = 4 * (size.0 + METADATA_OVERHEAD + 1);
+        if batch.len() == MAX_WRITES || reserved + reservation > MAX_BUFFER_BYTES {
+            write_batch(storage, kind, &mut batch, uploaded, &mut record).await?;
+            reserved = 0;
+        }
+        let mut bytes = Vec::with_capacity(size.0);
+        serde_json::to_writer(&mut bytes, &object)
+            .map_err(|error| SnapshotError::Integrity(error.to_string()))?;
+        if reservation > MAX_BUFFER_BYTES {
+            let digest = write_bytes(storage, kind, bytes, uploaded).await?;
+            record(key, digest);
+        } else {
+            batch.push((key, bytes));
+            reserved += reservation;
+        }
+    }
+    write_batch(storage, kind, &mut batch, uploaded, &mut record).await
+}
+
+#[derive(Default)]
+struct EncodedSize(usize);
+
+impl io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn write_batch<K: Send + 'static>(
+    storage: &Storage,
+    kind: &'static str,
+    batch: &mut Vec<(K, Vec<u8>)>,
+    uploaded: &mut u64,
+    record: &mut impl FnMut(K, Digest),
+) -> Result<(), SnapshotError> {
+    let mut pending = JoinSet::new();
+    for (key, bytes) in batch.drain(..) {
+        let storage = storage.clone();
+        pending.spawn(async move {
+            let mut written = 0;
+            let digest = write_bytes(&storage, kind, bytes, &mut written).await?;
+            Ok((key, digest, written))
+        });
+    }
+    // Let each backend finish its write and cleanup even if a sibling fails.
+    let mut failure = None;
+    while let Some(result) = pending.join_next().await {
+        match result
+            .map_err(|error| storage_error(storage, kind, io::Error::other(error)))
+            .and_then(std::convert::identity)
+        {
+            Ok((key, digest, written)) => {
+                *uploaded += written;
+                record(key, digest);
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 pub(super) async fn write_bytes(
