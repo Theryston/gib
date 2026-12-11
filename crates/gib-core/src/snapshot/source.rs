@@ -41,6 +41,17 @@ pub(super) struct RootIdentity {
     created: Option<super::native::Timestamp>,
 }
 
+impl RootIdentity {
+    pub(super) fn matches(&self, current: &Self) -> bool {
+        #[cfg(windows)]
+        if self.filesystem.is_none() {
+            // Pending work written without native Windows identities used creation time.
+            return self.created.is_some() && self.created == current.created;
+        }
+        self == current
+    }
+}
+
 impl SourceRoot {
     pub(super) fn path(&self) -> &Path {
         &self.path

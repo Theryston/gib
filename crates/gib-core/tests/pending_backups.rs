@@ -95,6 +95,46 @@ async fn backup_refuses_an_operation_directory_redirected_into_the_source() {
     assert_eq!(fs::read(target.join("file")).unwrap(), b"committed");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_source_root_cannot_be_replaced_while_scanning() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let moved = fixture.path().join("moved");
+    let target = fixture.path().join("restored");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file"), b"committed").unwrap();
+    let storage = Storage::local(fixture.path().join("repository")).unwrap();
+    let previous = gib_core::backup(BackupRequest::new(storage.clone(), &source))
+        .await
+        .unwrap();
+
+    let cancellation = BackupCancellation::default();
+    let mut attempted = false;
+    let error = backup_with_progress(
+        BackupRequest::new(storage.clone(), &source).with_cancellation(cancellation.clone()),
+        |progress| {
+            if matches!(progress.phase, BackupPhase::Scanning) {
+                attempted = true;
+                let result = fs::rename(&source, &moved);
+                assert!(result.is_err(), "source was moved: {result:?}");
+                cancellation.cancel();
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(attempted);
+    assert!(matches!(error, SnapshotError::BackupCanceled { .. }));
+    assert!(!moved.exists());
+
+    let restored = restore(RestoreRequest::new(storage, "latest", &target))
+        .await
+        .unwrap();
+    assert_eq!(restored.snapshot_id, previous.snapshot_id);
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"committed");
+}
+
 #[tokio::test]
 async fn canceled_backup_continues_with_current_source_and_reuses_verified_work() {
     let fixture = tempfile::tempdir().unwrap();
