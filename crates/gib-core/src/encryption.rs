@@ -15,6 +15,7 @@ pub(crate) const FRAME_SIZE: usize = NONCE_SIZE + TAG_SIZE;
 const KDF_V1: u8 = 1;
 pub(crate) const ENVELOPE_SIZE: usize = 1 + SALT_SIZE + KEY_SIZE + FRAME_SIZE;
 pub(crate) const METADATA_MAGIC: &[u8] = b"GIBAEAD\x01";
+pub(crate) const METADATA_OVERHEAD: usize = METADATA_MAGIC.len() + FRAME_SIZE;
 
 /// Password and initialization intent supplied by the application.
 #[derive(Clone, Default)]
@@ -83,6 +84,36 @@ impl Encryption {
         mac.update(kind.as_bytes());
         mac.update(bytes);
         mac.finalize().into_bytes().into()
+    }
+
+    pub(crate) fn seal_metadata(&self, key: &str, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+        let frame = self.seal(key.as_bytes(), &mut bytes)?;
+        Ok([METADATA_MAGIC, &frame, &bytes].concat())
+    }
+
+    pub(crate) fn open_metadata<'a>(
+        &self,
+        key: &str,
+        bytes: &'a mut [u8],
+        limit: usize,
+    ) -> io::Result<&'a [u8]> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "repository authentication failed",
+            )
+        };
+        let (magic, record) = bytes
+            .split_at_mut_checked(METADATA_MAGIC.len())
+            .ok_or_else(invalid)?;
+        let (frame, body) = record
+            .split_first_chunk_mut::<FRAME_SIZE>()
+            .ok_or_else(invalid)?;
+        if magic != METADATA_MAGIC || body.len() > limit {
+            return Err(invalid());
+        }
+        self.open(key.as_bytes(), body, frame)?;
+        Ok(body)
     }
 
     pub(crate) fn seal(&self, aad: &[u8], bytes: &mut [u8]) -> io::Result<[u8; FRAME_SIZE]> {

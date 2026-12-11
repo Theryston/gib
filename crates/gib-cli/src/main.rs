@@ -77,11 +77,16 @@ fn main() -> ExitCode {
 
     match parsed {
         Ok(matches) => dispatch(mode, matches, &mut cli),
-        Err(diagnostic) if includes_inline_password && diagnostic.use_stderr() => mode
-            .present_command_result(Err(command::CommandError::Usage(
+        Err(diagnostic)
+            if includes_inline_password
+                && !includes_sensitive_arguments
+                && diagnostic.use_stderr() =>
+        {
+            mode.present_command_result(Err(command::CommandError::Usage(
                 "Use --password-file <PATH> or --password-file - to supply a repository password"
                     .to_owned(),
-            ))),
+            )))
+        }
         Err(diagnostic) if includes_sensitive_arguments && diagnostic.use_stderr() => mode
             .present_command_result(Err(command::CommandError::Usage(
                 "invalid command arguments. See 'gib storage add --help' for accepted options"

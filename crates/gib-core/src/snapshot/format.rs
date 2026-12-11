@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use super::native::{EntryMetadata, NativeString};
 use super::{BackupOperationId, SnapshotError, SnapshotId};
 use crate::Storage;
-use crate::encryption::{FRAME_SIZE, METADATA_MAGIC};
+use crate::encryption::METADATA_OVERHEAD;
 use crate::storage::CreateOutcome;
 
 pub(super) const TREE: &str = "tree";
@@ -402,12 +402,10 @@ pub(super) async fn write_bytes(
     Ok(digest)
 }
 
-const SEALED_OVERHEAD: usize = METADATA_MAGIC.len() + FRAME_SIZE;
-
 pub(super) fn control_limit(storage: &Storage) -> usize {
     METADATA_LIMIT
         + if storage.encryption.is_some() {
-            SEALED_OVERHEAD
+            METADATA_OVERHEAD
         } else {
             32
         }
@@ -444,18 +442,13 @@ pub(super) fn open_control<T: DeserializeOwned>(
     decode(key, body)
 }
 
-fn seal_metadata(
-    storage: &Storage,
-    key: &str,
-    mut bytes: Vec<u8>,
-) -> Result<Vec<u8>, SnapshotError> {
-    let frame = storage
+fn seal_metadata(storage: &Storage, key: &str, bytes: Vec<u8>) -> Result<Vec<u8>, SnapshotError> {
+    storage
         .encryption
         .as_ref()
         .expect("encrypted storage")
-        .seal(key.as_bytes(), &mut bytes)
-        .map_err(|error| storage_error(storage, key, error))?;
-    Ok([METADATA_MAGIC, &frame, &bytes].concat())
+        .seal_metadata(key, bytes)
+        .map_err(|error| storage_error(storage, key, error))
 }
 
 fn open_metadata<'a>(
@@ -463,23 +456,12 @@ fn open_metadata<'a>(
     key: &str,
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8], SnapshotError> {
-    let invalid = || SnapshotError::Integrity(format!("authentication failed for {key}"));
-    let (magic, record) = bytes
-        .split_at_mut_checked(METADATA_MAGIC.len())
-        .ok_or_else(invalid)?;
-    let (frame, body) = record
-        .split_first_chunk_mut::<FRAME_SIZE>()
-        .ok_or_else(invalid)?;
-    if magic != METADATA_MAGIC || body.len() > METADATA_LIMIT {
-        return Err(invalid());
-    }
     storage
         .encryption
         .as_ref()
         .expect("encrypted storage")
-        .open(key.as_bytes(), body, frame)
-        .map_err(|_| invalid())?;
-    Ok(body)
+        .open_metadata(key, bytes, METADATA_LIMIT)
+        .map_err(|_| SnapshotError::Integrity(format!("authentication failed for {key}")))
 }
 
 pub(super) async fn verify_file(
@@ -518,7 +500,7 @@ pub(super) async fn load_object<T: DeserializeOwned>(
     digest: Digest,
 ) -> Result<T, SnapshotError> {
     let key = object_key(kind, digest);
-    let overhead = storage.encryption.as_ref().map_or(0, |_| SEALED_OVERHEAD);
+    let overhead = storage.encryption.as_ref().map_or(0, |_| METADATA_OVERHEAD);
     let mut bytes = storage
         .backend
         .read_prefix(&key, METADATA_LIMIT + overhead + 1)

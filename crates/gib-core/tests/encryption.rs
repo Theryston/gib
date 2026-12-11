@@ -179,6 +179,13 @@ async fn rejects_passwords_for_a_committed_clear_history() {
             })
     };
     let first = backup(request()).await.unwrap();
+    // A repository created before the policy field had the same clear history
+    // format and a version 1 identity marker.
+    let marker = root.join(".gib-repository");
+    let mut bytes = fs::read(&marker).unwrap();
+    bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    bytes.truncate(28);
+    fs::write(marker, bytes).unwrap();
     for access in [access(), access().encrypt_on_creation()] {
         assert!(matches!(
             backup(request().with_access(access)).await,

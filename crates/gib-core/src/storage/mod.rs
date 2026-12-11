@@ -1,6 +1,7 @@
 #[cfg(any(feature = "s3", feature = "webdav"))]
 mod http;
 mod local;
+mod operation;
 mod registration;
 #[cfg(feature = "s3")]
 mod s3;
@@ -24,13 +25,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::encryption::Encryption;
+
 use self::local::LocalStorage;
 
 /// A storage location scoped to the output of one Gib repository.
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) backend: Arc<dyn StorageBackend>,
-    pub(crate) encryption: Option<Arc<crate::encryption::Encryption>>,
+    pub(crate) encryption: Option<Arc<Encryption>>,
 }
 
 impl Storage {
@@ -72,10 +75,7 @@ pub(crate) enum CreateOutcome {
 pub(crate) const TRANSFER_BUFFER: usize = 32 * 1024;
 pub(crate) const TRANSFER_RESERVATION: usize = 4 * TRANSFER_BUFFER;
 
-pub(crate) enum OperationLock {
-    Acquired(Option<std::fs::File>),
-    Busy,
-}
+pub(crate) use operation::OperationLock;
 
 /// Plan-scoped storage for verified packs when whole objects must be downloaded.
 pub(crate) struct PackCache {
@@ -116,15 +116,22 @@ pub(crate) trait StorageBackend: Send + Sync {
         Ok(())
     }
 
-    /// A guard held while a Local operation is running. Remote implementations
-    /// can supply a backend-specific ownership mechanism.
-    async fn try_lock_operation(&self, _id: &str) -> io::Result<OperationLock> {
-        Ok(OperationLock::Acquired(None))
+    /// Claims an operation using the same verified atomic create as publication.
+    async fn try_lock_operation(
+        &self,
+        id: &str,
+        encryption: Option<&Encryption>,
+    ) -> io::Result<OperationLock> {
+        operation::acquire(self, id, encryption).await
     }
 
     /// Inspects ownership without changing repository state.
-    async fn operation_is_active(&self, _id: &str) -> io::Result<bool> {
-        Ok(false)
+    async fn operation_is_active(
+        &self,
+        id: &str,
+        encryption: Option<&Encryption>,
+    ) -> io::Result<bool> {
+        operation::active(self, id, encryption).await
     }
 
     /// Returns a label suitable for user-facing errors and diagnostics.

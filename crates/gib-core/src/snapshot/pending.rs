@@ -184,18 +184,25 @@ pub async fn pending_backups_with_access(
         }
         let result = async {
             let id = operation_id.ok_or_else(|| invalid(&key))?;
+            if matches!(
+                super::publication::inspect(storage, repository.id(), id).await?,
+                super::publication::Recovery::Committed(_)
+            ) {
+                return Ok(None);
+            }
             let header = Checkpoint::load(storage, repository.id(), id).await?;
             let source = header.source_path()?;
             let active = storage
                 .backend
-                .operation_is_active(&id.to_string())
+                .operation_is_active(&id.to_string(), storage.encryption.as_deref())
                 .await
                 .map_err(|error| format::storage_error(storage, &key, error))?;
-            Ok::<_, SnapshotError>((source, active))
+            Ok::<_, SnapshotError>(Some((source, active)))
         }
         .await;
         match result {
-            Ok((source, active)) => entries.push(PendingBackupEntry {
+            Ok(None) => {}
+            Ok(Some((source, active))) => entries.push(PendingBackupEntry {
                 operation_id,
                 status: if active {
                     PendingBackupStatus::Active
@@ -402,11 +409,14 @@ pub(super) async fn resolve(
     {
         return Err(SnapshotError::PendingBackupNotFound(reference.to_owned()));
     }
-    let keys = list(storage, HEADERS).await?;
+    let mut keys = list(storage, HEADERS).await?;
+    keys.extend(list(storage, super::publication::INTENTS).await?);
     let matches: BTreeSet<String> = keys
         .into_iter()
         .filter_map(|key| {
-            let name = key.strip_prefix(HEADERS)?;
+            let name = key
+                .strip_prefix(HEADERS)
+                .or_else(|| key.strip_prefix(super::publication::INTENTS))?;
             (name.starts_with(&prefix) && name.parse::<BackupOperationId>().is_ok())
                 .then(|| name.to_owned())
         })
@@ -424,16 +434,61 @@ pub(super) async fn resolve(
 pub(super) async fn lock(
     storage: &Storage,
     id: BackupOperationId,
-) -> Result<Option<std::fs::File>, SnapshotError> {
+) -> Result<OperationLock, SnapshotError> {
     match storage
         .backend
-        .try_lock_operation(&id.to_string())
+        .try_lock_operation(&id.to_string(), storage.encryption.as_deref())
         .await
         .map_err(|error| format::storage_error(storage, &header_key(id), error))?
     {
-        OperationLock::Acquired(guard) => Ok(guard),
         OperationLock::Busy => Err(SnapshotError::BackupBusy(id)),
+        lock => Ok(lock),
     }
+}
+
+pub(super) async fn unlock(
+    storage: &Storage,
+    id: BackupOperationId,
+    lock: OperationLock,
+    mut result: Result<BackupOutcome, SnapshotError>,
+) -> Result<BackupOutcome, SnapshotError> {
+    if let Err(error) = lock.release(storage).await
+        && let Ok(outcome) = &mut result
+    {
+        outcome.cleanup_warnings.push(format!(
+            "Could not release ownership for backup {id}: {error}"
+        ));
+    }
+    result
+}
+
+pub(super) async fn finish_committed(storage: &Storage, id: BackupOperationId) -> Vec<String> {
+    let key = header_key(id);
+    let result = async {
+        let header = storage
+            .backend
+            .read_prefix(&key, 1)
+            .await
+            .map_err(|error| format::storage_error(storage, &key, error))?;
+        if header.is_none() {
+            return Ok(Vec::new());
+        }
+        super::verify_publication(storage).await?;
+        let ownership = match lock(storage, id).await {
+            Ok(ownership) => ownership,
+            Err(SnapshotError::BackupBusy(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut warnings = Work::new(storage, id).finish_recovered(id).await;
+        if let Err(error) = ownership.release(storage).await {
+            warnings.push(format!(
+                "Could not release ownership for backup {id}: {error}"
+            ));
+        }
+        Ok(warnings)
+    }
+    .await;
+    result.unwrap_or_else(|error| vec![error.to_string()])
 }
 
 /// Fingerprints and file records from a scan, in bounded immutable pages.
@@ -697,10 +752,24 @@ impl<'a> Work<'a> {
         format!("{}{name}", self.prefix)
     }
 
+    pub(super) async fn finish_recovered(mut self, id: BackupOperationId) -> Vec<String> {
+        match list(self.storage, &self.prefix).await {
+            Ok(keys) => self.keys.extend(keys),
+            Err(error) => return vec![error.to_string()],
+        }
+        self.finish(id).await
+    }
+
     pub(super) async fn finish(self, id: BackupOperationId) -> Vec<String> {
         let mut errors = Vec::new();
-        let key = header_key(id);
-        for key in std::iter::once(key).chain(self.keys) {
+        for key in self.keys {
+            if let Err(error) = self.storage.backend.remove_object(&key).await {
+                errors.push(format::storage_error(self.storage, &key, error).to_string());
+            }
+        }
+        // Keep the header discoverable for another cleanup if any page failed.
+        if errors.is_empty() {
+            let key = header_key(id);
             if let Err(error) = self.storage.backend.remove_object(&key).await {
                 errors.push(format::storage_error(self.storage, &key, error).to_string());
             }
@@ -743,21 +812,30 @@ async fn read_checked<T: DeserializeOwned>(
     storage: &Storage,
     key: &str,
 ) -> Result<T, SnapshotError> {
-    let bytes = storage
+    read_optional_checked(storage, key).await?.ok_or_else(|| {
+        SnapshotError::io(
+            key,
+            io::Error::new(io::ErrorKind::NotFound, "Pending backup object is missing"),
+        )
+    })
+}
+
+pub(super) async fn read_optional_checked<T: DeserializeOwned>(
+    storage: &Storage,
+    key: &str,
+) -> Result<Option<T>, SnapshotError> {
+    let Some(bytes) = storage
         .backend
         .read_prefix(key, format::control_limit(storage))
         .await
         .map_err(|error| format::storage_error(storage, key, error))?
-        .ok_or_else(|| {
-            SnapshotError::io(
-                key,
-                io::Error::new(io::ErrorKind::NotFound, "Pending backup object is missing"),
-            )
-        })?;
-    format::open_control(storage, key, bytes)
+    else {
+        return Ok(None);
+    };
+    format::open_control(storage, key, bytes).map(Some)
 }
 
-async fn write_checked<T: Serialize>(
+pub(super) async fn write_checked<T: Serialize>(
     storage: &Storage,
     key: &str,
     value: &T,

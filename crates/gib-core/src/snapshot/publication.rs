@@ -4,13 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use super::format::{self, ChangeRecord, Digest, EntryKind, Locator, Manifest};
 use super::source::Captured;
-use super::{BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId, locator, tree};
+use super::{
+    BackupOperationId, BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId, locator,
+    tree,
+};
 use crate::storage::CreateOutcome;
 use crate::{RepositoryId, Storage};
 
 const GENERATION_FORMAT: u32 = 1;
+pub(super) const INTENTS: &str = "publication-intents/";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Generation {
     version: u32,
     pub(super) sequence: u64,
@@ -32,6 +36,133 @@ pub(super) struct Published {
     pub warnings: Vec<BackupWarning>,
 }
 
+/// One immutable proposal for one generation slot. Its bytes must remain
+/// replayable while a request to that slot could still be in flight.
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Proposal {
+    operation_id: BackupOperationId,
+    generation: Generation,
+    file_count: u64,
+    logical_bytes: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Journal {
+    last_lost_slot: Option<u64>,
+}
+
+pub(super) enum Recovery {
+    Committed(Published),
+    Awaiting(Proposal),
+    Ready(Journal),
+}
+
+impl Journal {
+    fn key(&self, id: BackupOperationId) -> String {
+        match self.last_lost_slot {
+            Some(slot) => format!("publication-retries/{id}/{slot:020}"),
+            None => format!("{INTENTS}{id}"),
+        }
+    }
+}
+
+impl Proposal {
+    pub(super) fn uncertain(&self, source: SnapshotError) -> SnapshotError {
+        uncertain(self.operation_id, source)
+    }
+
+    pub(super) fn recovered(&self, uploaded_bytes: u64) -> Published {
+        Published {
+            id: self.generation.snapshot_id,
+            file_count: self.file_count,
+            logical_bytes: self.logical_bytes,
+            transfer: super::pack::TransferStats {
+                uploaded_bytes,
+                ..Default::default()
+            },
+            source_bytes_read: 0,
+            reused_logical_bytes: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub(super) async fn commit(&self, storage: &Storage) -> Result<u64, SnapshotError> {
+        let key = generation_key(self.generation.sequence);
+        let sealed = format::seal_control(storage, &key, &self.generation)?;
+        let attempt = storage.backend.create_if_absent(&key, &sealed).await;
+        if matches!(attempt, Ok(CreateOutcome::Created)) {
+            return Ok(sealed.len() as u64);
+        }
+
+        // A failed request may still reach the destination. Only an occupied
+        // slot proves the outcome. Retrying must use this same proposal.
+        let outcome = read_generation(
+            storage,
+            self.generation.repository_id,
+            self.generation.sequence,
+        )
+        .await
+        .map_err(|error| self.uncertain(error))?;
+        match outcome {
+            Some(generation) if generation == self.generation => Ok(0),
+            Some(_) => Err(SnapshotError::PublicationConflict {
+                operation_id: self.operation_id,
+            }),
+            None => {
+                let error = attempt.err().unwrap_or_else(|| {
+                    std::io::Error::other("generation was reported occupied but could not be read")
+                });
+                Err(self.uncertain(format::storage_error(storage, &key, error)))
+            }
+        }
+    }
+}
+
+pub(super) async fn inspect(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    operation_id: BackupOperationId,
+) -> Result<Recovery, SnapshotError> {
+    let mut journal = Journal::default();
+    loop {
+        let key = journal.key(operation_id);
+        let proposal: Option<Proposal> = super::pending::read_optional_checked(storage, &key)
+            .await
+            .map_err(|error| uncertain(operation_id, error))?;
+        let Some(proposal) = proposal else {
+            return Ok(Recovery::Ready(journal));
+        };
+        let generation = &proposal.generation;
+        if proposal.operation_id != operation_id
+            || generation.repository_id != repository_id
+            || generation.version != GENERATION_FORMAT
+            || generation.sequence <= journal.last_lost_slot.unwrap_or(0)
+        {
+            return Err(uncertain(
+                operation_id,
+                SnapshotError::Integrity(format!("invalid publication proposal {key}")),
+            ));
+        }
+        let committed = read_generation(storage, repository_id, generation.sequence)
+            .await
+            .map_err(|error| proposal.uncertain(error))?;
+        match committed {
+            Some(committed) if committed == *generation => {
+                return Ok(Recovery::Committed(proposal.recovered(0)));
+            }
+            Some(_) => journal.last_lost_slot = Some(generation.sequence),
+            None => return Ok(Recovery::Awaiting(proposal)),
+        }
+    }
+}
+
+fn uncertain(operation_id: BackupOperationId, source: SnapshotError) -> SnapshotError {
+    SnapshotError::PublicationUncertain {
+        operation_id,
+        source: Box::new(source),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish(
     storage: &Storage,
@@ -45,6 +176,7 @@ pub(super) async fn publish(
     mut staged_records: Locator,
     damaged_packs: BTreeSet<Digest>,
     cancellation: &super::BackupCancellation,
+    journal: Journal,
 ) -> Result<Published, SnapshotError> {
     let sequence = next_generation(previous.as_ref().map_or(0, |previous| previous.sequence))?;
     let mut random = [0; 16];
@@ -138,34 +270,41 @@ pub(super) async fn publish(
             .unwrap_or_default(),
     };
 
-    let key = generation_key(sequence);
-    let sealed = format::seal_control(storage, &key, &generation)?;
     cancellation.check(Some(provenance.operation))?;
-    match storage
-        .backend
-        .create_if_absent(&key, &sealed)
-        .await
-        .map_err(|error| format::storage_error(storage, &key, error))?
-    {
-        CreateOutcome::Created => {
-            transfer.uploaded_bytes += sealed.len() as u64;
-            if let Some(cache) = captured.cache {
-                let _ = tokio::task::spawn_blocking(move || cache.save(id)).await;
+    let proposal = Proposal {
+        operation_id: provenance.operation,
+        generation,
+        file_count: captured.file_count,
+        logical_bytes: captured.logical_bytes,
+    };
+    let key = journal.key(provenance.operation);
+    match super::pending::write_checked(storage, &key, &proposal).await {
+        Ok(CreateOutcome::Created) => {}
+        Ok(CreateOutcome::AlreadyExists) => {
+            let saved = super::pending::read_optional_checked(storage, &key)
+                .await
+                .map_err(|error| proposal.uncertain(error))?;
+            if saved.as_ref() != Some(&proposal) {
+                return Err(proposal.uncertain(SnapshotError::Integrity(format!(
+                    "conflicting publication proposal {key}"
+                ))));
             }
-            Ok(Published {
-                id,
-                file_count: captured.file_count,
-                logical_bytes: captured.logical_bytes,
-                transfer,
-                source_bytes_read: captured.source_bytes_read,
-                reused_logical_bytes: captured.reused_logical_bytes,
-                warnings: captured.warnings,
-            })
         }
-        CreateOutcome::AlreadyExists => Err(SnapshotError::PublicationConflict {
-            operation_id: provenance.operation,
-        }),
+        Err(error) => return Err(proposal.uncertain(error)),
     }
+    transfer.uploaded_bytes += proposal.commit(storage).await?;
+    if let Some(cache) = captured.cache {
+        let _ = tokio::task::spawn_blocking(move || cache.save(id)).await;
+    }
+    Ok(Published {
+        id,
+        file_count: captured.file_count,
+        logical_bytes: captured.logical_bytes,
+        transfer,
+        source_bytes_read: captured.source_bytes_read,
+        reused_logical_bytes: captured.reused_logical_bytes,
+        warnings: captured.warnings,
+    })
 }
 
 pub(super) async fn current_generation(
@@ -299,14 +438,26 @@ pub(super) async fn load_generation(
     repository_id: RepositoryId,
     sequence: u64,
 ) -> Result<Generation, SnapshotError> {
+    read_generation(storage, repository_id, sequence)
+        .await?
+        .ok_or_else(|| SnapshotError::Integrity(format!("missing {}", generation_key(sequence))))
+}
+
+async fn read_generation(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    sequence: u64,
+) -> Result<Option<Generation>, SnapshotError> {
     let key = generation_key(sequence);
     let invalid = || SnapshotError::Integrity(format!("invalid {key}"));
-    let bytes = storage
+    let Some(bytes) = storage
         .backend
         .read_prefix(&key, format::control_limit(storage))
         .await
         .map_err(|error| format::storage_error(storage, &key, error))?
-        .ok_or_else(invalid)?;
+    else {
+        return Ok(None);
+    };
     let generation: Generation = format::open_control(storage, &key, bytes)?;
     if generation.version != GENERATION_FORMAT
         || generation.sequence != sequence
@@ -314,7 +465,7 @@ pub(super) async fn load_generation(
     {
         return Err(invalid());
     }
-    Ok(generation)
+    Ok(Some(generation))
 }
 
 pub(super) async fn load_snapshot(

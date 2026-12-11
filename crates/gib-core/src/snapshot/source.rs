@@ -136,28 +136,29 @@ pub(super) fn capture(
         }
     }
     let root_info = root.bound_info()?;
-    let mut cache_directory = options.cache_directory;
-    if options.encryption.is_some() {
-        cache_directory = None;
-    }
-    let cache = cache_directory.and_then(|directory| {
-        cache::Cache::prepare(
-            directory,
-            &root.path,
-            root_info.fingerprint.identity,
-            options.repository_id,
-            options.exclusions.iter(),
-            storage_roots
-                .iter()
-                .map(|(path, identity)| (path.clone(), *identity)),
-        )
-    });
+    let encrypted = options.encryption.is_some();
+    let cache = options
+        .cache_directory
+        .filter(|_| !encrypted)
+        .and_then(|directory| {
+            cache::Cache::prepare(
+                directory,
+                &root.path,
+                root_info.fingerprint.identity,
+                options.repository_id,
+                options.exclusions.iter(),
+                storage_roots
+                    .iter()
+                    .map(|(path, identity)| (path.clone(), *identity)),
+            )
+        });
     let cache_directory = cache
         .as_ref()
         .map(|cache| cache.directory().to_owned())
         .or_else(|| {
             options
                 .cache_directory
+                .filter(|_| encrypted)
                 .and_then(|directory| directory.canonicalize().ok())
                 .filter(|directory| directory.starts_with(&root.path) && *directory != root.path)
         });

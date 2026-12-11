@@ -91,9 +91,19 @@ impl Repository {
     ) -> Result<Self, RepositoryError> {
         let marker = read_marker(&storage, MARKER_KEY).await?;
         let (key, id) = match marker {
-            Some(marker) if !marker.is_legacy() => return marker.open(storage, access).await,
+            Some(marker) if !marker.is_legacy() => {
+                if !marker.encrypted() {
+                    require_clear(&storage, access)?;
+                    has_legacy_data(&storage).await?;
+                }
+                return marker.open(storage, access).await;
+            }
             Some(marker) => {
                 if let Some(policy) = read_policy(&storage, marker.id).await? {
+                    if !policy.encrypted() {
+                        require_clear(&storage, access)?;
+                        has_legacy_data(&storage).await?;
+                    }
                     return policy.open(storage, access).await;
                 }
                 if has_legacy_data(&storage).await? {
