@@ -1,6 +1,7 @@
 mod command;
 mod mode;
 mod preferences;
+mod snapshot_command;
 mod storage_command;
 mod storage_preferences;
 mod terminal;
@@ -28,7 +29,9 @@ fn main() -> ExitCode {
         .arg(Mode::argument())
         .subcommand(command::config_command())
         .subcommand(command::whoami_command())
-        .subcommand(storage_command::command());
+        .subcommand(storage_command::command())
+        .subcommand(snapshot_command::backup_command())
+        .subcommand(snapshot_command::restore_command());
     if mode == Mode::Json
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()

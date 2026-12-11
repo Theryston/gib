@@ -1,0 +1,220 @@
+use serde::{Deserialize, Serialize};
+
+use super::format::{self, ChangeRecord, Digest, Manifest, TreeChange};
+use super::source::Captured;
+use super::{SnapshotError, SnapshotId};
+use crate::storage::CreateOutcome;
+use crate::{RepositoryId, Storage};
+
+const GENERATION_FORMAT: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Generation {
+    version: u32,
+    sequence: u64,
+    repository_id: RepositoryId,
+    snapshot_id: SnapshotId,
+    snapshot: Digest,
+    live_head: Option<SnapshotId>,
+}
+
+pub(super) struct Published {
+    pub id: SnapshotId,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+}
+
+pub(super) async fn publish(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    previous: Option<Generation>,
+    captured: Captured,
+) -> Result<Published, SnapshotError> {
+    let sequence = next_generation(previous.as_ref().map_or(0, |previous| previous.sequence))?;
+    let mut random = [0; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
+    let id = SnapshotId(uuid::Builder::from_random_bytes(random).into_uuid());
+
+    let locator = captured.pack.seal(storage).await?;
+    let tree = format::put_object(storage, format::TREE, &captured.tree).await?;
+    let locator = format::put_object(storage, format::LOCATOR, &locator).await?;
+    let predecessor = previous.as_ref().map(|previous| previous.snapshot_id);
+    let change = if let Some(previous) = &previous {
+        let before = load_snapshot(storage, previous).await?.tree;
+        if before == tree {
+            TreeChange::Unchanged
+        } else {
+            TreeChange::Compare {
+                before,
+                after: tree,
+            }
+        }
+    } else {
+        TreeChange::Initial { tree }
+    };
+    let changes = format::put_object(
+        storage,
+        format::CHANGES,
+        &ChangeRecord {
+            snapshot: id,
+            predecessor,
+            change,
+        },
+    )
+    .await?;
+    let snapshot = format::put_object(
+        storage,
+        format::SNAPSHOT,
+        &Manifest {
+            id,
+            tree,
+            locator,
+            changes,
+        },
+    )
+    .await?;
+    let generation = Generation {
+        version: GENERATION_FORMAT,
+        sequence,
+        repository_id,
+        snapshot_id: id,
+        snapshot,
+        live_head: previous.and_then(|previous| previous.live_head),
+    };
+
+    let bytes = format::encode(&generation)?;
+    let sealed = [Digest::of(&bytes).as_bytes().as_slice(), &bytes].concat();
+    let key = generation_key(sequence);
+    match storage
+        .backend
+        .create_if_absent(&key, &sealed)
+        .await
+        .map_err(|error| format::storage_error(storage, &key, error))?
+    {
+        CreateOutcome::Created => Ok(Published {
+            id,
+            file_count: captured.file_count,
+            logical_bytes: captured.logical_bytes,
+        }),
+        CreateOutcome::AlreadyExists => Err(SnapshotError::PublicationConflict),
+    }
+}
+
+pub(super) async fn current_generation(
+    storage: &Storage,
+    repository_id: RepositoryId,
+) -> Result<Option<Generation>, SnapshotError> {
+    // Commits append without gaps. Bound and narrow the occupied range without
+    // replaying historical snapshots.
+    let mut low = 0;
+    let mut high = 1;
+    while generation_exists(storage, high).await? {
+        low = high;
+        if high == u64::MAX {
+            return load_generation(storage, repository_id, high)
+                .await
+                .map(Some);
+        }
+        high = high.saturating_mul(2);
+    }
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if generation_exists(storage, middle).await? {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 {
+        return Ok(None);
+    }
+    load_generation(storage, repository_id, low).await.map(Some)
+}
+
+pub(super) async fn find_snapshot(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    reference: &str,
+) -> Result<Manifest, SnapshotError> {
+    let not_found = || SnapshotError::SnapshotNotFound(reference.to_owned());
+    let generation = current_generation(storage, repository_id)
+        .await?
+        .ok_or_else(not_found)?;
+    if reference == "latest" {
+        return load_snapshot(storage, &generation).await;
+    }
+    let id = reference.parse::<SnapshotId>().map_err(|_| not_found())?;
+    if generation.snapshot_id == id {
+        return load_snapshot(storage, &generation).await;
+    }
+    for sequence in (1..generation.sequence).rev() {
+        let generation = load_generation(storage, repository_id, sequence).await?;
+        if generation.snapshot_id == id {
+            return load_snapshot(storage, &generation).await;
+        }
+    }
+    Err(not_found())
+}
+
+fn next_generation(sequence: u64) -> Result<u64, SnapshotError> {
+    sequence
+        .checked_add(1)
+        .ok_or_else(|| SnapshotError::Integrity("repository generation count exhausted".to_owned()))
+}
+
+fn generation_key(sequence: u64) -> String {
+    format!("generation-{sequence:020}")
+}
+
+async fn generation_exists(storage: &Storage, sequence: u64) -> Result<bool, SnapshotError> {
+    let key = generation_key(sequence);
+    storage
+        .backend
+        .read_prefix(&key, 1)
+        .await
+        .map(|bytes| bytes.is_some())
+        .map_err(|error| format::storage_error(storage, &key, error))
+}
+
+async fn load_generation(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    sequence: u64,
+) -> Result<Generation, SnapshotError> {
+    let key = generation_key(sequence);
+    let invalid = || SnapshotError::Integrity(format!("invalid {key}"));
+    let bytes = storage
+        .backend
+        .read_prefix(&key, format::METADATA_LIMIT + 33)
+        .await
+        .map_err(|error| format::storage_error(storage, &key, error))?
+        .ok_or_else(invalid)?;
+    let (checksum, payload) = bytes.split_first_chunk::<32>().ok_or_else(invalid)?;
+    if payload.len() > format::METADATA_LIMIT || Digest::of(payload).as_bytes() != checksum {
+        return Err(invalid());
+    }
+    let generation: Generation = format::decode(&key, payload)?;
+    if generation.version != GENERATION_FORMAT
+        || generation.sequence != sequence
+        || generation.repository_id != repository_id
+    {
+        return Err(invalid());
+    }
+    Ok(generation)
+}
+
+async fn load_snapshot(
+    storage: &Storage,
+    generation: &Generation,
+) -> Result<Manifest, SnapshotError> {
+    let snapshot: Manifest =
+        format::load_object(storage, format::SNAPSHOT, generation.snapshot).await?;
+    if snapshot.id != generation.snapshot_id {
+        return Err(SnapshotError::Integrity(format!(
+            "snapshot ID mismatch for generation {}",
+            generation.sequence
+        )));
+    }
+    Ok(snapshot)
+}

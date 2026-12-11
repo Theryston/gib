@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{self, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -27,6 +27,33 @@ impl StorageBackend for LocalStorage {
         &self.location
     }
 
+    fn local_root(&self) -> Option<&Path> {
+        Some(&self.root)
+    }
+
+    fn supports_snapshot_publication(&self) -> bool {
+        true
+    }
+
+    async fn read_range(&self, key: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let path = self.root.join(key);
+        task::spawn_blocking(move || {
+            let mut file = regular_file(&path)?;
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = Vec::new();
+            file.take(length as u64).read_to_end(&mut bytes)?;
+            if bytes.len() != length {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Truncated pack record",
+                ));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
         let path = self.root.join(key);
         task::spawn_blocking(move || match read_file_prefix(&path, limit) {
@@ -47,7 +74,7 @@ impl StorageBackend for LocalStorage {
     }
 }
 
-fn read_file_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+fn regular_file(path: &Path) -> io::Result<File> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -55,8 +82,12 @@ fn read_file_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         ));
     }
 
+    File::open(path)
+}
+
+fn read_file_prefix(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?
+    regular_file(path)?
         .take(limit as u64)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -78,7 +109,12 @@ fn create_file(path: &Path, bytes: &[u8]) -> io::Result<CreateOutcome> {
         Ok(_) => {
             // On Unix, persist the new directory entry as well as the file.
             #[cfg(unix)]
-            File::open(directory)?.sync_all()?;
+            {
+                File::open(directory)?.sync_all()?;
+                if let Some(parent) = directory.parent() {
+                    File::open(parent)?.sync_all()?;
+                }
+            }
             Ok(CreateOutcome::Created)
         }
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {

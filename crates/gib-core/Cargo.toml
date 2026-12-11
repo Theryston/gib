@@ -17,14 +17,17 @@ aws-credential-types = { version = "1", optional = true }
 aws-sigv4 = { version = "1", optional = true, default-features = false, features = ["sign-http", "http1"] }
 email_address = { version = "0.2", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
+hex = "0.4"
 percent-encoding = { version = "2", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
 roxmltree = { version = "0.21", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 tempfile.workspace = true
 tokio.workspace = true
-uuid = "1"
+uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 hmac = "0.13"
-sha2 = "0.11"
 tokio = { workspace = true, features = ["macros"] }

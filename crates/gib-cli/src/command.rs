@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Arg, ArgMatches, Command};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError};
-use gib_core::validate_author;
+use gib_core::{BackupOutcome, RestoreOutcome, SnapshotError, validate_author};
 
 use crate::mode::Mode;
 use crate::preferences::{Preferences, PreferencesError};
@@ -53,6 +53,8 @@ pub(crate) fn run(
         "whoami" => Ok(CommandOutput::Author {
             author: Preferences::discover()?.author()?,
         }),
+        "backup" => crate::snapshot_command::backup(matches),
+        "restore" => crate::snapshot_command::restore(matches),
         "storage" => crate::storage_command::run(mode, matches),
         _ => unreachable!("unknown parsed command: {name}"),
     }
@@ -64,6 +66,8 @@ pub(crate) enum CommandOutput {
     StorageAdded(StorageRegistration),
     StorageList(Vec<StorageRegistration>),
     StorageRemoved { name: String },
+    SnapshotCommitted(BackupOutcome),
+    SnapshotRestored(RestoreOutcome),
     TuiClosed,
 }
 
@@ -73,6 +77,7 @@ pub(crate) enum CommandError {
     Preferences(PreferencesError),
     Storage(StorageRegistrationError),
     Terminal(std::io::Error),
+    Snapshot(SnapshotError),
 }
 
 impl CommandError {
@@ -83,6 +88,7 @@ impl CommandError {
             Self::Preferences(_) => "preferences_error",
             Self::Storage(_) => "storage_error",
             Self::Terminal(_) => "terminal_error",
+            Self::Snapshot(error) => error.code(),
         }
     }
 
@@ -90,7 +96,9 @@ impl CommandError {
         match self {
             Self::Usage(_) => ExitCode::from(2),
             Self::Prompt(_) => ExitCode::FAILURE,
-            Self::Preferences(_) | Self::Storage(_) | Self::Terminal(_) => ExitCode::FAILURE,
+            Self::Preferences(_) | Self::Storage(_) | Self::Terminal(_) | Self::Snapshot(_) => {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -103,6 +111,7 @@ impl fmt::Display for CommandError {
             Self::Preferences(error) => error.fmt(formatter),
             Self::Storage(error) => error.fmt(formatter),
             Self::Terminal(error) => write!(formatter, "Could not use the terminal: {error}"),
+            Self::Snapshot(error) => error.fmt(formatter),
         }
     }
 }
@@ -116,5 +125,11 @@ impl From<PreferencesError> for CommandError {
 impl From<StorageRegistrationError> for CommandError {
     fn from(error: StorageRegistrationError) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<SnapshotError> for CommandError {
+    fn from(error: SnapshotError) -> Self {
+        Self::Snapshot(error)
     }
 }

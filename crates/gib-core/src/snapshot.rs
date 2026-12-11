@@ -1,0 +1,268 @@
+mod format;
+mod pack;
+mod publication;
+mod source;
+mod target;
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{Repository, RepositoryError, RepositoryId, Storage};
+
+/// The identity of a committed snapshot.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SnapshotId(Uuid);
+
+impl fmt::Display for SnapshotId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl FromStr for SnapshotId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+/// The repository destination and source directory for a backup.
+#[derive(Clone, Debug)]
+pub struct BackupRequest {
+    storage: Storage,
+    source: PathBuf,
+}
+
+impl BackupRequest {
+    /// Selects an explicit repository and source directory.
+    pub fn new(storage: Storage, source: impl Into<PathBuf>) -> Self {
+        Self {
+            storage,
+            source: source.into(),
+        }
+    }
+}
+
+/// A confirmed backup publication.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BackupOutcome {
+    pub repository_id: RepositoryId,
+    pub snapshot_id: SnapshotId,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub elapsed: Duration,
+}
+
+/// An explicit snapshot reference, target, and optional path selection.
+#[derive(Clone, Debug)]
+pub struct RestoreRequest {
+    storage: Storage,
+    reference: String,
+    target: PathBuf,
+    only: Option<PathBuf>,
+}
+
+impl RestoreRequest {
+    /// Selects a full restore by exact snapshot ID or `latest`.
+    pub fn new(storage: Storage, reference: impl Into<String>, target: impl Into<PathBuf>) -> Self {
+        Self {
+            storage,
+            reference: reference.into(),
+            target: target.into(),
+            only: None,
+        }
+    }
+
+    /// Selects one literal relative path or subtree within the snapshot.
+    pub fn only(mut self, path: impl Into<PathBuf>) -> Self {
+        self.only = Some(path.into());
+        self
+    }
+}
+
+/// Files successfully installed from a committed snapshot.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RestoreOutcome {
+    pub repository_id: RepositoryId,
+    pub snapshot_id: SnapshotId,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub elapsed: Duration,
+}
+
+/// An error that prevented backup or restore from completing.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SnapshotError {
+    Repository(RepositoryError),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    UnsupportedStorage(String),
+    OverlappingRoots {
+        source: PathBuf,
+        repository: PathBuf,
+    },
+    UnsupportedSourceEntry(PathBuf),
+    InvalidRelativePath(PathBuf),
+    Integrity(String),
+    PublicationConflict,
+    SnapshotNotFound(String),
+    PathNotFound(PathBuf),
+}
+
+impl SnapshotError {
+    fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+
+    /// A stable machine-readable error category.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Repository(_) => "repository_error",
+            Self::Io { .. } => "snapshot_io_error",
+            Self::UnsupportedStorage(_) => "unsupported_snapshot_storage",
+            Self::OverlappingRoots { .. } => "overlapping_backup_roots",
+            Self::UnsupportedSourceEntry(_) => "unsupported_source_entry",
+            Self::InvalidRelativePath(_) => "invalid_snapshot_path",
+            Self::Integrity(_) => "snapshot_integrity_error",
+            Self::PublicationConflict => "publication_conflict",
+            Self::SnapshotNotFound(_) => "snapshot_not_found",
+            Self::PathNotFound(_) => "snapshot_path_not_found",
+        }
+    }
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Repository(error) => error.fmt(formatter),
+            Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
+            Self::UnsupportedStorage(location) => write!(
+                formatter,
+                "Snapshot operations are unavailable for storage at {location}"
+            ),
+            Self::OverlappingRoots { source, repository } => write!(
+                formatter,
+                "Source {} overlaps repository {}",
+                source.display(),
+                repository.display()
+            ),
+            Self::UnsupportedSourceEntry(path) => {
+                write!(formatter, "Unsupported source entry {}", path.display())
+            }
+            Self::InvalidRelativePath(path) => write!(
+                formatter,
+                "Invalid snapshot-relative path {}",
+                path.display()
+            ),
+            Self::Integrity(message) => write!(formatter, "Invalid snapshot data: {message}"),
+            Self::PublicationConflict => {
+                formatter.write_str("Another backup published a newer repository generation")
+            }
+            Self::SnapshotNotFound(reference) => {
+                write!(formatter, "No committed snapshot matches '{reference}'")
+            }
+            Self::PathNotFound(path) => {
+                write!(formatter, "No snapshot entry matches {}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Repository(error) => Some(error),
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<RepositoryError> for SnapshotError {
+    fn from(error: RepositoryError) -> Self {
+        Self::Repository(error)
+    }
+}
+
+/// Reads and publishes a complete snapshot from a source directory on Local storage.
+pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotError> {
+    let start = Instant::now();
+    let BackupRequest { storage, source } = request;
+    check_storage(&storage)?;
+    let source = source::resolve_root(&storage, &source)?;
+    let repository = Repository::init(storage.clone()).await?;
+    let previous = publication::current_generation(&storage, repository.id()).await?;
+    let captured = tokio::task::spawn_blocking(move || source::capture(&source))
+        .await
+        .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
+    let outcome = publication::publish(&storage, repository.id(), previous, captured).await?;
+    Ok(BackupOutcome {
+        repository_id: repository.id(),
+        snapshot_id: outcome.id,
+        file_count: outcome.file_count,
+        logical_bytes: outcome.logical_bytes,
+        elapsed: start.elapsed(),
+    })
+}
+
+/// Restores verified entries from a committed snapshot into the target directory.
+pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, SnapshotError> {
+    let start = Instant::now();
+    let RestoreRequest {
+        storage,
+        reference,
+        target,
+        only,
+    } = request;
+    check_storage(&storage)?;
+    let selected = only
+        .as_deref()
+        .map(format::RelativePath::from_path)
+        .transpose()?;
+    let repository = Repository::open(storage.clone()).await?;
+    let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
+    let tree = format::load_object(&storage, format::TREE, manifest.tree).await?;
+    let locator = format::load_object(&storage, format::LOCATOR, manifest.locator).await?;
+    let (file_count, logical_bytes) =
+        target::restore(&storage, &target, tree, &locator, selected).await?;
+    Ok(RestoreOutcome {
+        repository_id: repository.id(),
+        snapshot_id: manifest.id,
+        file_count,
+        logical_bytes,
+        elapsed: start.elapsed(),
+    })
+}
+
+fn check_storage(storage: &Storage) -> Result<(), SnapshotError> {
+    if storage.backend.supports_snapshot_publication() {
+        Ok(())
+    } else {
+        Err(SnapshotError::UnsupportedStorage(
+            storage.location().to_owned(),
+        ))
+    }
+}
+
+fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, SnapshotError> {
+    result.map_err(|error| SnapshotError::io(path, error))
+}
+
+#[cfg(test)]
+mod tests;

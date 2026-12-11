@@ -1,0 +1,239 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::{SnapshotError, SnapshotId};
+use crate::Storage;
+use crate::storage::CreateOutcome;
+
+pub(super) const TREE: &str = "tree";
+pub(super) const LOCATOR: &str = "locator";
+pub(super) const CHANGES: &str = "changes";
+pub(super) const PACK: &str = "pack";
+pub(super) const SNAPSHOT: &str = "snapshot";
+pub(super) const METADATA_LIMIT: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(super) struct Digest([u8; 32]);
+
+impl Digest {
+    pub(super) fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&hex::encode(self.0))
+    }
+}
+
+impl TryFrom<String> for Digest {
+    type Error = hex::FromHexError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(text, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl From<Digest> for String {
+    fn from(digest: Digest) -> Self {
+        digest.to_string()
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct RelativePath(Vec<String>);
+
+impl RelativePath {
+    pub(super) fn from_path(path: &Path) -> Result<Self, SnapshotError> {
+        let invalid = || SnapshotError::InvalidRelativePath(path.to_owned());
+        let parts = path
+            .components()
+            .map(|component| match component {
+                Component::Normal(name) => name.to_str().map(str::to_owned).ok_or_else(invalid),
+                _ => Err(invalid()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self(parts))
+    }
+
+    pub(super) fn starts_with(&self, other: &Self) -> bool {
+        self.0.starts_with(&other.0)
+    }
+
+    pub(super) fn to_path(&self) -> Result<PathBuf, SnapshotError> {
+        let mut path = PathBuf::new();
+        if self.0.is_empty() {
+            return Err(SnapshotError::Integrity("empty tree entry path".to_owned()));
+        }
+        for name in &self.0 {
+            let mut components = Path::new(name).components();
+            if !matches!(components.next(), Some(Component::Normal(part)) if part == name.as_str())
+                || components.next().is_some()
+                || name.contains('\0')
+            {
+                return Err(SnapshotError::Integrity(format!(
+                    "unsafe tree entry component {name:?}"
+                )));
+            }
+            path.push(name);
+        }
+        Ok(path)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Tree {
+    pub entries: Vec<TreeEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct TreeEntry {
+    pub path: RelativePath,
+    pub kind: EntryKind,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub(super) enum EntryKind {
+    Directory,
+    File {
+        content: Digest,
+        length: u64,
+        chunks: Vec<Digest>,
+    },
+}
+
+pub(super) type Locator = BTreeMap<Digest, Record>;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Record {
+    pub pack: Digest,
+    pub offset: u64,
+    pub length: u64,
+    pub codec: Codec,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Codec {
+    Raw,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Manifest {
+    pub id: SnapshotId,
+    pub tree: Digest,
+    pub locator: Digest,
+    pub changes: Digest,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ChangeRecord {
+    pub snapshot: SnapshotId,
+    pub predecessor: Option<SnapshotId>,
+    pub change: TreeChange,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub(super) enum TreeChange {
+    Initial { tree: Digest },
+    Unchanged,
+    Compare { before: Digest, after: Digest },
+}
+
+pub(super) fn object_key(kind: &str, digest: Digest) -> String {
+    format!("{kind}-{digest}")
+}
+
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, SnapshotError> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| SnapshotError::Integrity(error.to_string()))?;
+    if bytes.len() > METADATA_LIMIT {
+        return Err(SnapshotError::Integrity(
+            "snapshot metadata exceeds the object size limit".to_owned(),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T, SnapshotError> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| SnapshotError::Integrity(format!("{key}: {error}")))
+}
+
+pub(super) fn storage_error(storage: &Storage, key: &str, error: std::io::Error) -> SnapshotError {
+    SnapshotError::io(format!("{}/{key}", storage.location()), error)
+}
+
+pub(super) async fn put_object<T: Serialize>(
+    storage: &Storage,
+    kind: &str,
+    value: &T,
+) -> Result<Digest, SnapshotError> {
+    put_bytes(storage, kind, &encode(value)?).await
+}
+
+pub(super) async fn put_bytes(
+    storage: &Storage,
+    kind: &str,
+    bytes: &[u8],
+) -> Result<Digest, SnapshotError> {
+    let digest = Digest::of(bytes);
+    let key = object_key(kind, digest);
+    let outcome = storage
+        .backend
+        .create_if_absent(&key, bytes)
+        .await
+        .map_err(|error| storage_error(storage, &key, error))?;
+    if outcome == CreateOutcome::AlreadyExists {
+        let existing = storage
+            .backend
+            .read_prefix(&key, bytes.len().saturating_add(1))
+            .await
+            .map_err(|error| storage_error(storage, &key, error))?;
+        if existing.as_deref() != Some(bytes) {
+            return Err(SnapshotError::Integrity(format!(
+                "stored {key} does not match the sealed object"
+            )));
+        }
+    }
+    Ok(digest)
+}
+
+pub(super) async fn load_object<T: DeserializeOwned>(
+    storage: &Storage,
+    kind: &str,
+    digest: Digest,
+) -> Result<T, SnapshotError> {
+    let key = object_key(kind, digest);
+    let bytes = storage
+        .backend
+        .read_prefix(&key, METADATA_LIMIT + 1)
+        .await
+        .map_err(|error| storage_error(storage, &key, error))?
+        .ok_or_else(|| SnapshotError::Integrity(format!("missing {key}")))?;
+    if bytes.len() > METADATA_LIMIT || Digest::of(&bytes) != digest {
+        return Err(SnapshotError::Integrity(format!(
+            "checksum mismatch for {key}"
+        )));
+    }
+    decode(&key, &bytes)
+}
