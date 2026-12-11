@@ -1,4 +1,6 @@
+mod command;
 mod mode;
+mod preferences;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -14,8 +16,14 @@ fn main() -> ExitCode {
         .version(env!("CARGO_PKG_VERSION"))
         .about("Preserve and recover your file history")
         .arg_required_else_help(true)
-        .arg(Mode::argument());
-    if !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        .arg(Mode::argument())
+        .subcommand(command::config_command())
+        .subcommand(command::whoami_command());
+    if mode == Mode::Json
+        || !io::stdout().is_terminal()
+        || !io::stderr().is_terminal()
+        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+    {
         cli = cli.color(ColorChoice::Never);
     }
 
@@ -34,7 +42,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn dispatch(mode: Mode, _matches: ArgMatches, cli: &mut Command) -> ExitCode {
-    mode.present_help(&cli.render_long_help().to_string());
-    ExitCode::SUCCESS
+fn dispatch(mode: Mode, matches: ArgMatches, cli: &mut Command) -> ExitCode {
+    match matches.subcommand() {
+        Some((name, args)) => mode.present_command_result(command::run(mode, name, args)),
+        None => {
+            mode.present_help(&cli.render_long_help().to_string());
+            ExitCode::SUCCESS
+        }
+    }
 }

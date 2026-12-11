@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -6,6 +7,8 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use serde_json::{Value, json};
+
+use crate::command::{CommandError, CommandOutput};
 
 const INTERACTIVE: &str = "interactive";
 const JSON: &str = "json";
@@ -66,18 +69,77 @@ impl Mode {
                 match diagnostic.kind() {
                     ErrorKind::DisplayHelp => self.present_help(&text),
                     ErrorKind::DisplayVersion => self.present_text("version", &text),
-                    _ => write_json(
-                        io::stderr().lock(),
-                        "error",
-                        json!({
-                            "message": text,
-                            "code": "cli_error",
-                        }),
-                    ),
+                    _ => self.present_error("cli_error", &text),
                 }
             }
         }
         ExitCode::from(diagnostic.exit_code() as u8)
+    }
+
+    pub(crate) fn resolve_text<E: fmt::Display>(
+        self,
+        value: Option<&str>,
+        command: &str,
+        argument: &str,
+        validate: impl Fn(&str) -> Result<String, E>,
+    ) -> Result<String, CommandError> {
+        let value = value.ok_or_else(|| {
+            CommandError::Usage(format!(
+                "the required argument {argument} was not provided\n\nUsage: gib {command} {argument}"
+            ))
+        })?;
+        validate(value)
+            .map_err(|error| CommandError::Usage(format!("invalid value for {argument}: {error}")))
+    }
+
+    pub(crate) fn present_command_result(
+        self,
+        result: Result<CommandOutput, CommandError>,
+    ) -> ExitCode {
+        match result {
+            Ok(output) => {
+                self.present_output(output);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                self.present_error(error.code(), &error.to_string());
+                error.exit_code()
+            }
+        }
+    }
+
+    fn present_output(self, output: CommandOutput) {
+        let mut stdout = io::stdout().lock();
+        match (self, output) {
+            (Self::Interactive, CommandOutput::AuthorSaved { author, path }) => {
+                let _ = writeln!(stdout, "Saved author {author} in {}", path.display());
+            }
+            (Self::Interactive, CommandOutput::Author { author }) => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    author.as_deref().unwrap_or("Author is unset.")
+                );
+            }
+            (Self::Json, CommandOutput::AuthorSaved { author, path }) => write_json(
+                stdout,
+                "output",
+                json!({ "author": author, "path": path.display().to_string() }),
+            ),
+            (Self::Json, CommandOutput::Author { author }) => {
+                write_json(stdout, "output", json!({ "author": author }));
+            }
+        }
+    }
+
+    fn present_error(self, code: &str, message: &str) {
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                let _ = writeln!(stderr, "error: {message}");
+            }
+            Self::Json => write_json(stderr, "error", json!({ "code": code, "message": message })),
+        }
     }
 
     pub(crate) fn present_help(self, text: &str) {
