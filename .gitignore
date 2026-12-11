@@ -1,2 +1,3 @@
 target/
 /tests/fixtures/repository-consumer/Cargo.lock
+./backups
