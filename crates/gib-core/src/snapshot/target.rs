@@ -18,6 +18,7 @@ use super::{
     RestoreFailure, RestoreWarning, RestoreWarningKind, SnapshotError, at, locator, pack, source,
 };
 use crate::Storage;
+use crate::storage::PackCache;
 
 #[derive(Default)]
 pub(super) struct Applied {
@@ -94,8 +95,9 @@ pub(super) async fn restore(
         }
     }
 
+    let mut packs = PackCache::new(pack::MAX_PACK_LENGTH);
     for file in plan.files {
-        match install(storage, locator, &root, &plan.target, &file).await {
+        match install(storage, locator, &root, &plan.target, &file, &mut packs).await {
             Ok((changed, time_warning)) => {
                 if changed {
                     outcome.file_count += 1;
@@ -381,6 +383,7 @@ async fn install(
     root: &Directory,
     root_path: &Path,
     file: &FilePlan,
+    packs: &mut PackCache,
 ) -> Result<(bool, Option<RestoreWarningKind>), SnapshotError> {
     let absolute = root_path.join(&file.path);
     let (parent, name) = location(&file.path);
@@ -423,7 +426,7 @@ async fn install(
             let record = locator.get(*chunk).await?.ok_or_else(|| {
                 SnapshotError::Integrity(format!("no pack location for chunk {chunk}"))
             })?;
-            let bytes = pack::read_record(storage, record, *chunk).await?;
+            let bytes = pack::read_record(storage, record, *chunk, packs).await?;
             length = length
                 .checked_add(bytes.len() as u64)
                 .filter(|length| *length <= file.length)

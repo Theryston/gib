@@ -389,11 +389,12 @@ pub(super) async fn verify_file(
 ) -> Result<(), SnapshotError> {
     let mut hash = Sha256::new();
     let mut offset = 0;
+    let mut cache = crate::storage::PackCache::new(length);
     while offset < length {
         let count = (length - offset).min(crate::storage::TRANSFER_BUFFER as u64) as usize;
         let bytes = storage
             .backend
-            .read_range(key, offset, count)
+            .read_pack_range(key, expected.as_bytes(), offset, count, &mut cache)
             .await
             .map_err(|error| storage_error(storage, key, error))?;
         if bytes.len() != count {

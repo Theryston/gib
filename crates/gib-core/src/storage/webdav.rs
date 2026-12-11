@@ -1,5 +1,9 @@
+mod pack;
+mod publication;
+
 use std::borrow::Cow;
 use std::io;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,7 +13,7 @@ use roxmltree::{Document, Node};
 
 use super::http::read_prefix;
 use super::{
-    CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
+    CreateOutcome, PackCache, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
     ValidatedStorage,
 };
 
@@ -46,7 +50,7 @@ impl ValidatedStorage {
         let server =
             WebDavStorage::new(settings).map_err(StorageRegistrationError::WebDavAccess)?;
         if create_missing {
-            server.ensure_collection().await
+            server.ensure_collection(&server.settings.root).await
         } else {
             server.verify_collection(&server.settings.root).await
         }
@@ -111,7 +115,8 @@ impl WebDavSettings {
         &self,
         child: &str,
     ) -> Result<Storage, StorageRegistrationError> {
-        if child.contains('\\') || child.contains(char::is_control) {
+        if child.contains('\\') || child.contains(char::is_control) || child == publication::STAGING
+        {
             return Err(StorageRegistrationError::InvalidRepositoryName);
         }
         let mut settings = self.clone();
@@ -122,15 +127,16 @@ impl WebDavSettings {
             .pop_if_empty()
             .push(child)
             .push("");
-        Ok(Storage::new(
-            WebDavStorage::new(settings).map_err(StorageRegistrationError::WebDavAccess)?,
-        ))
+        let mut server =
+            WebDavStorage::new(settings).map_err(StorageRegistrationError::WebDavAccess)?;
+        server.registered_root = self.root.clone();
+        Ok(Storage::new(server))
     }
 }
 
 impl WebDavStorage {
-    async fn ensure_collection(&self) -> io::Result<()> {
-        let mut location = self.settings.root.clone();
+    async fn ensure_collection(&self, root: &Url) -> io::Result<()> {
+        let mut location = root.clone();
         let mut missing = Vec::new();
         loop {
             match self.verify_collection(&location).await {
@@ -159,7 +165,7 @@ impl WebDavStorage {
                 status => return Err(status_error("collection creation", status)),
             }
         }
-        self.verify_collection(&self.settings.root).await
+        self.verify_collection(root).await
     }
 
     async fn verify_collection(&self, location: &Url) -> io::Result<()> {
@@ -338,6 +344,8 @@ fn dav_status(node: Node<'_, '_>) -> Option<StatusCode> {
 struct WebDavStorage {
     settings: WebDavSettings,
     client: Client,
+    registered_root: Url,
+    verified_publication: AtomicBool,
 }
 
 impl WebDavStorage {
@@ -350,7 +358,12 @@ impl WebDavStorage {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| io::Error::other("could not initialize the WebDAV client"))?;
-        Ok(Self { settings, client })
+        Ok(Self {
+            registered_root: settings.root.clone(),
+            settings,
+            client,
+            verified_publication: AtomicBool::new(false),
+        })
     }
 
     fn object_url(&self, key: &str) -> Url {
@@ -366,17 +379,6 @@ impl WebDavStorage {
         self.client
             .request(method, url)
             .basic_auth(&self.settings.username, Some(&self.settings.password))
-    }
-
-    async fn put_if_absent(&self, url: Url, bytes: &[u8]) -> io::Result<StatusCode> {
-        let response = send(
-            self.request(Method::PUT, url)
-                .header(header::IF_NONE_MATCH, "*")
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .body(bytes.to_vec()),
-        )
-        .await?;
-        Ok(response.status())
     }
 }
 
@@ -464,26 +466,38 @@ impl StorageBackend for WebDavStorage {
         Ok(Some(read_prefix(response, limit, request_error).await?))
     }
 
-    async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
-        let url = self.object_url(key);
-        let mut status = self.put_if_absent(url.clone(), bytes).await?;
-        if status == StatusCode::CONFLICT {
-            // A PUT with a missing parent returns 409. Concurrent initializers
-            // can both discover this before one of them creates the collection.
-            match self.create_collection(self.settings.root.clone()).await? {
-                StatusCode::CREATED | StatusCode::METHOD_NOT_ALLOWED => {}
-                status => return Err(status_error("collection creation", status)),
-            }
-            status = self.put_if_absent(url, bytes).await?;
-        }
+    async fn read_pack_range(
+        &self,
+        key: &str,
+        checksum: &[u8; 32],
+        offset: u64,
+        length: usize,
+        cache: &mut PackCache,
+    ) -> io::Result<Vec<u8>> {
+        self.read_cached_pack_range(key, checksum, offset, length, cache)
+            .await
+    }
 
-        match status {
-            StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT => {
-                Ok(CreateOutcome::Created)
-            }
-            StatusCode::PRECONDITION_FAILED => Ok(CreateOutcome::AlreadyExists),
-            status => Err(status_error("metadata creation", status)),
-        }
+    fn supports_snapshot_publication(&self) -> bool {
+        true
+    }
+
+    async fn verify_snapshot_publication(&self) -> io::Result<()> {
+        self.verify_publication().await
+    }
+
+    async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
+        self.publish_bytes(key, bytes).await
+    }
+
+    async fn create_file_if_absent(
+        &self,
+        key: &str,
+        file: &std::fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        self.publish_file(key, file, length, checksum).await
     }
 }
 

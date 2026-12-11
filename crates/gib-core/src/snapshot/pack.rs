@@ -11,10 +11,20 @@ use super::locator::{self, Reader};
 use super::tuning::{BackupTuning, Limits};
 use super::{BackupCancellation, BackupOperationId, SnapshotError, at};
 use crate::Storage;
-use crate::storage::{CreateOutcome, TRANSFER_BUFFER, TRANSFER_RESERVATION};
+use crate::storage::{CreateOutcome, PackCache, TRANSFER_BUFFER, TRANSFER_RESERVATION};
 
 const MAGIC: &[u8] = b"GIBPACK\x01";
 const PACK_TARGET: u64 = 8 * 1024 * 1024;
+const MAX_RECORD_LENGTH: u64 = (BackupTuning::MAX_CHUNK_TARGET * 2) as u64;
+// The writer keeps regular packs below the target. One large record can occupy its own pack.
+pub(super) const MAX_PACK_LENGTH: u64 = {
+    let single_record_pack = MAX_RECORD_LENGTH + MAGIC.len() as u64;
+    if PACK_TARGET > single_record_pack {
+        PACK_TARGET
+    } else {
+        single_record_pack
+    }
+};
 const SCRATCH: &str = "Backup scratch file";
 
 pub(super) struct PackBuilder {
@@ -426,8 +436,11 @@ impl OpenPack {
 pub(super) fn valid_reference(record: &Record) -> bool {
     record.offset >= MAGIC.len() as u64
         && record.length > 0
-        && usize::try_from(record.length).is_ok()
-        && record.offset.checked_add(record.length).is_some()
+        && record.length <= MAX_RECORD_LENGTH
+        && record
+            .offset
+            .checked_add(record.length)
+            .is_some_and(|end| end <= MAX_PACK_LENGTH)
         && match record.codec {
             Codec::Raw => record.decoded_length.is_none(),
             Codec::Zstandard => record.decoded_length.is_some_and(|length| {
@@ -440,6 +453,7 @@ pub(super) async fn read_record(
     storage: &Storage,
     record: Record,
     digest: Digest,
+    cache: &mut PackCache,
 ) -> Result<Vec<u8>, SnapshotError> {
     if !valid_reference(&record) {
         return Err(SnapshotError::Integrity(format!(
@@ -450,7 +464,7 @@ pub(super) async fn read_record(
     let length = record.length as usize;
     let bytes = storage
         .backend
-        .read_range(&key, record.offset, length)
+        .read_pack_range(&key, record.pack.as_bytes(), record.offset, length, cache)
         .await
         .map_err(|error| format::storage_error(storage, &key, error))?;
     if bytes.len() != length {
