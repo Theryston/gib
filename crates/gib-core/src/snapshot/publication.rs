@@ -67,7 +67,7 @@ impl Journal {
 }
 
 impl Proposal {
-    fn uncertain(&self, source: SnapshotError) -> SnapshotError {
+    pub(super) fn uncertain(&self, source: SnapshotError) -> SnapshotError {
         uncertain(self.operation_id, source)
     }
 

@@ -831,3 +831,89 @@ fn s3_publication_confirms_a_lost_acknowledgement_even_after_interrupt() {
         b"commit survives SIGINT"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_s3_pending_backup_continues_after_its_same_host_process_is_killed() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(
+        home.path().join("source/report"),
+        b"staged by killed worker",
+    )
+    .unwrap();
+    let (entered, release) = server.hold_next_generation();
+    let mut writer = s3_backup(home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pending = || {
+        success(
+            gib(home.path(), "json")
+                .args(["backup", "pending", "-s", "casa", "-k", "work"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let active = pending();
+    assert_eq!(active["entries"][0]["status"], "active");
+    let operation = active["entries"][0]["operation_id"].as_str().unwrap();
+    writer.kill().unwrap();
+    assert!(!writer.wait().unwrap().success());
+    assert_eq!(pending()["entries"][0]["status"], "resumable");
+
+    let resumed = success(s3_continue(home.path(), operation).output().unwrap());
+    release.send(()).unwrap();
+    assert_eq!(resumed["operation_id"], operation);
+    let restored = success(
+        s3_restore(home.path(), "latest", "restored")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(restored["snapshot_id"], resumed["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("restored/report")).unwrap(),
+        b"staged by killed worker"
+    );
+    assert_eq!(pending()["entries"], json!([]));
+}
+
+#[test]
+fn a_failed_s3_cleanup_preserves_success_and_a_recheck_cleans_the_checkpoint() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"already committed").unwrap();
+    server.bucket.lock().unwrap().deny_pending_removal = true;
+    let output = s3_backup(home.path()).output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pending_cleanup_failed"));
+    let committed = success(output);
+    let operation = committed["operation_id"].as_str().unwrap();
+
+    let pending = success(
+        gib(home.path(), "json")
+            .args(["backup", "pending", "-s", "casa", "-k", "work"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(pending["entries"], json!([]));
+
+    server.bucket.lock().unwrap().deny_pending_removal = false;
+    let replay = s3_continue(home.path(), operation).output().unwrap();
+    assert!(replay.stderr.is_empty(), "{replay:?}");
+    assert_eq!(success(replay)["snapshot_id"], committed["snapshot_id"]);
+    assert!(
+        !server
+            .bucket
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .any(|key| key.contains("/pending/") || key.contains("/pending-work/"))
+    );
+}

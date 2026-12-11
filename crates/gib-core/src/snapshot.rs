@@ -631,13 +631,8 @@ async fn resume(
     let mut progress = preparing(id, start, report);
     let inspect = || publication::inspect(storage, repository_id, id);
     if let publication::Recovery::Committed(outcome) = inspect().await? {
-        return Ok(backup_outcome(
-            repository_id,
-            id,
-            outcome,
-            Vec::new(),
-            start,
-        ));
+        let cleanup = pending::finish_committed(storage, id).await;
+        return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
     }
     let checkpoint = match pending::Checkpoint::load(storage, repository_id, id).await {
         Ok(checkpoint) => checkpoint,
@@ -645,13 +640,8 @@ async fn resume(
             // The first check can race with another owner committing and
             // cleaning up the pending work.
             if let publication::Recovery::Committed(outcome) = inspect().await? {
-                return Ok(backup_outcome(
-                    repository_id,
-                    id,
-                    outcome,
-                    Vec::new(),
-                    start,
-                ));
+                let cleanup = pending::finish_committed(storage, id).await;
+                return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
             }
             return Err(SnapshotError::PendingBackupNotFound(request.reference));
         }
@@ -667,6 +657,10 @@ async fn resume(
             }
             publication::Recovery::Awaiting(proposal) => {
                 progress.phase(BackupPhase::Publishing);
+                request
+                    .cancellation
+                    .check(Some(id))
+                    .map_err(|source| proposal.uncertain(source))?;
                 let outcome = proposal.recovered(proposal.commit(storage).await?);
                 let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
                 return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));

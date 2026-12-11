@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::io;
 
+use serde::{Deserialize, Serialize};
+
 use super::{CreateOutcome, StorageBackend};
 
 pub(crate) enum OperationLock {
@@ -11,7 +13,78 @@ pub(crate) enum OperationLock {
 
 enum Slot {
     Active,
+    Abandoned(String),
     Available(u64),
+}
+
+const CLAIM_LIMIT: usize = 512;
+
+#[derive(Deserialize, Serialize)]
+struct Claim {
+    token: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process: Option<ProcessIdentity>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProcessIdentity {
+    scope: [u8; 32],
+    pid: u32,
+}
+
+impl ProcessIdentity {
+    #[cfg(target_os = "linux")]
+    fn scope(id: &str) -> Option<[u8; 32]> {
+        use std::os::unix::fs::MetadataExt;
+
+        use sha2::{Digest, Sha256};
+
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let boot: uuid::Uuid = boot.trim().parse().ok()?;
+        let namespace = std::fs::metadata("/proc/self/ns/pid").ok()?;
+        let mut digest = Sha256::new();
+        digest.update(boot.as_bytes());
+        digest.update(namespace.dev().to_le_bytes());
+        digest.update(namespace.ino().to_le_bytes());
+        // Keep the process scope unlinkable across repository operations.
+        digest.update(id.as_bytes());
+        Some(digest.finalize().into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current(id: &str) -> Option<Self> {
+        Some(Self {
+            scope: Self::scope(id)?,
+            pid: std::process::id(),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn current(_id: &str) -> Option<Self> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_exited(&self, id: &str) -> bool {
+        use rustix::{
+            io::Errno,
+            process::{Pid, test_kill_process},
+        };
+
+        if Self::scope(id) != Some(self.scope) {
+            return false;
+        }
+        i32::try_from(self.pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn has_exited(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 pub(super) async fn acquire(
@@ -19,18 +92,29 @@ pub(super) async fn acquire(
     id: &str,
 ) -> io::Result<OperationLock> {
     loop {
-        let Slot::Available(sequence) = latest_slot(storage, id).await? else {
-            return Ok(OperationLock::Busy);
+        let sequence = match latest_slot(storage, id).await? {
+            Slot::Active => return Ok(OperationLock::Busy),
+            Slot::Abandoned(release) => {
+                release_remote(storage, &release).await?;
+                continue;
+            }
+            Slot::Available(sequence) => sequence,
         };
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(io::Error::other)?;
         let claim = claim_key(id, sequence);
         let release = release_key(id, sequence, token);
-        match storage.create_if_absent(&claim, &token).await {
+        let record = Claim {
+            token,
+            process: ProcessIdentity::current(id),
+        };
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        match storage.create_if_absent(&claim, &bytes).await {
             Ok(CreateOutcome::Created) => return Ok(OperationLock::Remote(release)),
             Ok(CreateOutcome::AlreadyExists) => continue,
             Err(error) => {
-                if matches!(read_claim(storage, &claim).await, Ok(Some(owner)) if owner == token) {
+                if matches!(read_claim(storage, &claim).await, Ok(Some(owner)) if owner.token == token)
+                {
                     return Ok(OperationLock::Remote(release));
                 }
                 // If the create is still in flight, release only this token.
@@ -59,10 +143,14 @@ async fn latest_slot(storage: &(impl StorageBackend + ?Sized), id: &str) -> io::
     // Each release names its claim and is immutable. A delayed request
     // from an old owner cannot remove or release a successor's claim.
     loop {
-        let Some(token) = read_claim(storage, &claim_key(id, sequence)).await? else {
+        let Some(claim) = read_claim(storage, &claim_key(id, sequence)).await? else {
             return Ok(Slot::Available(sequence));
         };
-        if !released(storage, &release_key(id, sequence, token)).await? {
+        let release = release_key(id, sequence, claim.token);
+        if !released(storage, &release).await? {
+            if claim.process.is_some_and(|owner| owner.has_exited(id)) {
+                return Ok(Slot::Abandoned(release));
+            }
             return Ok(Slot::Active);
         }
         sequence = sequence
@@ -74,16 +162,19 @@ async fn latest_slot(storage: &(impl StorageBackend + ?Sized), id: &str) -> io::
 async fn read_claim(
     storage: &(impl StorageBackend + ?Sized),
     key: &str,
-) -> io::Result<Option<[u8; 16]>> {
-    storage
-        .read_prefix(key, 17)
-        .await?
-        .map(|token| {
-            token
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid operation claim"))
-        })
-        .transpose()
+) -> io::Result<Option<Claim>> {
+    let Some(bytes) = storage.read_prefix(key, CLAIM_LIMIT + 1).await? else {
+        return Ok(None);
+    };
+    if bytes.len() > CLAIM_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid operation claim",
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 async fn released(storage: &(impl StorageBackend + ?Sized), key: &str) -> io::Result<bool> {

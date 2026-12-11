@@ -16,6 +16,10 @@ The `0.0.47` backup wrote its manifest, inventory, catalog and repository head i
 - `gib backup --continue <operation>` accepts a full operation ID or unique prefix in the selected repository. Reject missing or ambiguous references. Require authoritative ownership before updating a pending operation or publishing it, so a second attempt at the same active operation reports that it is busy. Reconcile against the committed inventory before preparing more work for an ID whose outcome might already be committed.
 - Resume against the same verified source using its current contents. Retain the saved author, message, source root, exclusions and encoding settings. Reject conflicting explicit changes. Validate completed file references and sealed packs, and reprocess affected paths when the source changed or work can no longer be trusted. Resolve concurrency and memory budget for this execution. [Resume tuning](0006-configure-backup-tuning-and-resource-limits.md#units-precedence-and-validation)
 
+Once a generation request can be in flight, retain its exact proposal and slot with the operation. A continuation can confirm the committed result or replay the same proposal into that slot. A different committed generation in that slot fences the original request. The continuation can then prepare a new publication against the current generation.
+
+Local ownership releases when the operating system closes the owning process's lock. S3 and WebDAV claims are released explicitly using immutable, claim-specific records. Linux can also release a claim when it proves that the owner in its current boot and process namespace exited. A remote claim remains active when the caller cannot establish that the owner exited.
+
 ## Report the outcome
 
 | Situation | Outcome |

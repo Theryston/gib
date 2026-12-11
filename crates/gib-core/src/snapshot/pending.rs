@@ -168,6 +168,12 @@ pub async fn pending_backups(storage: Storage) -> Result<PendingBackups, Snapsho
         }
         let result = async {
             let id = operation_id.ok_or_else(|| invalid(&key))?;
+            if matches!(
+                super::publication::inspect(storage, repository.id(), id).await?,
+                super::publication::Recovery::Committed(_)
+            ) {
+                return Ok(None);
+            }
             let header = Checkpoint::load(storage, repository.id(), id).await?;
             let source = header.source_path()?;
             let active = storage
@@ -175,11 +181,12 @@ pub async fn pending_backups(storage: Storage) -> Result<PendingBackups, Snapsho
                 .operation_is_active(&id.to_string())
                 .await
                 .map_err(|error| format::storage_error(storage, &key, error))?;
-            Ok::<_, SnapshotError>((source, active))
+            Ok::<_, SnapshotError>(Some((source, active)))
         }
         .await;
         match result {
-            Ok((source, active)) => entries.push(PendingBackupEntry {
+            Ok(None) => {}
+            Ok(Some((source, active))) => entries.push(PendingBackupEntry {
                 operation_id,
                 status: if active {
                     PendingBackupStatus::Active
@@ -437,6 +444,35 @@ pub(super) async fn unlock(
         ));
     }
     result
+}
+
+pub(super) async fn finish_committed(storage: &Storage, id: BackupOperationId) -> Vec<String> {
+    let key = header_key(id);
+    let result = async {
+        let header = storage
+            .backend
+            .read_prefix(&key, 1)
+            .await
+            .map_err(|error| format::storage_error(storage, &key, error))?;
+        if header.is_none() {
+            return Ok(Vec::new());
+        }
+        super::verify_publication(storage).await?;
+        let ownership = match lock(storage, id).await {
+            Ok(ownership) => ownership,
+            Err(SnapshotError::BackupBusy(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut warnings = Work::new(storage, id).finish_recovered(id).await;
+        if let Err(error) = ownership.release(storage.backend.as_ref()).await {
+            warnings.push(format!(
+                "Could not release ownership for backup {id}: {error}"
+            ));
+        }
+        Ok(warnings)
+    }
+    .await;
+    result.unwrap_or_else(|error| vec![error.to_string()])
 }
 
 /// Fingerprints and file records from a scan, in bounded immutable pages.
@@ -703,19 +739,23 @@ impl<'a> Work<'a> {
     }
 
     pub(super) async fn finish_recovered(mut self, id: BackupOperationId) -> Vec<String> {
-        let mut errors = Vec::new();
         match list(self.storage, &self.prefix).await {
             Ok(keys) => self.keys.extend(keys),
-            Err(error) => errors.push(error.to_string()),
+            Err(error) => return vec![error.to_string()],
         }
-        errors.extend(self.finish(id).await);
-        errors
+        self.finish(id).await
     }
 
     pub(super) async fn finish(self, id: BackupOperationId) -> Vec<String> {
         let mut errors = Vec::new();
-        let key = header_key(id);
-        for key in std::iter::once(key).chain(self.keys) {
+        for key in self.keys {
+            if let Err(error) = self.storage.backend.remove_object(&key).await {
+                errors.push(format::storage_error(self.storage, &key, error).to_string());
+            }
+        }
+        // Keep the header discoverable for another cleanup if any page failed.
+        if errors.is_empty() {
+            let key = header_key(id);
             if let Err(error) = self.storage.backend.remove_object(&key).await {
                 errors.push(format::storage_error(self.storage, &key, error).to_string());
             }

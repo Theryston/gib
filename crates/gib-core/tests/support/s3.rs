@@ -29,6 +29,7 @@ pub struct Bucket {
     pub pack_ranges: Vec<(usize, usize, usize)>,
     held_generation: Option<HeldGeneration>,
     pub generation_fault: GenerationFault,
+    pub deny_pending_removal: bool,
     late_generation: Option<(String, Vec<u8>)>,
 }
 
@@ -435,6 +436,13 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                     }
                 }
             }
+        }
+        "DELETE"
+            if bucket.deny_pending_removal
+                && (request.target.contains("/pending/")
+                    || request.target.contains("/pending-work/")) =>
+        {
+            reply("403 Forbidden", Vec::new())
         }
         "DELETE"
             if request
