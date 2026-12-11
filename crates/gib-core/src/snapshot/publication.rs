@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::format::{self, ChangeRecord, Digest, Locator, Manifest, TreeChange};
+use super::format::{self, ChangeRecord, Digest, Locator, Manifest};
 use super::source::Captured;
-use super::{BackupWarning, SnapshotError, SnapshotId};
+use super::{BackupWarning, SnapshotError, SnapshotId, tree};
 use crate::storage::CreateOutcome;
 use crate::{RepositoryId, Storage};
 
@@ -11,7 +11,7 @@ const GENERATION_FORMAT: u32 = 1;
 #[derive(Serialize, Deserialize)]
 pub(super) struct Generation {
     version: u32,
-    sequence: u64,
+    pub(super) sequence: u64,
     repository_id: RepositoryId,
     snapshot_id: SnapshotId,
     snapshot: Digest,
@@ -60,28 +60,13 @@ pub(super) async fn publish(
             format::put_object(storage, format::LOCATOR, &locator).await?
         }
     };
-    let tree_bytes = format::encode(&captured.tree)?;
-    let tree = Digest::of(&tree_bytes);
-    if previous_snapshot
-        .as_ref()
-        .is_none_or(|manifest| manifest.tree != tree)
-    {
-        format::put_bytes(storage, format::TREE, &tree_bytes).await?;
-    }
+    let (tree, change) = tree::stage(
+        storage,
+        captured.tree,
+        previous_snapshot.as_ref().map(|manifest| manifest.tree),
+    )
+    .await?;
     let predecessor = previous.as_ref().map(|previous| previous.snapshot_id);
-    let change = if let Some(previous) = previous_snapshot {
-        let before = previous.tree;
-        if before == tree {
-            TreeChange::Unchanged
-        } else {
-            TreeChange::Compare {
-                before,
-                after: tree,
-            }
-        }
-    } else {
-        TreeChange::Initial { tree }
-    };
     let changes = format::put_object(
         storage,
         format::CHANGES,
@@ -217,7 +202,7 @@ async fn generation_exists(storage: &Storage, sequence: u64) -> Result<bool, Sna
         .map_err(|error| format::storage_error(storage, &key, error))
 }
 
-async fn load_generation(
+pub(super) async fn load_generation(
     storage: &Storage,
     repository_id: RepositoryId,
     sequence: u64,

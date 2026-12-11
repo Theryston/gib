@@ -1,9 +1,11 @@
 mod format;
+mod history;
 mod native;
 mod pack;
 mod publication;
 mod source;
 mod target;
+mod tree;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -14,6 +16,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub use history::{
+    DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreReference,
+    SnapshotDirectory, list_directory,
+};
 
 use crate::storage::{StorageRegistration, StorageSettings};
 use crate::{
@@ -364,10 +371,9 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
         None => Default::default(),
     };
     let predecessor = match &previous_snapshot {
-        Some(manifest) if reuse_cache && cache_directory.is_some() => Some((
-            manifest.id,
-            format::load_object(&storage, format::TREE, manifest.tree).await?,
-        )),
+        Some(manifest) if reuse_cache && cache_directory.is_some() => {
+            Some((manifest.id, tree::load(&storage, manifest.tree).await?))
+        }
         _ => None,
     };
     let repository_id = repository.id();
@@ -429,7 +435,7 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
         .transpose()?;
     let repository = Repository::open(storage.clone()).await?;
     let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
-    let tree = format::load_object(&storage, format::TREE, manifest.tree).await?;
+    let tree = tree::load(&storage, manifest.tree).await?;
     let locator = format::load_object(&storage, format::LOCATOR, manifest.locator).await?;
     let (file_count, logical_bytes) =
         target::restore(&storage, &target, tree, &locator, selected).await?;
