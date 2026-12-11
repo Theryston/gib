@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Document, Item};
 
 use crate::storage::{StorageRegistrationError, canonical_storage_name};
-use crate::{BackupExclusion, RepositoryKey};
+use crate::{BackupExclusion, BackupSize, BackupTuning, BackupTuningOverrides, RepositoryKey};
 
 /// The backup settings supplied by an invocation before applying project defaults.
 #[derive(Debug, Default)]
@@ -16,6 +16,7 @@ pub struct BackupOverrides {
     pub source: Option<PathBuf>,
     pub message: Option<String>,
     pub exclusions: BTreeSet<BackupExclusion>,
+    pub tuning: BackupTuningOverrides,
 }
 
 /// Backup settings resolved without reading the environment or prompting.
@@ -26,6 +27,7 @@ pub struct BackupSelection {
     pub source: PathBuf,
     pub message: Option<String>,
     pub exclusions: BTreeSet<BackupExclusion>,
+    pub tuning: BackupTuning,
 }
 
 /// A validated version 1 project configuration.
@@ -36,6 +38,7 @@ pub struct ProjectConfig {
     source: Option<PathBuf>,
     message: Option<String>,
     exclusions: BTreeSet<BackupExclusion>,
+    tuning: BackupTuningOverrides,
 }
 
 impl ProjectConfig {
@@ -124,25 +127,42 @@ impl ProjectConfig {
                         path(item).ok_or_else(|| invalid("expected a non-empty path string"))?;
                     }
                     ("backup", "compress") => {
-                        item.as_integer()
-                            .filter(|value| (0..=22).contains(value))
-                            .ok_or_else(|| {
-                                invalid("expected an integer compression level from 0 to 22")
-                            })?;
+                        project.tuning.compress = Some(
+                            item.as_integer()
+                                .and_then(|value| i32::try_from(value).ok())
+                                .filter(|value| (0..=22).contains(value))
+                                .ok_or_else(|| {
+                                    invalid("expected an integer compression level from 0 to 22")
+                                })?,
+                        );
                     }
                     ("backup", "concurrency") => {
-                        positive_integer(item)
-                            .and_then(|value| usize::try_from(value).ok())
-                            .ok_or_else(|| invalid("expected a supported positive worker count"))?;
+                        project.tuning.concurrency = Some(
+                            positive_integer(item)
+                                .and_then(|value| usize::try_from(value).ok())
+                                .ok_or_else(|| {
+                                    invalid("expected a supported positive worker count")
+                                })?,
+                        );
                     }
                     ("live", "debounce_ms" | "poll_ms") => {
                         positive_integer(item)
                             .ok_or_else(|| invalid("expected positive integer milliseconds"))?;
                     }
-                    ("backup", "chunk_size" | "memory_budget") => {
-                        byte_size(item)
-                            .and_then(|value| usize::try_from(value).ok())
-                            .ok_or_else(|| invalid("expected a supported positive byte size"))?;
+                    ("backup", "chunk_size") => {
+                        project.tuning.chunk_size = Some(
+                            byte_size(item)
+                                .filter(|&value| value <= BackupTuning::MAX_CHUNK_TARGET)
+                                .ok_or_else(|| {
+                                    invalid("expected a positive chunk target up to 8 MiB")
+                                })?,
+                        );
+                    }
+                    ("backup", "memory_budget") => {
+                        project.tuning.memory_budget =
+                            Some(byte_size(item).ok_or_else(|| {
+                                invalid("expected a supported positive byte size")
+                            })?);
                     }
                     _ => return Err(invalid("unknown project field")),
                 }
@@ -181,6 +201,7 @@ impl ProjectConfig {
             key,
             source,
             message: overrides.message.or(self.message),
+            tuning: overrides.tuning.resolve(self.tuning),
             exclusions: self
                 .exclusions
                 .into_iter()
@@ -200,31 +221,15 @@ fn positive_integer(item: &Item) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
-fn byte_size(item: &Item) -> Option<u64> {
-    if let Some(value) = positive_integer(item) {
-        return Some(value);
+fn byte_size(item: &Item) -> Option<usize> {
+    if let Some(text) = item.as_str() {
+        return text
+            .bytes()
+            .any(|byte| byte.is_ascii_alphabetic())
+            .then(|| text.parse::<BackupSize>().ok().map(BackupSize::bytes))
+            .flatten();
     }
-    let size = item.as_str()?.trim();
-    let (number, suffix) = size.split_at(size.bytes().take_while(u8::is_ascii_digit).count());
-    let number = number.parse::<u64>().ok().filter(|&number| number > 0)?;
-    let suffix = suffix.trim().to_ascii_uppercase();
-    let (base, exponent): (u64, _) = match suffix.as_str() {
-        "B" => (1, 0),
-        "KB" => (1000, 1),
-        "MB" => (1000, 2),
-        "GB" => (1000, 3),
-        "TB" => (1000, 4),
-        "PB" => (1000, 5),
-        "EB" => (1000, 6),
-        "KIB" => (1024, 1),
-        "MIB" => (1024, 2),
-        "GIB" => (1024, 3),
-        "TIB" => (1024, 4),
-        "PIB" => (1024, 5),
-        "EIB" => (1024, 6),
-        _ => return None,
-    };
-    number.checked_mul(base.pow(exponent))
+    positive_integer(item).and_then(|number| usize::try_from(number).ok())
 }
 
 /// A project configuration diagnostic with a source location when available.

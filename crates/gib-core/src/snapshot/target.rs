@@ -12,9 +12,11 @@ use sha2::{Digest as _, Sha256};
 
 use self::fs::{Directory, Fingerprint, Temporary, fingerprint};
 use self::metadata::Projection;
-use super::format::{Digest, EntryKind, Locator, RelativePath, Tree, native_component};
+use super::format::{Digest, EntryKind, RelativePath, Tree, native_component};
 use super::native::EntryMetadata;
-use super::{RestoreFailure, RestoreWarning, RestoreWarningKind, SnapshotError, at, pack, source};
+use super::{
+    RestoreFailure, RestoreWarning, RestoreWarningKind, SnapshotError, at, locator, pack, source,
+};
 use crate::Storage;
 
 #[derive(Default)]
@@ -54,7 +56,7 @@ pub(super) async fn restore(
     storage: &Storage,
     target: &Path,
     tree: Tree,
-    locator: &Locator,
+    locator: &mut locator::Reader<'_>,
     selection: Option<RelativePath>,
     overwrite: bool,
 ) -> Result<Applied, SnapshotError> {
@@ -375,7 +377,7 @@ fn location(path: &Path) -> (&Path, &OsStr) {
 
 async fn install(
     storage: &Storage,
-    locator: &Locator,
+    locator: &mut locator::Reader<'_>,
     root: &Directory,
     root_path: &Path,
     file: &FilePlan,
@@ -418,7 +420,10 @@ async fn install(
         let mut hash = Sha256::new();
         let mut length = 0u64;
         for chunk in &file.chunks {
-            let bytes = pack::read_record(storage, locator, *chunk).await?;
+            let record = locator.get(*chunk).await?.ok_or_else(|| {
+                SnapshotError::Integrity(format!("no pack location for chunk {chunk}"))
+            })?;
+            let bytes = pack::read_record(storage, record, *chunk).await?;
             length = length
                 .checked_add(bytes.len() as u64)
                 .filter(|length| *length <= file.length)

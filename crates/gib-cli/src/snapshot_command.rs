@@ -5,8 +5,8 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, canonical_storage_name};
 use gib_core::{
-    BackupExclusion, BackupOverrides, BackupRequest, RepositoryKey, RestoreRequest, SnapshotError,
-    Storage,
+    BackupExclusion, BackupOverrides, BackupRequest, BackupSize, BackupTuningOverrides,
+    RepositoryKey, RestoreRequest, SnapshotError, Storage,
 };
 
 use crate::command::{CommandError, CommandOutput};
@@ -18,6 +18,30 @@ use crate::storage_command;
 pub(crate) fn backup_command() -> Command {
     repository_command("backup")
         .about("Create a complete snapshot of a directory")
+        .arg(
+            Arg::new("compress")
+                .long("compress")
+                .short('z')
+                .value_name("LEVEL")
+                .value_parser(value_parser!(i32).range(0..=22))
+                .help("Zstandard compression level, or 0 for raw chunks"),
+        )
+        .arg(
+            Arg::new("concurrency")
+                .long("concurrency")
+                .short('c')
+                .value_name("WORKERS")
+                .value_parser(value_parser!(usize))
+                .help("Ceiling for parallel processing of source data"),
+        )
+        .arg(
+            Arg::new("progress")
+                .long("progress")
+                .action(ArgAction::SetTrue)
+                .help("Emit structured progress in JSON mode"),
+        )
+        .arg(size("chunk-size").help("Content-defined chunk target (such as 256 KiB)"))
+        .arg(size("memory-budget").help("Backup processing buffer budget (such as 128 MiB)"))
         .arg(
             Arg::new("ignore")
                 .long("ignore")
@@ -103,6 +127,13 @@ fn repository_command(name: &'static str) -> Command {
         )
 }
 
+fn size(name: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .value_name("SIZE")
+        .value_parser(value_parser!(BackupSize))
+}
+
 fn path(name: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
@@ -137,6 +168,16 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
                 key: args.get_one::<RepositoryKey>("key").cloned(),
                 source: args.get_one::<PathBuf>("root-path").cloned(),
                 message: args.get_one::<String>("message").cloned(),
+                tuning: BackupTuningOverrides {
+                    compress: args.get_one::<i32>("compress").copied(),
+                    chunk_size: args
+                        .get_one::<BackupSize>("chunk-size")
+                        .map(|size| size.bytes()),
+                    concurrency: args.get_one::<usize>("concurrency").copied(),
+                    memory_budget: args
+                        .get_one::<BackupSize>("memory-budget")
+                        .map(|size| size.bytes()),
+                },
                 exclusions: args
                     .get_many::<BackupExclusion>("ignore")
                     .into_iter()
@@ -175,6 +216,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     };
     let storage = select_repository(&registrations, &storage_name, &key)?;
     let mut request = BackupRequest::new(storage, selection.source)
+        .with_tuning(selection.tuning)
         .with_exclusions(selection.exclusions)
         .with_registered_storages(&registrations);
     if args.get_flag("no-cache") {
@@ -188,9 +230,11 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     if let Some(message) = selection.message {
         request = request.with_message(message);
     }
-    Ok(CommandOutput::SnapshotCommitted(run(gib_core::backup(
-        request,
-    ))?))
+    let show_progress = args.get_flag("progress");
+    let outcome = run(gib_core::backup_with_progress(request, |event| {
+        mode.present_backup_progress(event, show_progress);
+    }))?;
+    Ok(CommandOutput::SnapshotCommitted(outcome))
 }
 
 pub(crate) fn restore(args: &ArgMatches) -> Result<CommandOutput, CommandError> {
