@@ -215,6 +215,7 @@ impl RestorePlan {
             elapsed: planning_time + start.elapsed(),
             canceled: applied.canceled,
             restored_paths: applied.restored_paths,
+            created_directories: applied.created_directories,
             unchanged_paths: applied.unchanged_paths,
             failures: applied.failures,
             warnings: applied.warnings,

@@ -357,8 +357,11 @@ pub struct RestoreOutcome {
     pub elapsed: Duration,
     /// Whether execution stopped before applying all selected entries.
     pub canceled: bool,
-    /// Snapshot-relative paths installed or updated.
+    /// Snapshot-relative paths installed or updated with applicable metadata.
     pub restored_paths: Vec<PathBuf>,
+    /// Directories created below the target, including parents of selected paths.
+    /// On cancellation, a created directory may still await its saved metadata.
+    pub created_directories: Vec<PathBuf>,
     /// Snapshot-relative paths that already matched their applicable metadata and content.
     pub unchanged_paths: Vec<PathBuf>,
     pub failures: Vec<RestoreFailure>,

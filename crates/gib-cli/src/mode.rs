@@ -495,6 +495,9 @@ impl Mode {
             Self::Interactive => {
                 if outcome.canceled {
                     let _ = writeln!(stderr, "Restore canceled");
+                    for path in &outcome.created_directories {
+                        let _ = writeln!(stderr, "Created directory {}", path.display());
+                    }
                 }
                 for failure in &outcome.failures {
                     let _ = writeln!(
@@ -552,6 +555,7 @@ impl Mode {
                         "repository_id": outcome.repository_id,
                         "snapshot_id": outcome.snapshot_id,
                         "restored_paths": display_paths(&outcome.restored_paths),
+                        "created_directories": display_paths(&outcome.created_directories),
                         "unchanged_paths": display_paths(&outcome.unchanged_paths),
                         "failures": failures,
                         "warnings": warnings,

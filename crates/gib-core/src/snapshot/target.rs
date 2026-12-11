@@ -28,6 +28,7 @@ pub(super) struct Applied {
     pub file_count: u64,
     pub logical_bytes: u64,
     pub restored_paths: Vec<PathBuf>,
+    pub created_directories: Vec<PathBuf>,
     pub unchanged_paths: Vec<PathBuf>,
     pub failures: Vec<RestoreFailure>,
     pub warnings: Vec<RestoreWarning>,
@@ -50,13 +51,8 @@ impl Applied {
         .is_continue()
     }
 
-    fn stop(mut self, directories: Vec<(PathBuf, EntryMetadata, bool)>) -> Self {
+    fn stop(mut self) -> Self {
         self.canceled = true;
-        self.restored_paths.extend(
-            directories
-                .into_iter()
-                .filter_map(|(path, _, created)| created.then_some(path)),
-        );
         self
     }
 
@@ -215,7 +211,7 @@ impl RestorePlan {
         }
         let mut outcome = self.outcome;
         if !outcome.proceed(report, RestorePhase::Preparing, None).await {
-            return Ok(outcome.stop(Vec::new()));
+            return Ok(outcome.stop());
         }
         let root = match existing {
             Some(root) => root,
@@ -232,7 +228,7 @@ impl RestorePlan {
                 .proceed(report, RestorePhase::Directory, Some(&path))
                 .await
             {
-                return Ok(outcome.stop(directories));
+                return Ok(outcome.stop());
             }
             let (parent, name) = location(&path);
             let absolute = self.target.join(&path);
@@ -242,6 +238,9 @@ impl RestorePlan {
             match result {
                 Ok((state, created)) => {
                     destination.states.insert(path.clone(), state.clone());
+                    if created {
+                        outcome.created_directories.push(path.clone());
+                    }
                     if let Some(metadata) = metadata {
                         directories.push((path, metadata, created));
                     }
@@ -259,7 +258,7 @@ impl RestorePlan {
                 .proceed(report, RestorePhase::File, Some(&file.path))
                 .await
             {
-                return Ok(outcome.stop(directories));
+                return Ok(outcome.stop());
             }
             if !matches!(
                 self.observed[&file.path],
@@ -308,7 +307,7 @@ impl RestorePlan {
                 .proceed(report, RestorePhase::SymbolicLink, Some(&link.path))
                 .await
             {
-                return Ok(outcome.stop(directories));
+                return Ok(outcome.stop());
             }
             match install_link(
                 &destination,
@@ -326,7 +325,7 @@ impl RestorePlan {
                 .proceed(report, RestorePhase::DirectoryMetadata, Some(path))
                 .await
             {
-                return Ok(outcome.stop(directories));
+                return Ok(outcome.stop());
             }
             let (path, metadata, created) = directories.pop().expect("pending directory metadata");
             let absolute = self.target.join(&path);
