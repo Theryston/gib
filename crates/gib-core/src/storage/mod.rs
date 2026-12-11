@@ -43,6 +43,16 @@ impl Storage {
         Ok(Self::new(LocalStorage::new(path.as_ref())?))
     }
 
+    pub(crate) fn with_resolved_local_root(&self, path: &Path) -> Self {
+        match self.backend.resolved_local_root(path) {
+            Some(backend) => Self {
+                backend,
+                encryption: self.encryption.clone(),
+            },
+            None => self.clone(),
+        }
+    }
+
     /// Returns a display label for the configured destination.
     pub fn location(&self) -> &str {
         self.backend.location()
@@ -139,6 +149,11 @@ pub(crate) trait StorageBackend: Send + Sync {
 
     /// Returns the filesystem root for Local storage.
     fn local_root(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Binds a Local backend to the resolved path checked by the caller.
+    fn resolved_local_root(&self, _path: &Path) -> Option<Arc<dyn StorageBackend>> {
         None
     }
 

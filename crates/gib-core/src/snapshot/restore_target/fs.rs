@@ -5,6 +5,26 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) use platform::{Directory, Fingerprint, Temporary, fingerprint};
 
+impl Fingerprint {
+    pub(super) fn id(self) -> (u64, u64) {
+        self.id
+    }
+
+    pub(super) fn has_other_links(self) -> bool {
+        self.links > 1
+    }
+
+    /// Checks the exact link count change expected after replacing one name.
+    pub(super) fn matches_after_unlink(mut self, current: Self) -> bool {
+        if self.links.checked_sub(1) != Some(current.links) {
+            return false;
+        }
+        self.links = current.links;
+        self.changed = current.changed;
+        self == current
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum EntryState {
     Missing,
@@ -86,28 +106,10 @@ pub(super) fn absolute_target(target: &Path) -> io::Result<PathBuf> {
             normalized.push(part.as_os_str());
         }
     }
-    for ancestor in normalized.ancestors() {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                // Pin the physical directory before writing. An unresolved symbolic
-                // link, including one pointing at a missing ancestor, is no anchor.
-                let suffix = normalized.strip_prefix(ancestor).expect("a parent path");
-                return Ok(ancestor.canonicalize()?.join(suffix));
-            }
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    "Restore destination has no ordinary directory at this component",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Restore target has no existing ancestor",
-    ))
+    // Keep the original components. Canonicalizing an existing descendant
+    // would erase evidence that a component of the requested target is a link.
+    Anchor::observe(&normalized)?;
+    Ok(normalized)
 }
 
 impl Directory {
@@ -251,10 +253,11 @@ mod platform {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(in super::super) struct Fingerprint {
-        id: (u64, u64),
+        pub(super) id: (u64, u64),
+        pub(super) links: u64,
         pub length: u64,
         modified: (i64, i64),
-        changed: (i64, i64),
+        pub(super) changed: (i64, i64),
         mode: u32,
     }
 
@@ -346,6 +349,7 @@ mod platform {
         }
         Ok(Fingerprint {
             id: id(stat),
+            links: stat.st_nlink as u64,
             length: stat.st_size as u64,
             modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
             changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
@@ -472,10 +476,11 @@ mod platform {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(in super::super) struct Fingerprint {
-        id: (u64, u64),
+        pub(super) id: (u64, u64),
+        pub(super) links: u64,
         pub length: u64,
         modified: i64,
-        changed: i64,
+        pub(super) changed: i64,
         attributes: u32,
     }
 
@@ -579,11 +584,19 @@ mod platform {
     }
 
     fn identity(file: &File) -> io::Result<(u64, u64)> {
+        identity_from(&handle_info(file)?)
+    }
+
+    fn handle_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: The live handle is borrowed and info is a writable buffer of the required type.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(info)
+    }
+
+    fn identity_from(info: &BY_HANDLE_FILE_INFORMATION) -> io::Result<(u64, u64)> {
         let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         if id == 0 {
             return Err(io::Error::other(
@@ -611,8 +624,10 @@ mod platform {
         {
             return Err(io::Error::last_os_error());
         }
+        let handle_info = handle_info(file)?;
         Ok(Fingerprint {
-            id: identity(file)?,
+            id: identity_from(&handle_info)?,
+            links: u64::from(handle_info.nNumberOfLinks),
             length: metadata.len(),
             modified: info.LastWriteTime,
             changed: info.ChangeTime,

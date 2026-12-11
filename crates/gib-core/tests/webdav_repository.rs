@@ -345,6 +345,37 @@ async fn resumes_a_pending_webdav_backup_and_cleans_up_its_checkpoint() {
     assert_eq!(entry.operation_id, Some(operation_id));
     assert_eq!(entry.status, gib_core::PendingBackupStatus::Resumable);
 
+    let before = endpoint.state.lock().unwrap().write_requests;
+    let invalid_tunings = [
+        (
+            gib_core::BackupTuningOverrides {
+                compress: Some(0),
+                ..Default::default()
+            },
+            "conflicting_backup_option",
+        ),
+        (
+            gib_core::BackupTuningOverrides {
+                memory_budget: Some(1),
+                ..Default::default()
+            },
+            "invalid_backup_tuning",
+        ),
+    ];
+    for (tuning, code) in invalid_tunings {
+        let error = gib_core::continue_backup(
+            gib_core::ContinueBackupRequest::new(
+                snapshot_storage(&endpoint.server, "/vault/"),
+                operation_id.to_string(),
+            )
+            .with_tuning(tuning),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(endpoint.state.lock().unwrap().write_requests, before);
+    }
+
     let resumed = gib_core::continue_backup(gib_core::ContinueBackupRequest::new(
         reopened.clone(),
         &operation_id.to_string()[..12],

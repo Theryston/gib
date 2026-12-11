@@ -298,6 +298,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         .with_access(access)
         .with_cancellation(cancellation.clone())
         .with_tuning(selection.tuning)
+        .with_source_cache_directory(preferences.path().with_file_name("source-cache"))
         .with_exclusions(selection.exclusions)
         .with_registered_storages(&registrations);
     if args.get_flag("no-cache") {

@@ -55,6 +55,65 @@ impl StorageBackend for RejectPathChanges {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_cannot_follow_a_retargeted_local_storage_alias_into_the_source() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let outside = fixture.path().join("outside");
+    let alias = fixture.path().join("alias");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &alias).unwrap();
+    fs::write(source.join("report"), b"ordinary source file").unwrap();
+    let storage = Storage::local(alias.join("repository")).unwrap();
+    let mut switched = false;
+
+    let backup = super::backup_with_progress(BackupRequest::new(storage, &source), |_| {
+        if !switched {
+            fs::remove_file(&alias).unwrap();
+            symlink(&source, &alias).unwrap();
+            switched = true;
+        }
+    })
+    .await;
+    assert!(switched);
+    assert!(!source.join("repository").exists());
+    if backup.is_ok() {
+        assert!(outside.join("repository/.gib-repository").is_file());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_refuses_a_replaced_physical_local_repository_ancestor() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let outside = fixture.path().join("outside");
+    let moved = fixture.path().join("moved");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(source.join("report"), b"ordinary source file").unwrap();
+    let storage = Storage::local(outside.join("repository")).unwrap();
+    let mut switched = false;
+
+    let backup = super::backup_with_progress(BackupRequest::new(storage, &source), |_| {
+        if !switched {
+            fs::rename(&outside, &moved).unwrap();
+            symlink(&source, &outside).unwrap();
+            switched = true;
+        }
+    })
+    .await;
+    assert!(switched);
+    assert!(backup.is_err(), "{backup:?}");
+    assert!(!source.join("repository").exists());
+}
+
 #[tokio::test]
 async fn a_required_write_failure_keeps_the_previous_snapshot_committed() {
     let fixture = tempfile::tempdir().unwrap();

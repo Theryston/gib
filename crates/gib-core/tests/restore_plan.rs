@@ -51,3 +51,53 @@ async fn reviewing_a_restore_pins_the_snapshot_and_rejects_destination_drift() {
         "saved bytes"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restores_each_reviewed_hardlink_name_without_updating_unselected_names() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    let storage = Storage::local(temp.path().join("repository")).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("a"), b"saved first").unwrap();
+    fs::write(source.join("b"), b"old contents").unwrap();
+    fs::set_permissions(source.join("b"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::write(target.join("a"), b"old contents").unwrap();
+    fs::set_permissions(target.join("a"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(target.join("a"), target.join("b")).unwrap();
+    fs::hard_link(target.join("a"), target.join("unselected")).unwrap();
+
+    backup(BackupRequest::new(storage.clone(), &source))
+        .await
+        .unwrap();
+    let plan = plan_restore(RestoreRequest::new(storage, "latest", &target))
+        .await
+        .unwrap();
+    assert_eq!(plan.collisions().len(), 2);
+    let outcome = plan.with_overwrite().execute().await.unwrap();
+    assert!(outcome.failures.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.file_count, 2);
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"saved first");
+    assert_eq!(fs::read(target.join("b")).unwrap(), b"old contents");
+    assert_eq!(
+        fs::metadata(target.join("b")).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read(target.join("unselected")).unwrap(),
+        b"old contents"
+    );
+    assert_eq!(
+        fs::metadata(target.join("unselected"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+}
