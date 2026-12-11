@@ -180,6 +180,7 @@ pub struct RestoreRequest {
     reference: String,
     target: PathBuf,
     only: Option<PathBuf>,
+    overwrite: bool,
 }
 
 impl RestoreRequest {
@@ -190,6 +191,7 @@ impl RestoreRequest {
             reference: reference.into(),
             target: target.into(),
             only: None,
+            overwrite: false,
         }
     }
 
@@ -198,9 +200,15 @@ impl RestoreRequest {
         self.only = Some(path.into());
         self
     }
+
+    /// Authorizes replacing existing regular files that differ from the snapshot.
+    pub fn with_overwrite(mut self) -> Self {
+        self.overwrite = true;
+        self
+    }
 }
 
-/// Files successfully installed from a committed snapshot.
+/// Results from applying a committed snapshot, including any failed entries.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct RestoreOutcome {
@@ -211,6 +219,60 @@ pub struct RestoreOutcome {
     pub file_count: u64,
     pub logical_bytes: u64,
     pub elapsed: Duration,
+    /// Snapshot-relative paths installed or updated.
+    pub restored_paths: Vec<PathBuf>,
+    /// Snapshot-relative paths that already matched their applicable metadata and content.
+    pub unchanged_paths: Vec<PathBuf>,
+    pub failures: Vec<RestoreFailure>,
+    pub warnings: Vec<RestoreWarning>,
+}
+
+/// A failure specific to a selected snapshot entry.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RestoreFailure {
+    pub path: PathBuf,
+    pub error: SnapshotError,
+}
+
+/// A successfully verified restore with destination-specific metadata projection.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RestoreWarning {
+    pub path: PathBuf,
+    pub kind: RestoreWarningKind,
+}
+
+/// Compatibility adjustments required by the destination filesystem.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RestoreWarningKind {
+    ReadonlyProjection,
+    TimestampPrecision { precision_nanos: u32 },
+}
+
+impl RestoreWarningKind {
+    /// A stable machine-readable warning category.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ReadonlyProjection => "restore_readonly_projection",
+            Self::TimestampPrecision { .. } => "restore_timestamp_precision",
+        }
+    }
+}
+
+impl fmt::Display for RestoreWarningKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadonlyProjection => {
+                formatter.write_str("Applied the read-only projection of the recorded mode")
+            }
+            Self::TimestampPrecision { precision_nanos } => write!(
+                formatter,
+                "Applied modification time at destination precision of {precision_nanos} nanoseconds"
+            ),
+        }
+    }
 }
 
 /// An error that prevented backup or restore from completing.
@@ -421,6 +483,7 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
         reference,
         target,
         only,
+        overwrite,
     } = request;
     check_storage(&storage)?;
     let selected = only
@@ -431,16 +494,19 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
     let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
     let tree = format::load_object(&storage, format::TREE, manifest.tree).await?;
     let locator = format::load_object(&storage, format::LOCATOR, manifest.locator).await?;
-    let (file_count, logical_bytes) =
-        target::restore(&storage, &target, tree, &locator, selected).await?;
+    let applied = target::restore(&storage, &target, tree, &locator, selected, overwrite).await?;
     Ok(RestoreOutcome {
         repository_id: repository.id(),
         snapshot_id: manifest.id,
         author: manifest.author,
         message: manifest.message,
-        file_count,
-        logical_bytes,
+        file_count: applied.file_count,
+        logical_bytes: applied.logical_bytes,
         elapsed: start.elapsed(),
+        restored_paths: applied.restored_paths,
+        unchanged_paths: applied.unchanged_paths,
+        failures: applied.failures,
+        warnings: applied.warnings,
     })
 }
 

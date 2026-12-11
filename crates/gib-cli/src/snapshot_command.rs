@@ -74,6 +74,12 @@ pub(crate) fn restore_command() -> Command {
                 .help("Restore destination"),
         )
         .arg(path("only").help("Restore only this literal relative path or subtree"))
+        .arg(
+            Arg::new("overwrite")
+                .long("overwrite")
+                .action(ArgAction::SetTrue)
+                .help("Replace existing files that differ from the snapshot"),
+        )
 }
 
 fn repository_command(name: &'static str) -> Command {
@@ -198,6 +204,9 @@ pub(crate) fn restore(args: &ArgMatches) -> Result<CommandOutput, CommandError> 
     let mut request = RestoreRequest::new(storage, reference, target);
     if let Some(only) = args.get_one::<PathBuf>("only") {
         request = request.only(only);
+    }
+    if args.get_flag("overwrite") {
+        request = request.with_overwrite();
     }
     Ok(CommandOutput::SnapshotRestored(run(gib_core::restore(
         request,

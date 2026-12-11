@@ -329,38 +329,46 @@ fn capture_entry(
                 )
             }
             Kind::Regular => {
-                let kind = if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
-                    if entry_changed(parent, name, path, info)? {
-                        continue;
-                    }
-                    captured.reused_logical_bytes += fingerprint.length;
-                    cached
-                } else {
-                    let Some(bytes) = read_stable_file(
-                        parent,
-                        name,
-                        path,
-                        info,
-                        &mut captured.source_bytes_read,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let content = Digest::of(&bytes);
-                    let chunks = if bytes.is_empty() {
-                        Vec::new()
-                    } else {
-                        if !policy.known_chunk(&content) {
-                            captured.pack.add(content, &bytes);
+                let (kind, metadata) =
+                    if let Some(cached) = policy.cached_entry(path_in_tree, fingerprint) {
+                        let Some(file) = open_listed_file(parent, name, path, info)? else {
+                            continue;
+                        };
+                        let actual = at(path, fs::file_info(&file))?;
+                        if actual != info || entry_changed(parent, name, path, info)? {
+                            continue;
                         }
-                        vec![content]
+                        captured.reused_logical_bytes += fingerprint.length;
+                        (cached, actual.fingerprint)
+                    } else {
+                        let Some((bytes, actual)) = read_stable_file(
+                            parent,
+                            name,
+                            path,
+                            info,
+                            &mut captured.source_bytes_read,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let content = Digest::of(&bytes);
+                        let chunks = if bytes.is_empty() {
+                            Vec::new()
+                        } else {
+                            if !policy.known_chunk(&content) {
+                                captured.pack.add(content, &bytes);
+                            }
+                            vec![content]
+                        };
+                        (
+                            EntryKind::File {
+                                content,
+                                length: actual.length,
+                                chunks,
+                            },
+                            actual,
+                        )
                     };
-                    EntryKind::File {
-                        content,
-                        length: fingerprint.length,
-                        chunks,
-                    }
-                };
                 captured.file_count += 1;
                 captured.logical_bytes += fingerprint.length;
                 if fingerprint.is_trustworthy()
@@ -368,7 +376,7 @@ fn capture_entry(
                 {
                     cache.entries.insert(path_in_tree.clone(), fingerprint);
                 }
-                (kind, fingerprint.file_metadata(name))
+                (kind, metadata.file_metadata(name))
             }
         };
         return Ok(Some((kind, metadata, info)));
@@ -408,23 +416,35 @@ fn unstable(path: &Path) -> SnapshotError {
     SnapshotError::io(path, io::Error::other("Source changed during backup"))
 }
 
+fn open_listed_file(
+    parent: &Directory,
+    name: &OsStr,
+    path: &Path,
+    before: Info,
+) -> Result<Option<std_fs::File>, SnapshotError> {
+    match parent.open_file(name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) => {
+            if entry_changed(parent, name, path, before)? {
+                return Ok(None);
+            }
+            Err(SnapshotError::io(path, error))
+        }
+    }
+}
+
 fn read_stable_file(
     parent: &Directory,
     name: &OsStr,
     path: &Path,
     before: Info,
     bytes_read: &mut u64,
-) -> Result<Option<Vec<u8>>, SnapshotError> {
-    let mut file = match parent.open_file(name) {
-        Ok(file) => file,
-        Err(error) => {
-            if entry_changed(parent, name, path, before)? {
-                return Ok(None);
-            }
-            return Err(SnapshotError::io(path, error));
-        }
+) -> Result<Option<(Vec<u8>, Fingerprint)>, SnapshotError> {
+    let Some(mut file) = open_listed_file(parent, name, path, before)? else {
+        return Ok(None);
     };
-    if at(path, fs::file_info(&file))? != before {
+    let actual = at(path, fs::file_info(&file))?;
+    if actual != before {
         return Ok(None);
     }
     let mut bytes = Vec::new();
@@ -440,5 +460,5 @@ fn read_stable_file(
     if bytes.len() as u64 != before.fingerprint.length {
         return Ok(None);
     }
-    Ok(Some(bytes))
+    Ok(Some((bytes, actual.fingerprint)))
 }

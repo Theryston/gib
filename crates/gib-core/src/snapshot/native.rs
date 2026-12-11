@@ -67,7 +67,6 @@ pub(super) struct Timestamp {
 }
 
 impl Timestamp {
-    #[cfg(not(unix))]
     pub(super) fn from_system(time: SystemTime) -> Option<Self> {
         let (seconds, nanos) = match time.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(duration) => (i128::from(duration.as_secs()), duration.subsec_nanos()),
@@ -104,6 +103,7 @@ impl Timestamp {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Permissions {
     Unix(u16),
+    Legacy(u16),
     Windows { readonly: bool, executable: bool },
 }
 

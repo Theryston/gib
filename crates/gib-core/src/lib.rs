@@ -16,7 +16,8 @@ pub use exclusion::{BackupExclusion, BackupExclusionError};
 pub use project::{BackupOverrides, BackupSelection, ProjectConfig, ProjectConfigError};
 pub use repository::{Repository, RepositoryError, RepositoryId, RepositoryKey};
 pub use snapshot::{
-    BackupOutcome, BackupRequest, BackupWarning, RestoreOutcome, RestoreRequest, SnapshotError,
-    SnapshotId, UnsupportedSourceType, backup, restore,
+    BackupOutcome, BackupRequest, BackupWarning, RestoreFailure, RestoreOutcome, RestoreRequest,
+    RestoreWarning, RestoreWarningKind, SnapshotError, SnapshotId, UnsupportedSourceType, backup,
+    restore,
 };
 pub use storage::Storage;

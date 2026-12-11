@@ -935,3 +935,46 @@ fn restore_skips_escaping_link_chains_and_installs_independent_entries() {
     );
     assert_eq!(fs::read(target.join("report")).unwrap(), b"safe file");
 }
+
+#[cfg(unix)]
+#[test]
+fn repairs_permissions_from_verified_local_bytes_without_changing_hard_link_aliases() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), b"verified local bytes").unwrap();
+    fs::set_permissions(source.join("report"), fs::Permissions::from_mode(0o641)).unwrap();
+    fixture.backup();
+
+    let destination = root.join("restored");
+    success(fixture.restore("latest", &destination).output().unwrap());
+    let report = destination.join("report");
+    let alias = destination.join("alias");
+    fs::set_permissions(&report, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(&report, &alias).unwrap();
+    let original = fs::metadata(&alias).unwrap().ino();
+
+    let repository = root.join("storage/work");
+    let pack = fs::read_dir(&repository)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("pack-"))
+        .unwrap();
+    fs::remove_file(pack.path()).unwrap();
+
+    let repair = fixture
+        .restore("latest", &destination)
+        .arg("--overwrite")
+        .output()
+        .unwrap();
+    let outcome = success(repair);
+    assert_eq!(outcome["restored_paths"], serde_json::json!(["report"]));
+    assert_eq!(fs::read(&report).unwrap(), b"verified local bytes");
+    assert_eq!(fs::metadata(&report).unwrap().mode() & 0o777, 0o641);
+    assert_ne!(fs::metadata(&report).unwrap().ino(), original);
+    assert_eq!(fs::metadata(&alias).unwrap().ino(), original);
+    assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o444);
+}

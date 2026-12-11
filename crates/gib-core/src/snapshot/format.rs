@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -85,11 +86,7 @@ impl RelativePath {
         }
         for name in &self.0 {
             let name = name.to_os()?;
-            let mut components = Path::new(&name).components();
-            if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
-                || components.next().is_some()
-                || name.as_encoded_bytes().contains(&0)
-            {
+            if !native_component(&name) {
                 return Err(SnapshotError::Integrity(format!(
                     "unsafe tree entry component {name:?}"
                 )));
@@ -98,6 +95,54 @@ impl RelativePath {
         }
         Ok(path)
     }
+
+    pub(super) fn diagnostic_path(&self) -> PathBuf {
+        self.0.iter().fold(PathBuf::new(), |mut path, name| {
+            path.push(name.to_os().unwrap_or_else(|_| format!("{name:?}").into()));
+            path
+        })
+    }
+}
+
+pub(super) fn native_component(name: &OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        || components.next().is_some()
+        || name.as_encoded_bytes().contains(&0)
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let bytes = name.as_encoded_bytes();
+        if bytes.iter().any(|&b| b < 32 || b"<>:\"|?*".contains(&b))
+            || bytes.last().is_some_and(|&b| b == b'.' || b == b' ')
+        {
+            return false;
+        }
+        // Device names remain reserved when followed by an extension.
+        let base = name.to_string_lossy();
+        let base = base
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        if matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            base.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Serialize, Deserialize)]
