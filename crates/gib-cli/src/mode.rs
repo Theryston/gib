@@ -199,6 +199,10 @@ impl Mode {
         result: Result<CommandOutput, CommandError>,
     ) -> ExitCode {
         match result {
+            Ok(CommandOutput::SnapshotRestored(outcome)) if !outcome.failures.is_empty() => {
+                self.present_restore_failure(&outcome);
+                ExitCode::FAILURE
+            }
             Ok(output) => {
                 self.present_output(output);
                 ExitCode::SUCCESS
@@ -243,6 +247,11 @@ impl Mode {
         if let CommandOutput::SnapshotCommitted(outcome) = &output {
             for warning in &outcome.warnings {
                 self.present_backup_warning(warning);
+            }
+        }
+        if let CommandOutput::SnapshotRestored(outcome) = &output {
+            for warning in &outcome.warnings {
+                self.present_restore_warning(warning);
             }
         }
         let mut stdout = io::stdout().lock();
@@ -296,6 +305,8 @@ impl Mode {
                 "output",
                 json!({
                     "status": "restored",
+                    "restored_paths": display_paths(&outcome.restored_paths),
+                    "unchanged_paths": display_paths(&outcome.unchanged_paths),
                     "author": outcome.author,
                     "message": outcome.message,
                     "repository_id": outcome.repository_id,
@@ -379,6 +390,86 @@ impl Mode {
         }
     }
 
+    fn present_restore_failure(self, outcome: &gib_core::RestoreOutcome) {
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                for failure in &outcome.failures {
+                    let _ = writeln!(
+                        stderr,
+                        "error: {}: {}",
+                        failure.path.display(),
+                        failure.error
+                    );
+                }
+                for warning in &outcome.warnings {
+                    let _ = writeln!(
+                        stderr,
+                        "warning: {}: {}",
+                        warning.path.display(),
+                        warning.kind
+                    );
+                }
+                for path in &outcome.restored_paths {
+                    let _ = writeln!(stderr, "Restored {}", path.display());
+                }
+            }
+            Self::Json => {
+                let first = &outcome.failures[0];
+                let (code, message) = if outcome.failures.len() == 1 {
+                    (first.error.code(), first.error.to_string())
+                } else {
+                    (
+                        "restore_entries_failed",
+                        format!("{} restore entries failed", outcome.failures.len()),
+                    )
+                };
+                let failures: Vec<_> = outcome
+                    .failures
+                    .iter()
+                    .map(|failure| {
+                        json!({
+                            "path": failure.path.to_string_lossy(),
+                            "code": failure.error.code(),
+                            "message": failure.error.to_string(),
+                        })
+                    })
+                    .collect();
+                let warnings: Vec<_> = outcome.warnings.iter().map(restore_warning_json).collect();
+                write_json(
+                    stderr,
+                    "error",
+                    json!({
+                        "code": code,
+                        "message": message,
+                        "status": "restore_failed",
+                        "repository_id": outcome.repository_id,
+                        "snapshot_id": outcome.snapshot_id,
+                        "restored_paths": display_paths(&outcome.restored_paths),
+                        "unchanged_paths": display_paths(&outcome.unchanged_paths),
+                        "failures": failures,
+                        "warnings": warnings,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn present_restore_warning(self, warning: &gib_core::RestoreWarning) {
+        let mut stderr = io::stderr().lock();
+        match self {
+            Self::Interactive => {
+                let _ = writeln!(
+                    stderr,
+                    "warning: {}: {}",
+                    warning.path.display(),
+                    warning.kind
+                );
+            }
+            Self::Json => write_json(stderr, "warning", restore_warning_json(warning)),
+        }
+    }
+
     pub(crate) fn present_replacement_warning(self, name: &str) {
         let mut stderr = io::stderr().lock();
         let message = format!("Replacing storage registration '{name}'");
@@ -429,6 +520,22 @@ impl Mode {
             Self::Json => write_json(stdout, kind, json!({ "text": text })),
         }
     }
+}
+
+fn display_paths(paths: &[std::path::PathBuf]) -> Vec<std::borrow::Cow<'_, str>> {
+    paths.iter().map(|path| path.to_string_lossy()).collect()
+}
+
+fn restore_warning_json(warning: &gib_core::RestoreWarning) -> Value {
+    let mut data = json!({
+        "code": warning.kind.code(),
+        "message": warning.kind.to_string(),
+        "path": warning.path.to_string_lossy(),
+    });
+    if let gib_core::RestoreWarningKind::TimestampPrecision { precision_nanos } = warning.kind {
+        data["precision_nanos"] = json!(precision_nanos);
+    }
+    data
 }
 
 fn missing_argument(command: &str, argument: &str) -> CommandError {

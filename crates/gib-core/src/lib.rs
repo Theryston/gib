@@ -18,8 +18,9 @@ pub use repository::{Repository, RepositoryError, RepositoryId, RepositoryKey};
 pub use snapshot::{
     BackupOperationId, BackupOutcome, BackupPhase, BackupProgress, BackupRequest, BackupSize,
     BackupTuning, BackupTuningError, BackupTuningOverrides, BackupWarning, DirectoryEntry,
-    HistoricalCatalog, PathEntryType, PathRevision, RestoreOutcome, RestoreReference,
-    RestoreRequest, SnapshotDirectory, SnapshotError, SnapshotId, UnsupportedSourceType, backup,
-    backup_with_progress, list_directory, restore,
+    HistoricalCatalog, PathEntryType, PathRevision, RestoreFailure, RestoreOutcome,
+    RestoreReference, RestoreRequest, RestoreWarning, RestoreWarningKind, SnapshotDirectory,
+    SnapshotError, SnapshotId, UnsupportedSourceType, backup, backup_with_progress, list_directory,
+    restore,
 };
 pub use storage::Storage;
