@@ -9,12 +9,22 @@ use sha2::{Digest as _, Sha256};
 use super::format::{self, Codec, Digest, Locator, Record};
 use super::locator::{self, Reader};
 use super::tuning::{BackupTuning, Limits};
-use super::{SnapshotError, at};
+use super::{BackupCancellation, BackupOperationId, SnapshotError, at};
 use crate::Storage;
-use crate::storage::{CreateOutcome, TRANSFER_BUFFER, TRANSFER_RESERVATION};
+use crate::storage::{CreateOutcome, PackCache, TRANSFER_BUFFER, TRANSFER_RESERVATION};
 
 const MAGIC: &[u8] = b"GIBPACK\x01";
 const PACK_TARGET: u64 = 8 * 1024 * 1024;
+const MAX_RECORD_LENGTH: u64 = (BackupTuning::MAX_CHUNK_TARGET * 2) as u64;
+// The writer keeps regular packs below the target. One large record can occupy its own pack.
+pub(super) const MAX_PACK_LENGTH: u64 = {
+    let single_record_pack = MAX_RECORD_LENGTH + MAGIC.len() as u64;
+    if PACK_TARGET > single_record_pack {
+        PACK_TARGET
+    } else {
+        single_record_pack
+    }
+};
 const SCRATCH: &str = "Backup scratch file";
 
 pub(super) struct PackBuilder {
@@ -172,12 +182,24 @@ impl PackBuilder {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn seal(
         self,
         storage: &Storage,
         index: &Reader<'_>,
+        staged: &Locator,
+        repair: bool,
+        cancellation: &BackupCancellation,
+        operation_id: BackupOperationId,
+        work: &mut super::pending::Work<'_>,
         report_upload: impl FnMut(u64),
     ) -> Result<(Locator, TransferStats), SnapshotError> {
+        cancellation.check(Some(operation_id))?;
+        let mut salt = [0; 16];
+        if repair {
+            getrandom::fill(&mut salt)
+                .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
+        }
         let stats = TransferStats {
             peak_reserved_bytes: self.peak_reserved_bytes,
             ..TransferStats::default()
@@ -194,15 +216,23 @@ impl PackBuilder {
             entries: Locator::new(),
             stats,
             report_upload,
+            work,
+            cancellation,
+            operation_id,
+            salt: repair.then_some(salt),
         };
         let mut candidates = self.ranges.into_iter().peekable();
         let mut jobs = Vec::with_capacity(self.limits.workers);
         while let Some(&(digest, _)) = candidates.peek() {
+            output.cancellation.check(Some(operation_id))?;
             let group = locator::partition(digest);
             let existing = index.load(group).await?;
             while let Some((digest, range)) =
                 candidates.next_if(|(digest, _)| locator::partition(*digest) == group)
             {
+                if staged.contains_key(&digest) {
+                    continue;
+                }
                 if let Some(record) = existing.get(&digest) {
                     if !valid_reference(record) {
                         return Err(SnapshotError::Integrity(format!(
@@ -225,7 +255,7 @@ impl PackBuilder {
     }
 }
 
-struct Assembler<'a, F> {
+struct Assembler<'a, 'work, 'storage, F> {
     storage: &'a Storage,
     scratch: Arc<Mutex<File>>,
     limits: Limits,
@@ -233,10 +263,15 @@ struct Assembler<'a, F> {
     entries: Locator,
     stats: TransferStats,
     report_upload: F,
+    work: &'work mut super::pending::Work<'storage>,
+    cancellation: &'a BackupCancellation,
+    operation_id: BackupOperationId,
+    salt: Option<[u8; 16]>,
 }
 
-impl<F: FnMut(u64)> Assembler<'_, F> {
+impl<F: FnMut(u64)> Assembler<'_, '_, '_, F> {
     async fn transform(&mut self, jobs: &mut Vec<(Digest, RawRange)>) -> Result<(), SnapshotError> {
+        self.cancellation.check(Some(self.operation_id))?;
         self.stats.peak_reserved_bytes = self
             .stats
             .peak_reserved_bytes
@@ -280,7 +315,7 @@ impl<F: FnMut(u64)> Assembler<'_, F> {
                 ready.extend(self.current.take());
             }
             if self.current.is_none() {
-                self.current = Some(OpenPack::new()?);
+                self.current = Some(OpenPack::new(self.salt.as_ref())?);
             }
             self.current
                 .as_mut()
@@ -315,8 +350,10 @@ impl<F: FnMut(u64)> Assembler<'_, F> {
                 format::verify_file(self.storage, &key, digest, pack.length).await?;
             }
         }
-        self.entries.extend(pack.ranges.into_iter().map(
-            |(chunk, offset, length, codec, decoded_length)| {
+        let records: Locator = pack
+            .ranges
+            .into_iter()
+            .map(|(chunk, offset, length, codec, decoded_length)| {
                 (
                     chunk,
                     Record {
@@ -327,9 +364,18 @@ impl<F: FnMut(u64)> Assembler<'_, F> {
                         decoded_length,
                     },
                 )
-            },
-        ));
-        Ok(())
+            })
+            .collect();
+        self.work
+            .save_pack(
+                digest,
+                pack.length,
+                &records,
+                &mut self.stats.uploaded_bytes,
+            )
+            .await?;
+        self.entries.extend(records);
+        self.cancellation.check(Some(self.operation_id))
     }
 }
 
@@ -341,15 +387,23 @@ struct OpenPack {
 }
 
 impl OpenPack {
-    fn new() -> Result<Self, SnapshotError> {
+    fn new(salt: Option<&[u8; 16]>) -> Result<Self, SnapshotError> {
         let mut file = at(Path::new(SCRATCH), tempfile::tempfile())?;
         at(Path::new(SCRATCH), file.write_all(MAGIC))?;
         let mut hash = Sha256::new();
         hash.update(MAGIC);
+        let mut length = MAGIC.len() as u64;
+        if let Some(salt) = salt {
+            // A repaired staged pack must have a new immutable object key
+            // even if it contains exactly the same sequence of records.
+            at(Path::new(SCRATCH), file.write_all(salt))?;
+            hash.update(salt);
+            length += salt.len() as u64;
+        }
         Ok(Self {
             file,
             hash,
-            length: MAGIC.len() as u64,
+            length,
             ranges: Vec::new(),
         })
     }
@@ -382,8 +436,11 @@ impl OpenPack {
 pub(super) fn valid_reference(record: &Record) -> bool {
     record.offset >= MAGIC.len() as u64
         && record.length > 0
-        && usize::try_from(record.length).is_ok()
-        && record.offset.checked_add(record.length).is_some()
+        && record.length <= MAX_RECORD_LENGTH
+        && record
+            .offset
+            .checked_add(record.length)
+            .is_some_and(|end| end <= MAX_PACK_LENGTH)
         && match record.codec {
             Codec::Raw => record.decoded_length.is_none(),
             Codec::Zstandard => record.decoded_length.is_some_and(|length| {
@@ -396,6 +453,7 @@ pub(super) async fn read_record(
     storage: &Storage,
     record: Record,
     digest: Digest,
+    cache: &mut PackCache,
 ) -> Result<Vec<u8>, SnapshotError> {
     if !valid_reference(&record) {
         return Err(SnapshotError::Integrity(format!(
@@ -406,7 +464,7 @@ pub(super) async fn read_record(
     let length = record.length as usize;
     let bytes = storage
         .backend
-        .read_range(&key, record.offset, length)
+        .read_pack_range(&key, record.pack.as_bytes(), record.offset, length, cache)
         .await
         .map_err(|error| format::storage_error(storage, &key, error))?;
     if bytes.len() != length {

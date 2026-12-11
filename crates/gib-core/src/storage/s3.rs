@@ -9,12 +9,12 @@ use aws_sigv4::http_request::{
 };
 use aws_sigv4::sign::v4;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, IF_NONE_MATCH, RANGE};
+use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use super::http::read_prefix;
+use super::http::{matches_content_range, read_prefix};
 use super::{
     CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
     ValidatedStorage,
@@ -560,6 +560,90 @@ impl StorageBackend for S3Storage {
             .await
     }
 
+    async fn list_keys(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let repository = format!("{}/", self.child);
+        let prefix = format!("{repository}{prefix}");
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut url = self.client.bucket_url.clone();
+            {
+                let mut query = url.query_pairs_mut();
+                query
+                    .append_pair("encoding-type", "url")
+                    .append_pair("list-type", "2")
+                    .append_pair("max-keys", "100")
+                    .append_pair("prefix", &prefix);
+                if let Some(token) = &continuation {
+                    query.append_pair("continuation-token", token);
+                }
+            }
+            let response = self.client.send(Method::GET, url, &[], &[]).await?;
+            if response.status() != StatusCode::OK {
+                return Err(status_error(response.status()));
+            }
+            let body = read_prefix(response, LIST_BODY_LIMIT + 1, transport_error).await?;
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid S3 object list");
+            let xml = (body.len() <= LIST_BODY_LIMIT)
+                .then(|| std::str::from_utf8(&body).ok())
+                .flatten()
+                .and_then(|text| roxmltree::Document::parse(text).ok())
+                .ok_or_else(invalid)?;
+            let root = xml.root_element();
+            if root.tag_name().name() != "ListBucketResult"
+                || !matches!(root.tag_name().namespace(), None | Some(S3_XML))
+            {
+                return Err(invalid());
+            }
+            for item in root.children().filter(|node| node.has_tag_name("Contents")) {
+                let key = item
+                    .children()
+                    .find(|node| node.has_tag_name("Key"))
+                    .and_then(|node| node.text())
+                    .ok_or_else(invalid)?;
+                let key = percent_decode_str(key)
+                    .decode_utf8()
+                    .map_err(|_| invalid())?;
+                if !key.starts_with(&prefix) {
+                    return Err(invalid());
+                }
+                keys.push(
+                    key.strip_prefix(&repository)
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                );
+            }
+            let field = |name| {
+                root.children()
+                    .find(|node| node.has_tag_name(name))
+                    .and_then(|node| node.text())
+            };
+            match field("IsTruncated") {
+                Some("false") => return Ok(keys),
+                Some("true") => {
+                    let token = field("NextContinuationToken").ok_or_else(invalid)?;
+                    if continuation.as_deref() == Some(token) {
+                        return Err(invalid());
+                    }
+                    continuation = Some(String::from(token));
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }
+
+    async fn remove_object(&self, key: &str) -> io::Result<()> {
+        let response = self
+            .client
+            .send(Method::DELETE, self.object_url(key), &[], &[])
+            .await?;
+        match response.status() {
+            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            status if status.is_success() => Ok(()),
+            status => Err(status_error(status)),
+        }
+    }
+
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
         self.client
             .read_object_prefix(self.object_url(key), limit)
@@ -583,38 +667,6 @@ impl StorageBackend for S3Storage {
             .put_file_if_absent(&self.object_url(key), file, length, checksum)
             .await
     }
-}
-
-fn matches_content_range(headers: &HeaderMap, first: u64, last: u64) -> bool {
-    let mut values = headers.get_all(CONTENT_RANGE).iter();
-    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
-    }
-    let Some((unit, range)) = value.split_once(' ') else {
-        return false;
-    };
-    let Some((bounds, complete_length)) = range.split_once('/') else {
-        return false;
-    };
-    let Some((start, end)) = bounds.split_once('-') else {
-        return false;
-    };
-    unit.eq_ignore_ascii_case("bytes")
-        && range_number(start) == Some(first)
-        && range_number(end) == Some(last)
-        && (complete_length == "*"
-            || range_number(complete_length).is_some_and(|length| length > last))
-}
-
-fn range_number(number: &str) -> Option<u64> {
-    number
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| number.parse().ok())
-        .flatten()
 }
 
 fn invalid_bucket_response() -> io::Error {

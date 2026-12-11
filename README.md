@@ -24,6 +24,10 @@ For `type = "local"`, use an absolute `path`. For `type = "s3"`, provide `region
 
 S3 backup verifies conditional object creation and byte-range reads using disposable objects under `.gib-probes/` before writing the repository. Give backup credentials read and write access to that prefix. Gib attempts to delete each probe after the check. A bucket policy can grant deletion only for this prefix, or a lifecycle rule can expire leftover probes.
 
+WebDAV backup supports rclone v1.76.1 running as a single WebDAV server over a local filesystem with VFS caching off. Keep staging and repositories on the same filesystem and preserve the provider's `Server` header and WebDAV requests through any proxy. Gib checks atomic publication with disposable staged objects before writing repository data. The credentials need to create collections, read, upload, move, and delete staged objects under `.gib-staging/` within the registered collection. Abruptly interrupted uploads can leave unreferenced staging objects.
+
+WebDAV restore verifies ranged responses and can fall back to streaming whole packs into the system temporary directory. A restore downloads each fallback pack at most once, then verifies the requested records before installing files.
+
 ## Development
 
 Use stable Rust with Cargo and run from the workspace root.
@@ -37,6 +41,12 @@ The S3 CLI integration suite includes an opt-in test against a real provider. St
 
 ```sh
 cargo test -p gib-cli --test s3_registration backs_up_and_reopens_snapshots_on_a_real_s3_endpoint -- --ignored
+```
+
+The WebDAV CLI integration suite can start a pinned rclone server on loopback, make two backups and restore from both after restarting the server. Set `GIB_TEST_RCLONE_BIN` to the path to rclone v1.76.1.
+
+```sh
+cargo test -p gib-cli --test webdav_registration backs_up_and_restores_retained_webdav_snapshots_after_provider_restart -- --ignored
 ```
 
 Repository initialization belongs to the core. The backup flow will call `Repository::init` with the selected destination storage to open or create a repository. The metadata format is versioned independently of the Cargo packages.

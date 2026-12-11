@@ -5,14 +5,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::format::Tree;
 use super::native::{EntryMetadata, Permissions, Timestamp};
+use super::{BackupCancellation, pending, publication, source};
 use super::{BackupOperationId, BackupPhase, BackupProgress, BackupTuning, Progress, Provenance};
 use super::{RestoreRequest, restore};
-use super::{publication, source};
 use crate::{Repository, Storage};
 
 async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl FnOnce(&mut Tree)) {
     let root = source::resolve_root(storage, source_path).unwrap();
     let repository = Repository::init(storage.clone()).await.unwrap();
+    let operation = BackupOperationId(uuid::Uuid::nil());
+    let cancellation = BackupCancellation::default();
     let mut captured = source::capture(
         &root,
         source::ScanOptions {
@@ -23,11 +25,13 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             repository_id: repository.id(),
             predecessor: None,
             limits: BackupTuning::default().limits().unwrap(),
+            cancellation: &cancellation,
+            operation_id: operation,
+            pending_files: Default::default(),
         },
     )
     .unwrap();
     configure(&mut captured.tree);
-    let operation = BackupOperationId(uuid::Uuid::nil());
     let mut progress = Progress {
         report: |_| {},
         emitted: Instant::now(),
@@ -51,6 +55,10 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             message: None,
         },
         &mut progress,
+        &mut pending::Work::new(storage, operation),
+        Default::default(),
+        Default::default(),
+        &cancellation,
     )
     .await
     .unwrap();

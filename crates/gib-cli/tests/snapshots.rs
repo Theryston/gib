@@ -1140,6 +1140,140 @@ fn excludes_its_exact_temporary_file_when_the_source_contains_temp_storage() {
     assert_eq!(fs::read_dir(target.join("scratch")).unwrap().count(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn continues_an_interrupted_cli_backup_with_current_source() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("notes"), b"previous").unwrap();
+    let first = fixture.backup();
+    let first_id = first["snapshot_id"].as_str().unwrap();
+
+    let pending = || {
+        fixture
+            .command()
+            .args(["backup", "pending", "--storage", "local", "--key", "work"])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(pending())["entries"], serde_json::json!([]));
+
+    // Leave enough work to signal the process after it emits Scanning.
+    let changing_file = source.join("changing");
+    fs::File::create(&changing_file)
+        .unwrap()
+        .set_len(256 * 1024 * 1024)
+        .unwrap();
+    let mut child = fixture
+        .command()
+        .args([
+            "backup",
+            "--storage",
+            "local",
+            "--key",
+            "work",
+            "--root-path",
+            "source",
+            "--compress",
+            "0",
+            "--ignore",
+            "ignored",
+            "--message",
+            "from first invocation",
+            "--progress",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut operation = None;
+    for line in output.lines() {
+        let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let data = &row["data"];
+        if data["phase"] == "scanning" {
+            operation = Some(data["operation_id"].as_str().unwrap().to_owned());
+            break;
+        }
+    }
+    let operation = operation.expect("interrupted backup emitted progress");
+    assert_eq!(success(pending())["entries"][0]["status"], "active");
+    kill_process(
+        Pid::from_raw(child.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+    let interrupted = child.wait_with_output().unwrap();
+    assert_eq!(interrupted.status.code(), Some(130), "{interrupted:?}");
+    let error: Value = serde_json::from_slice(&interrupted.stderr).unwrap();
+    assert_eq!(error["data"]["operation_id"], operation.as_str());
+    let healthy = success(pending());
+    assert_eq!(healthy["entries"][0]["operation_id"], operation.as_str());
+    assert_eq!(healthy["entries"][0]["status"], "resumable");
+
+    let broken = fixture
+        .root()
+        .join("storage/work/pending/00000000-0000-0000-0000-000000000000");
+    fs::write(&broken, b"corrupt checkpoint").unwrap();
+    let partial = pending();
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    let listing: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    let entries = listing["data"]["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| entry["status"] == "invalid"));
+    assert!(entries.iter().any(|entry| entry["status"] == "resumable"));
+    fs::remove_file(&broken).unwrap();
+
+    fs::remove_file(changing_file).unwrap();
+    fs::write(source.join("notes"), b"current").unwrap();
+    fs::write(source.join("ignored"), b"still excluded").unwrap();
+    fs::write(fixture.root().join("gib.toml"),
+        "[backup]\ncompress = 20\nchunk_size = \"32 KiB\"\nconcurrency = 1\nmemory_budget = \"8 MiB\"\nmessage = \"different default\"\n"
+    ).unwrap();
+    let resume = || {
+        let mut command = fixture.command();
+        command.args([
+            "backup",
+            "--storage",
+            "local",
+            "--key",
+            "work",
+            "--continue",
+            &operation[..12],
+        ]);
+        command
+    };
+    let conflict = resume().args(["--compress", "2"]).output().unwrap();
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+
+    let previous = fixture.root().join("previous");
+    let restored = success(fixture.restore("latest", &previous).output().unwrap());
+    assert_eq!(restored["snapshot_id"], first_id);
+    assert_eq!(fs::read(previous.join("notes")).unwrap(), b"previous");
+
+    let result = success(
+        resume()
+            .args(["--memory-budget", "12 MiB"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(result["operation_id"], operation.as_str());
+    assert_ne!(result["snapshot_id"], operation.as_str());
+    assert_eq!(success(pending())["entries"], serde_json::json!([]));
+    let target = fixture.root().join("continued");
+    let restored = success(fixture.restore("latest", &target).output().unwrap());
+    assert_eq!(restored["snapshot_id"], result["snapshot_id"]);
+    assert_eq!(restored["message"], "from first invocation");
+    assert_eq!(fs::read(target.join("notes")).unwrap(), b"current");
+    assert!(!target.join("changing").exists());
+    assert!(!target.join("ignored").exists());
+}
+
 #[test]
 fn preserves_an_existing_readonly_file_when_its_replacement_cannot_be_verified() {
     let fixture = Fixture::new();

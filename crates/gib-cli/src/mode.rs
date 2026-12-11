@@ -8,7 +8,7 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
-use gib_core::{BackupPhase, BackupProgress};
+use gib_core::{BackupPhase, BackupProgress, PendingBackupStatus, SnapshotError};
 use inquire::validator::Validation;
 use inquire::{InquireError, Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Value, json};
@@ -204,14 +204,29 @@ impl Mode {
                 ExitCode::FAILURE
             }
             Ok(output) => {
+                let partial = matches!(&output, CommandOutput::PendingBackups(backups) if backups.is_partial());
                 self.present_output(output);
-                ExitCode::SUCCESS
+                if partial {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
             }
             Err(error) => {
                 let message = error.to_string();
                 let mut data = json!({ "code": error.code(), "message": message });
                 if let CommandError::ProjectConfig(diagnostic) = &error {
                     diagnostic.add_location(data.as_object_mut().expect("error data is an object"));
+                }
+                if let CommandError::Snapshot(
+                    SnapshotError::BackupCanceled {
+                        operation_id: Some(id),
+                    }
+                    | SnapshotError::PublicationConflict { operation_id: id }
+                    | SnapshotError::BackupBusy(id),
+                ) = &error
+                {
+                    data["operation_id"] = json!(id);
                 }
                 self.present_error_data(data, &message);
                 error.exit_code()
@@ -248,6 +263,21 @@ impl Mode {
             for warning in &outcome.warnings {
                 self.present_backup_warning(warning);
             }
+            for message in &outcome.cleanup_warnings {
+                let mut stderr = io::stderr().lock();
+                match self {
+                    Self::Interactive => {
+                        let _ = writeln!(stderr, "warning: {message}");
+                    }
+                    Self::Json => write_json(
+                        stderr,
+                        "warning",
+                        json!({
+                            "code": "pending_cleanup_failed", "message": message,
+                        }),
+                    ),
+                }
+            }
         }
         if let CommandOutput::SnapshotRestored(outcome) = &output {
             for warning in &outcome.warnings {
@@ -269,6 +299,45 @@ impl Mode {
                     outcome.uploaded_bytes,
                     outcome.elapsed.as_millis(),
                     outcome.operation_id
+                );
+            }
+            (Self::Interactive, CommandOutput::PendingBackups(backups)) => {
+                if backups.entries.is_empty() {
+                    let _ = writeln!(stdout, "No pending backups");
+                }
+                for entry in backups.entries {
+                    let id = entry
+                        .operation_id
+                        .map_or_else(|| "unknown operation".into(), |id| id.to_string());
+                    let status = match entry.status {
+                        PendingBackupStatus::Active => "active",
+                        PendingBackupStatus::Resumable => "resumable",
+                        PendingBackupStatus::Invalid => "invalid",
+                    };
+                    let detail = entry
+                        .error
+                        .or_else(|| entry.source.map(|path| path.display().to_string()));
+                    let _ = writeln!(
+                        stdout,
+                        "{id} {status} {}",
+                        detail.as_deref().unwrap_or_default()
+                    );
+                }
+            }
+            (Self::Json, CommandOutput::PendingBackups(backups)) => {
+                // Keep non-Unicode paths displayable in the machine-readable output too.
+                write_json(
+                    stdout,
+                    "output",
+                    json!({
+                        "partial": backups.is_partial(),
+                        "entries": backups.entries.iter().map(|entry| json!({
+                            "operation_id": entry.operation_id,
+                            "status": entry.status,
+                            "source": entry.source.as_ref().map(|path| path.to_string_lossy()),
+                            "error": entry.error,
+                        })).collect::<Vec<_>>()
+                    }),
                 );
             }
             (Self::Interactive, CommandOutput::SnapshotRestored(outcome)) => {

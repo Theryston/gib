@@ -70,9 +70,61 @@ pub(crate) enum CreateOutcome {
 pub(crate) const TRANSFER_BUFFER: usize = 32 * 1024;
 pub(crate) const TRANSFER_RESERVATION: usize = 4 * TRANSFER_BUFFER;
 
+pub(crate) enum OperationLock {
+    Acquired(Option<std::fs::File>),
+    Busy,
+}
+
+/// Plan-scoped storage for verified packs when whole objects must be downloaded.
+pub(crate) struct PackCache {
+    #[cfg(feature = "webdav")]
+    failures: std::collections::BTreeMap<[u8; 32], (io::ErrorKind, String)>,
+    #[cfg(feature = "webdav")]
+    directory: Option<tempfile::TempDir>,
+    #[cfg(feature = "webdav")]
+    max_pack_length: u64,
+}
+
+impl PackCache {
+    pub(crate) fn new(_max_pack_length: u64) -> Self {
+        Self {
+            #[cfg(feature = "webdav")]
+            failures: std::collections::BTreeMap::new(),
+            #[cfg(feature = "webdav")]
+            directory: None,
+            #[cfg(feature = "webdav")]
+            max_pack_length: _max_pack_length,
+        }
+    }
+}
+
 /// Operations against object keys relative to the configured location.
 #[async_trait]
 pub(crate) trait StorageBackend: Send + Sync {
+    /// Lists object keys under a repository-relative prefix.
+    async fn list_keys(&self, _prefix: &str) -> io::Result<Vec<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Object listing is unavailable",
+        ))
+    }
+
+    /// Removes a repository object after its operation has committed.
+    async fn remove_object(&self, _key: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// A guard held while a Local operation is running. Remote implementations
+    /// can supply a backend-specific ownership mechanism.
+    async fn try_lock_operation(&self, _id: &str) -> io::Result<OperationLock> {
+        Ok(OperationLock::Acquired(None))
+    }
+
+    /// Inspects ownership without changing repository state.
+    async fn operation_is_active(&self, _id: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Returns a label suitable for user-facing errors and diagnostics.
     fn location(&self) -> &str;
 
@@ -100,6 +152,18 @@ pub(crate) trait StorageBackend: Send + Sync {
             io::ErrorKind::Unsupported,
             "Pack ranges are unavailable",
         ))
+    }
+
+    /// Reads a pack range using the restore plan's scratch space if required.
+    async fn read_pack_range(
+        &self,
+        key: &str,
+        _checksum: &[u8; 32],
+        offset: u64,
+        length: usize,
+        _cache: &mut PackCache,
+    ) -> io::Result<Vec<u8>> {
+        self.read_range(key, offset, length).await
     }
 
     /// Returns up to `limit` bytes from the beginning of an object, or `None`

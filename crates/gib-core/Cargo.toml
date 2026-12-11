@@ -9,7 +9,7 @@ description = "The Rust library for Gib repositories"
 
 [features]
 s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:reqwest", "dep:roxmltree", "dep:tokio-util", "reqwest/stream", "tokio/fs", "tokio/io-util", "tokio/macros"]
-webdav = ["dep:percent-encoding", "dep:reqwest", "dep:roxmltree"]
+webdav = ["dep:percent-encoding", "dep:reqwest", "dep:roxmltree", "dep:tokio-util", "reqwest/stream", "tokio/fs", "tokio/io-util", "tokio/time"]
 
 [dependencies]
 async-trait = "0.1"

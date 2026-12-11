@@ -16,11 +16,13 @@ pub use exclusion::{BackupExclusion, BackupExclusionError};
 pub use project::{BackupOverrides, BackupSelection, ProjectConfig, ProjectConfigError};
 pub use repository::{Repository, RepositoryError, RepositoryId, RepositoryKey};
 pub use snapshot::{
-    BackupOperationId, BackupOutcome, BackupPhase, BackupProgress, BackupRequest, BackupSize,
-    BackupTuning, BackupTuningError, BackupTuningOverrides, BackupWarning, CatalogCoverage,
-    CatalogPage, DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreFailure,
-    RestoreOutcome, RestoreReference, RestoreRequest, RestoreWarning, RestoreWarningKind,
-    SnapshotDirectory, SnapshotDirectoryPage, SnapshotError, SnapshotId, UnsupportedSourceType,
-    backup, backup_with_progress, list_directory, list_directory_page, restore,
+    BackupCancellation, BackupOperationId, BackupOutcome, BackupPhase, BackupProgress,
+    BackupRequest, BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides,
+    BackupWarning, CatalogCoverage, CatalogPage, ContinueBackupRequest, DirectoryEntry,
+    HistoricalCatalog, PathEntryType, PathRevision, PendingBackupEntry, PendingBackupStatus,
+    PendingBackups, RestoreFailure, RestoreOutcome, RestoreReference, RestoreRequest,
+    RestoreWarning, RestoreWarningKind, SnapshotDirectory, SnapshotDirectoryPage, SnapshotError,
+    SnapshotId, UnsupportedSourceType, backup, backup_with_progress, continue_backup,
+    continue_backup_with_progress, list_directory, list_directory_page, pending_backups, restore,
 };
 pub use storage::Storage;
