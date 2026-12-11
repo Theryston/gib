@@ -41,6 +41,18 @@ impl StorageBackend for RejectPathChanges {
         }
         self.0.backend.create_if_absent(key, bytes).await
     }
+    async fn create_file_if_absent(
+        &self,
+        key: &str,
+        file: &fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        self.0
+            .backend
+            .create_file_if_absent(key, file, length, checksum)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -106,13 +118,25 @@ async fn a_warm_scan_publishes_without_writing_data_packs_or_the_same_tree() {
             self.0.backend.read_prefix(key, limit).await
         }
         async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
-            if key.starts_with("pack-") {
-                self.1.packs.fetch_add(1, Ordering::Relaxed);
-            }
             if key.starts_with("tree-") {
                 self.1.trees.fetch_add(1, Ordering::Relaxed);
             }
             self.0.backend.create_if_absent(key, bytes).await
+        }
+        async fn create_file_if_absent(
+            &self,
+            key: &str,
+            file: &fs::File,
+            length: u64,
+            checksum: &str,
+        ) -> io::Result<CreateOutcome> {
+            if key.starts_with("pack-") {
+                self.1.packs.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0
+                .backend
+                .create_file_if_absent(key, file, length, checksum)
+                .await
         }
     }
 
@@ -203,4 +227,178 @@ async fn a_persistently_unstable_source_does_not_publish() {
         fs::read(target.join("report")).unwrap(),
         b"committed before failure"
     );
+}
+
+mod pipeline {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::BackupTuning;
+
+    #[derive(Default)]
+    struct Traffic {
+        largest_pack: AtomicU64,
+        packs: AtomicUsize,
+        partition_reads: AtomicUsize,
+        partition_writes: AtomicUsize,
+    }
+
+    struct MeasuredStorage {
+        local: Storage,
+        traffic: Arc<Traffic>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl StorageBackend for MeasuredStorage {
+        fn location(&self) -> &str {
+            self.local.location()
+        }
+
+        fn local_root(&self) -> Option<&Path> {
+            self.local.backend.local_root()
+        }
+
+        fn supports_snapshot_publication(&self) -> bool {
+            true
+        }
+
+        async fn verify_snapshot_publication(&self) -> io::Result<()> {
+            self.local.backend.verify_snapshot_publication().await
+        }
+
+        async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+            if key.starts_with("locator-partition-") {
+                self.traffic.partition_reads.fetch_add(1, Relaxed);
+            }
+            self.local.backend.read_prefix(key, limit).await
+        }
+
+        async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
+            if key.starts_with("locator-partition-") {
+                self.traffic.partition_writes.fetch_add(1, Relaxed);
+            }
+            self.local.backend.create_if_absent(key, bytes).await
+        }
+
+        async fn create_file_if_absent(
+            &self,
+            key: &str,
+            file: &fs::File,
+            length: u64,
+            checksum: &str,
+        ) -> io::Result<CreateOutcome> {
+            if key.starts_with("pack-") {
+                self.traffic.packs.fetch_add(1, Relaxed);
+                self.traffic.largest_pack.fetch_max(length, Relaxed);
+                let delay = self.delay;
+                tokio::task::spawn_blocking(move || std::thread::sleep(delay))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            self.local
+                .backend
+                .create_file_if_absent(key, file, length, checksum)
+                .await
+        }
+    }
+
+    fn content(length: usize) -> Vec<u8> {
+        let mut seed = 0x3fu64;
+        (0..length)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn backs_up_and_restores_larger_packs_under_a_smaller_buffer_budget() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let data = content(2 * 1024 * 1024);
+        fs::write(source.join("data"), &data).unwrap();
+
+        for (index, (memory_budget, expected_workers)) in [(768 * 1024, 1), (4 * 1024 * 1024, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let local = Storage::local(temporary.path().join(format!("backup-{index}"))).unwrap();
+            let traffic = Arc::new(Traffic::default());
+            let storage = Storage::new(MeasuredStorage {
+                local: local.clone(),
+                traffic: traffic.clone(),
+                delay: Duration::from_millis(75),
+            });
+            let tuning = BackupTuning {
+                compress: 0,
+                chunk_size: 256 * 1024,
+                concurrency: 3,
+                memory_budget,
+            };
+            let backup = backup(
+                BackupRequest::new(storage, &source)
+                    .without_cache()
+                    .with_tuning(tuning),
+            )
+            .await
+            .unwrap();
+            assert_eq!(backup.peak_processing_workers, expected_workers);
+            assert!(backup.peak_reserved_bytes <= memory_budget);
+            assert_eq!(traffic.largest_pack.load(Relaxed), data.len() as u64 + 8);
+            let target = temporary.path().join(format!("restore-{index}"));
+            restore(RestoreRequest::new(local, "latest", &target))
+                .await
+                .unwrap();
+            assert_eq!(fs::read(target.join("data")).unwrap(), data);
+        }
+    }
+
+    #[tokio::test]
+    async fn deduplicates_many_candidate_chunks_with_batched_index_reads() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let data = content(2 * 1024 * 1024);
+        fs::write(source.join("data"), &data).unwrap();
+
+        let local = Storage::local(temporary.path().join("backup")).unwrap();
+        let traffic = Arc::new(Traffic::default());
+        let storage = Storage::new(MeasuredStorage {
+            local,
+            traffic: traffic.clone(),
+            delay: Duration::ZERO,
+        });
+        let request = || {
+            BackupRequest::new(storage.clone(), &source)
+                .without_cache()
+                .with_tuning(BackupTuning {
+                    compress: 0,
+                    chunk_size: 1024,
+                    ..BackupTuning::default()
+                })
+        };
+
+        backup(request()).await.unwrap();
+        let written = traffic.partition_writes.load(Relaxed);
+        let packs = traffic.packs.load(Relaxed);
+        let second = backup(request()).await.unwrap();
+        assert_eq!(second.source_bytes_read, data.len() as u64);
+        assert_eq!(second.data_pack_bytes_uploaded, 0);
+        let reads = traffic.partition_reads.load(Relaxed);
+        assert!(reads > 0 && reads <= 256, "{reads} partition requests");
+        assert_eq!(traffic.packs.load(Relaxed), packs);
+        assert_eq!(traffic.partition_writes.load(Relaxed), written);
+
+        fs::write(source.join("added"), b"one new chunk").unwrap();
+        backup(request()).await.unwrap();
+        assert_eq!(traffic.partition_writes.load(Relaxed), written + 1);
+        assert_eq!(traffic.packs.load(Relaxed), packs + 1);
+    }
 }

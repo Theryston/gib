@@ -1,11 +1,20 @@
+mod codec;
 mod format;
 mod history;
+mod locator;
 mod native;
 mod pack;
 mod publication;
 mod source;
 mod target;
 mod tree;
+mod tuning;
+
+pub use history::{
+    DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreReference,
+    SnapshotDirectory, list_directory,
+};
+pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -16,11 +25,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-pub use history::{
-    DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreReference,
-    SnapshotDirectory, list_directory,
-};
 
 use crate::storage::{StorageRegistration, StorageSettings};
 use crate::{
@@ -47,6 +51,73 @@ impl FromStr for SnapshotId {
     }
 }
 
+/// The identity of a backup operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BackupOperationId(Uuid);
+
+impl fmt::Display for BackupOperationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl FromStr for BackupOperationId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+struct Provenance {
+    operation: BackupOperationId,
+    author: Option<String>,
+    message: Option<String>,
+}
+
+/// The current stage of a backup operation.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupPhase {
+    Preparing,
+    Scanning,
+    Storing,
+    Publishing,
+}
+
+/// A coalesced update from an in-progress backup.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[non_exhaustive]
+pub struct BackupProgress {
+    pub operation_id: BackupOperationId,
+    pub phase: BackupPhase,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub uploaded_bytes: u64,
+}
+
+struct Progress<F> {
+    event: BackupProgress,
+    emitted: Instant,
+    report: F,
+}
+
+impl<F: FnMut(BackupProgress)> Progress<F> {
+    fn phase(&mut self, phase: BackupPhase) {
+        self.event.phase = phase;
+        (self.report)(self.event);
+        self.emitted = Instant::now();
+    }
+
+    fn uploaded(&mut self, bytes: u64) {
+        self.event.uploaded_bytes = bytes;
+        if self.emitted.elapsed() >= Duration::from_millis(250) {
+            self.phase(BackupPhase::Storing);
+        }
+    }
+}
+
 /// The repository destination and source directory for a backup.
 #[derive(Clone, Debug)]
 pub struct BackupRequest {
@@ -56,6 +127,7 @@ pub struct BackupRequest {
     registered_local_roots: Vec<PathBuf>,
     author: Option<String>,
     message: Option<String>,
+    tuning: BackupTuning,
     reuse_cache: bool,
     cache_directory: Option<PathBuf>,
 }
@@ -70,6 +142,7 @@ impl BackupRequest {
             registered_local_roots: Vec::new(),
             author: None,
             message: None,
+            tuning: BackupTuning::default(),
             reuse_cache: true,
             cache_directory: std::env::home_dir()
                 .filter(|path| path.is_absolute())
@@ -88,6 +161,12 @@ impl BackupRequest {
     /// Reads all eligible source payloads, while retaining repository deduplication.
     pub fn without_cache(mut self) -> Self {
         self.reuse_cache = false;
+        self
+    }
+
+    /// Selects chunking, compression and resource limits for this backup.
+    pub fn with_tuning(mut self, tuning: BackupTuning) -> Self {
+        self.tuning = tuning;
         self
     }
 
@@ -134,9 +213,18 @@ impl BackupRequest {
 #[non_exhaustive]
 pub struct BackupOutcome {
     pub repository_id: RepositoryId,
+    pub operation_id: BackupOperationId,
     pub snapshot_id: SnapshotId,
     pub file_count: u64,
     pub logical_bytes: u64,
+    /// Bytes in newly written snapshot objects, including data packs.
+    pub uploaded_bytes: u64,
+    /// Bytes in newly written data packs, including pack framing.
+    pub data_pack_bytes_uploaded: u64,
+    /// Peak bytes reserved for source, transform or transfer buffers.
+    pub peak_reserved_bytes: usize,
+    /// Peak number of concurrent work reservations for transformations.
+    pub peak_processing_workers: usize,
     /// Bytes read from source file payloads, including reads retried after a change.
     pub source_bytes_read: u64,
     /// Logical bytes reused from validated source-cache entries.
@@ -226,6 +314,7 @@ pub struct RestoreOutcome {
 pub enum SnapshotError {
     Repository(RepositoryError),
     InvalidAuthor(AuthorError),
+    InvalidTuning(BackupTuningError),
     Io {
         path: PathBuf,
         source: io::Error,
@@ -261,6 +350,7 @@ impl SnapshotError {
             Self::Repository(RepositoryError::Legacy { .. }) => "legacy_repository",
             Self::Repository(_) => "repository_error",
             Self::InvalidAuthor(_) => "invalid_backup_author",
+            Self::InvalidTuning(_) => "invalid_backup_tuning",
             Self::Io { .. } => "snapshot_io_error",
             Self::UnsupportedStorage(_) => "unsupported_snapshot_storage",
             Self::UnverifiedPublication { .. } => "storage_publication_unverified",
@@ -280,6 +370,7 @@ impl fmt::Display for SnapshotError {
         match self {
             Self::Repository(error) => error.fmt(formatter),
             Self::InvalidAuthor(error) => error.fmt(formatter),
+            Self::InvalidTuning(error) => error.fmt(formatter),
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::UnsupportedStorage(location) => write!(
                 formatter,
@@ -322,6 +413,7 @@ impl std::error::Error for SnapshotError {
         match self {
             Self::Repository(error) => Some(error),
             Self::InvalidAuthor(error) => Some(error),
+            Self::InvalidTuning(error) => Some(error),
             Self::Io { source, .. } | Self::UnverifiedPublication { source, .. } => Some(source),
             _ => None,
         }
@@ -336,6 +428,14 @@ impl From<RepositoryError> for SnapshotError {
 
 /// Reads and publishes a complete snapshot from a source directory.
 pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotError> {
+    backup_with_progress(request, |_| {}).await
+}
+
+/// Reads and publishes a complete snapshot, reporting progress before completion.
+pub async fn backup_with_progress(
+    request: BackupRequest,
+    report: impl FnMut(BackupProgress),
+) -> Result<BackupOutcome, SnapshotError> {
     let start = Instant::now();
     let BackupRequest {
         storage,
@@ -344,14 +444,32 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
         registered_local_roots,
         author,
         message,
+        tuning,
         reuse_cache,
         cache_directory,
     } = request;
+    let limits = tuning.limits().map_err(SnapshotError::InvalidTuning)?;
     if let Some(author) = &author {
         validate_author(author).map_err(SnapshotError::InvalidAuthor)?;
     }
     check_storage(&storage)?;
     let source = source::resolve_root(&storage, &source)?;
+    let mut random = [0; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
+    let operation_id = BackupOperationId(uuid::Builder::from_random_bytes(random).into_uuid());
+    let mut progress = Progress {
+        report,
+        emitted: start,
+        event: BackupProgress {
+            operation_id,
+            phase: BackupPhase::Preparing,
+            file_count: 0,
+            logical_bytes: 0,
+            uploaded_bytes: 0,
+        },
+    };
+    progress.phase(BackupPhase::Preparing);
     storage
         .backend
         .verify_snapshot_publication()
@@ -366,10 +484,6 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
         Some(generation) => Some(publication::load_snapshot(&storage, generation).await?),
         None => None,
     };
-    let locator: format::Locator = match &previous_snapshot {
-        Some(manifest) => format::load_object(&storage, format::LOCATOR, manifest.locator).await?,
-        None => Default::default(),
-    };
     let predecessor = match &previous_snapshot {
         Some(manifest) if reuse_cache && cache_directory.is_some() => {
             Some((manifest.id, tree::load(&storage, manifest.tree).await?))
@@ -377,8 +491,9 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
         _ => None,
     };
     let repository_id = repository.id();
-    let (captured, locator) = tokio::task::spawn_blocking(move || {
-        let captured = source::capture(
+    progress.phase(BackupPhase::Scanning);
+    let captured = tokio::task::spawn_blocking(move || {
+        source::capture(
             &source,
             source::ScanOptions {
                 exclusions: &exclusions,
@@ -387,31 +502,39 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
                 reuse_cache,
                 repository_id,
                 predecessor,
-                locator: &locator,
+                limits,
             },
-        )?;
-        Ok::<_, SnapshotError>((captured, locator))
+        )
     })
     .await
     .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
+    progress.event.file_count = captured.file_count;
+    progress.event.logical_bytes = captured.logical_bytes;
+    progress.phase(BackupPhase::Storing);
     let outcome = publication::publish(
         &storage,
         repository.id(),
-        publication::Predecessor {
-            generation: previous,
-            manifest: previous_snapshot,
-            locator,
-        },
+        previous,
+        previous_snapshot,
         captured,
-        author,
-        message,
+        Provenance {
+            operation: operation_id,
+            author,
+            message,
+        },
+        &mut progress,
     )
     .await?;
     Ok(BackupOutcome {
         repository_id: repository.id(),
+        operation_id,
         snapshot_id: outcome.id,
         file_count: outcome.file_count,
         logical_bytes: outcome.logical_bytes,
+        uploaded_bytes: outcome.transfer.uploaded_bytes,
+        data_pack_bytes_uploaded: outcome.transfer.data_pack_bytes_uploaded,
+        peak_reserved_bytes: outcome.transfer.peak_reserved_bytes,
+        peak_processing_workers: outcome.transfer.peak_processing_workers,
         source_bytes_read: outcome.source_bytes_read,
         reused_logical_bytes: outcome.reused_logical_bytes,
         warnings: outcome.warnings,
@@ -436,9 +559,9 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
     let repository = Repository::open(storage.clone()).await?;
     let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
     let tree = tree::load(&storage, manifest.tree).await?;
-    let locator = format::load_object(&storage, format::LOCATOR, manifest.locator).await?;
+    let mut locator = locator::Reader::open(&storage, Some(manifest.locator)).await?;
     let (file_count, logical_bytes) =
-        target::restore(&storage, &target, tree, &locator, selected).await?;
+        target::restore(&storage, &target, tree, &mut locator, selected).await?;
     Ok(RestoreOutcome {
         repository_id: repository.id(),
         snapshot_id: manifest.id,

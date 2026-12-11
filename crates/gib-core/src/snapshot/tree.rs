@@ -187,6 +187,7 @@ pub(super) async fn stage(
     storage: &Storage,
     tree: Tree,
     previous: Option<Digest>,
+    uploaded: &mut u64,
 ) -> Result<(Digest, TreeChange), SnapshotError> {
     let (prepared, root) = Prepared::build(tree)?;
     if previous == Some(root) {
@@ -224,7 +225,7 @@ pub(super) async fn stage(
         },
     };
     for digest in needed {
-        format::put_object(storage, format::TREE, &prepared.pages[&digest]).await?;
+        format::write_object(storage, format::TREE, &prepared.pages[&digest], uploaded).await?;
     }
     Ok((root, change))
 }

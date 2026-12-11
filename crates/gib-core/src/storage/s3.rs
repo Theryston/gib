@@ -10,7 +10,9 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, IF_NONE_MATCH, RANGE};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 
 use super::http::read_prefix;
 use super::{
@@ -294,6 +296,20 @@ impl S3Client {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> io::Result<Response> {
+        let mut request = self.signed_request(method, url, headers, SignableBody::Bytes(body))?;
+        if !body.is_empty() {
+            request = request.body(body.to_vec());
+        }
+        request.send().await.map_err(transport_error)
+    }
+
+    fn signed_request(
+        &self,
+        method: Method,
+        url: Url,
+        headers: &[(&str, &str)],
+        body: SignableBody<'_>,
+    ) -> io::Result<RequestBuilder> {
         let identity = self.credentials.clone().into();
         let mut settings = SigningSettings::default();
         settings.percent_encoding_mode = PercentEncodingMode::Single;
@@ -308,13 +324,9 @@ impl S3Client {
             .build()
             .map_err(|_| signing_error())?
             .into();
-        let signable = SignableRequest::new(
-            method.as_str(),
-            url.as_str(),
-            headers.iter().copied(),
-            SignableBody::Bytes(body),
-        )
-        .map_err(|_| signing_error())?;
+        let signable =
+            SignableRequest::new(method.as_str(), url.as_str(), headers.iter().copied(), body)
+                .map_err(|_| signing_error())?;
         let (signed, _) = sign(signable, &parameters)
             .map_err(|_| signing_error())?
             .into_parts();
@@ -326,10 +338,7 @@ impl S3Client {
             }
             request = request.header(name, value);
         }
-        if !body.is_empty() {
-            request = request.body(body.to_vec());
-        }
-        request.send().await.map_err(transport_error)
+        Ok(request)
     }
 
     fn object_url(&self, encoded_key: &str) -> Url {
@@ -433,6 +442,45 @@ impl S3Client {
         }
     }
 
+    async fn put_file_if_absent(
+        &self,
+        url: &Url,
+        file: &std::fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        let content_length = length.to_string();
+        let headers = [
+            (IF_NONE_MATCH.as_str(), "*"),
+            ("content-length", content_length.as_str()),
+        ];
+        for attempt in 1..=3 {
+            let mut file = tokio::fs::File::from_std(file.try_clone()?);
+            file.rewind().await?;
+            file.set_max_buf_size(super::TRANSFER_BUFFER);
+            let stream = ReaderStream::with_capacity(file.take(length), super::TRANSFER_BUFFER);
+            let status = self
+                .signed_request(
+                    Method::PUT,
+                    url.clone(),
+                    &headers,
+                    SignableBody::Precomputed(checksum.to_owned()),
+                )?
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+                .map_err(transport_error)?
+                .status();
+            match status {
+                StatusCode::OK => return Ok(CreateOutcome::Created),
+                StatusCode::PRECONDITION_FAILED => return Ok(CreateOutcome::AlreadyExists),
+                StatusCode::CONFLICT if attempt < 3 => {}
+                status => return Err(status_error(status)),
+            }
+        }
+        unreachable!("final conditional attempt always returns")
+    }
+
     async fn put_if_absent(&self, url: &Url, bytes: &[u8]) -> io::Result<CreateOutcome> {
         let mut attempts = 0;
         loop {
@@ -521,6 +569,18 @@ impl StorageBackend for S3Storage {
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
         self.client
             .put_if_absent(&self.object_url(key), bytes)
+            .await
+    }
+
+    async fn create_file_if_absent(
+        &self,
+        key: &str,
+        file: &std::fs::File,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<CreateOutcome> {
+        self.client
+            .put_file_if_absent(&self.object_url(key), file, length, checksum)
             .await
     }
 }
