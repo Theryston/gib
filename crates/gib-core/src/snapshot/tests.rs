@@ -24,6 +24,10 @@ impl StorageBackend for RejectPathChanges {
         true
     }
 
+    async fn verify_snapshot_publication(&self) -> io::Result<()> {
+        self.0.backend.verify_snapshot_publication().await
+    }
+
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
         self.0.backend.read_prefix(key, limit).await
     }

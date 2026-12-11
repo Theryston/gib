@@ -8,7 +8,7 @@ readme.workspace = true
 description = "The Rust library for Gib repositories"
 
 [features]
-s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:reqwest", "dep:roxmltree"]
+s3 = ["dep:aws-credential-types", "dep:aws-sigv4", "dep:percent-encoding", "dep:reqwest", "dep:roxmltree", "tokio/macros"]
 webdav = ["dep:percent-encoding", "dep:reqwest", "dep:roxmltree"]
 
 [dependencies]

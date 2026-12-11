@@ -3,11 +3,12 @@ mod s3;
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use s3::{ACCESS_KEY, BUCKET, REGION, S3Fixture, SECRET_KEY};
+use s3::{ACCESS_KEY, BUCKET, PackFault, REGION, S3Fixture, SECRET_KEY, WriteConditions};
 
 #[test]
 fn registers_an_s3_bucket_without_writes_and_manages_its_entry_offline() {
@@ -315,4 +316,317 @@ fn error(output: &Output) -> Value {
     let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(diagnostic["type"], "error");
     diagnostic
+}
+
+#[test]
+fn refuses_backup_when_the_s3_endpoint_ignores_or_rejects_conditional_writes() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"private source data").unwrap();
+
+    for (behavior, message) in [
+        (WriteConditions::Ignored, "winning conditional write"),
+        (WriteConditions::Rejected, "HTTP 501"),
+    ] {
+        server.bucket.lock().unwrap().write_conditions = behavior;
+        let output = s3_backup(home.path()).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_redacted(&output);
+        let diagnostic = error(&output);
+        assert_eq!(diagnostic["data"]["code"], "storage_publication_unverified");
+        assert!(
+            diagnostic["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{diagnostic}",
+        );
+    }
+
+    let bucket = server.bucket.lock().unwrap();
+    assert!(
+        bucket
+            .requests
+            .iter()
+            .any(|(method, target)| { method == "PUT" && target.contains("/.gib-probes/") })
+    );
+    assert_eq!(bucket.objects.values().collect::<Vec<_>>(), [b"keep me"]);
+    assert!(
+        !bucket
+            .requests
+            .iter()
+            .any(|(method, target)| { method == "PUT" && target.contains("/work/") })
+    );
+}
+
+fn s3_backup(home: &Path) -> Command {
+    let mut command = gib(home, "json");
+    command.args(["backup", "-s", "casa", "-k", "work", "-r", "source"]);
+    command
+}
+
+#[test]
+fn restores_full_and_selected_s3_snapshots_in_fresh_cli_processes() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    let source = home.path().join("source");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("contents"), b"separate file").unwrap();
+    fs::write(source.join("notes/report"), b"saved report\x00\xff").unwrap();
+
+    let backup = success(s3_backup(home.path()).output().unwrap());
+    let id = backup["snapshot_id"].as_str().unwrap();
+    server.bucket.lock().unwrap().write_conditions = WriteConditions::Rejected;
+    let full = success(s3_restore(home.path(), id, "full").output().unwrap());
+    assert_eq!(full["snapshot_id"], id);
+    assert_eq!(full["repository_id"], backup["repository_id"]);
+    assert_eq!(
+        fs::read(home.path().join("full/contents")).unwrap(),
+        b"separate file"
+    );
+    assert_eq!(
+        fs::read(home.path().join("full/notes/report")).unwrap(),
+        b"saved report\x00\xff",
+    );
+
+    server.bucket.lock().unwrap().pack_ranges.clear();
+    let selected = success(
+        s3_restore(home.path(), "latest", "selected")
+            .args(["--only", "notes/report"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(selected["snapshot_id"], id);
+    assert_eq!(selected["file_count"], 1);
+    assert_eq!(
+        fs::read(home.path().join("selected/notes/report")).unwrap(),
+        b"saved report\x00\xff",
+    );
+    assert!(!home.path().join("selected/contents").exists());
+
+    let bucket = server.bucket.lock().unwrap();
+    let &[(start, end, complete_length)] = bucket.pack_ranges.as_slice() else {
+        panic!("expected one pack range, got {:?}", bucket.pack_ranges);
+    };
+    assert!(start > 0 && start <= end && end < complete_length);
+    assert!(
+        !bucket
+            .objects
+            .keys()
+            .any(|key| key.contains("/.gib-probes/"))
+    );
+}
+
+fn s3_restore(home: &Path, reference: &str, target: &str) -> Command {
+    let mut command = gib(home, "json");
+    command.args([
+        "restore",
+        "-s",
+        "casa",
+        "-k",
+        "work",
+        "--backup",
+        reference,
+        "--target-path",
+        target,
+    ]);
+    command
+}
+
+#[test]
+fn a_stale_s3_publication_preserves_the_previous_snapshot_and_the_winner() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    let report = home.path().join("source/report");
+    fs::write(&report, b"first version").unwrap();
+    let first = success(s3_backup(home.path()).output().unwrap());
+    let first_id = first["snapshot_id"].as_str().unwrap();
+
+    fs::write(&report, b"stale candidate").unwrap();
+    let (entered, resume) = server.hold_next_generation();
+    let stale = s3_backup(home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let during = success(
+        s3_restore(home.path(), "latest", "during")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(during["snapshot_id"], first_id);
+    assert_eq!(
+        fs::read(home.path().join("during/report")).unwrap(),
+        b"first version"
+    );
+
+    fs::write(&report, b"winning version").unwrap();
+    let winner = success(s3_backup(home.path()).output().unwrap());
+    resume.send(()).unwrap();
+    let failed = stale.wait_with_output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(error(&failed)["data"]["code"], "publication_conflict");
+
+    let previous = success(
+        s3_restore(home.path(), first_id, "previous")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(previous["snapshot_id"], first_id);
+    assert_eq!(
+        fs::read(home.path().join("previous/report")).unwrap(),
+        b"first version"
+    );
+    let latest = success(
+        s3_restore(home.path(), "latest", "latest")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(latest["snapshot_id"], winner["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("latest/report")).unwrap(),
+        b"winning version"
+    );
+}
+
+#[test]
+fn declines_to_install_s3_pack_data_without_a_verified_range_and_checksum() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"verified range bytes").unwrap();
+    success(s3_backup(home.path()).output().unwrap());
+
+    for (fault, code, message) in [
+        (PackFault::IgnoredRange, "snapshot_io_error", "ignored"),
+        (
+            PackFault::MissingRange,
+            "snapshot_io_error",
+            "Content-Range",
+        ),
+        (PackFault::WrongStart, "snapshot_io_error", "Content-Range"),
+        (PackFault::WrongEnd, "snapshot_io_error", "Content-Range"),
+        (
+            PackFault::InvalidTotal,
+            "snapshot_io_error",
+            "Content-Range",
+        ),
+        (PackFault::Truncated, "snapshot_io_error", "body length"),
+        (PackFault::Overlong, "snapshot_io_error", "body length"),
+        (
+            PackFault::Corrupt,
+            "snapshot_integrity_error",
+            "checksum mismatch",
+        ),
+        (PackFault::Missing, "snapshot_io_error", "HTTP 404"),
+    ] {
+        server.bucket.lock().unwrap().pack_fault = fault;
+        let output = s3_restore(home.path(), "latest", "failed-target")
+            .args(["--only", "report"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{fault:?}, {output:?}");
+        let diagnostic = error(&output);
+        assert_eq!(diagnostic["data"]["code"], code, "{fault:?}");
+        assert!(
+            diagnostic["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{fault:?}, {diagnostic}",
+        );
+        assert!(
+            !home.path().join("failed-target/report").exists(),
+            "{fault:?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_to_publish_an_s3_backup_if_the_endpoint_cannot_restore_ranges() {
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    server.bucket.lock().unwrap().ignore_probe_ranges = true;
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"not yet backed up").unwrap();
+
+    let output = s3_backup(home.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let diagnostic = error(&output);
+    assert_eq!(diagnostic["data"]["code"], "storage_publication_unverified");
+    assert!(
+        diagnostic["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ignored the requested byte range")
+    );
+    assert_eq!(
+        server
+            .bucket
+            .lock()
+            .unwrap()
+            .objects
+            .values()
+            .collect::<Vec<_>>(),
+        [b"keep me"],
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated S3-compatible fixture serving an empty bucket on loopback"]
+fn backs_up_and_reopens_snapshots_on_a_real_s3_endpoint() {
+    let address: std::net::SocketAddrV4 = std::env::var("GIB_TEST_S3_ADDR")
+        .expect("set GIB_TEST_S3_ADDR to the disposable provider's IPv4 socket address")
+        .parse()
+        .unwrap();
+    assert!(address.ip().is_loopback());
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &format!("http://{address}"), SECRET_KEY));
+    let source = home.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("other"), b"other file").unwrap();
+    fs::write(source.join("report"), b"first report\x00\xff").unwrap();
+    let first = success(s3_backup(home.path()).output().unwrap());
+
+    fs::write(source.join("report"), b"second report\x00\xff").unwrap();
+    let second = success(s3_backup(home.path()).output().unwrap());
+    assert_ne!(first["snapshot_id"], second["snapshot_id"]);
+
+    let first_id = first["snapshot_id"].as_str().unwrap();
+    let previous = success(
+        s3_restore(home.path(), first_id, "previous")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(previous["snapshot_id"], first_id);
+    assert_eq!(
+        fs::read(home.path().join("previous/report")).unwrap(),
+        b"first report\x00\xff",
+    );
+    assert_eq!(
+        fs::read(home.path().join("previous/other")).unwrap(),
+        b"other file",
+    );
+
+    let latest = success(
+        s3_restore(home.path(), "latest", "latest")
+            .args(["--only", "report"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(latest["snapshot_id"], second["snapshot_id"]);
+    assert_eq!(
+        fs::read(home.path().join("latest/report")).unwrap(),
+        b"second report\x00\xff",
+    );
+    assert!(!home.path().join("latest/other").exists());
 }
