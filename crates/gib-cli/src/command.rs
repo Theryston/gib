@@ -64,6 +64,7 @@ pub(crate) enum CommandOutput {
     StorageAdded(StorageRegistration),
     StorageList(Vec<StorageRegistration>),
     StorageRemoved { name: String },
+    TuiClosed,
 }
 
 pub(crate) enum CommandError {
@@ -71,6 +72,7 @@ pub(crate) enum CommandError {
     Prompt(inquire::InquireError),
     Preferences(PreferencesError),
     Storage(StorageRegistrationError),
+    Terminal(std::io::Error),
 }
 
 impl CommandError {
@@ -80,6 +82,7 @@ impl CommandError {
             Self::Prompt(_) => "prompt_error",
             Self::Preferences(_) => "preferences_error",
             Self::Storage(_) => "storage_error",
+            Self::Terminal(_) => "terminal_error",
         }
     }
 
@@ -87,7 +90,7 @@ impl CommandError {
         match self {
             Self::Usage(_) => ExitCode::from(2),
             Self::Prompt(_) => ExitCode::FAILURE,
-            Self::Preferences(_) | Self::Storage(_) => ExitCode::FAILURE,
+            Self::Preferences(_) | Self::Storage(_) | Self::Terminal(_) => ExitCode::FAILURE,
         }
     }
 }
@@ -99,6 +102,7 @@ impl fmt::Display for CommandError {
             Self::Prompt(error) => write!(formatter, "{error}"),
             Self::Preferences(error) => error.fmt(formatter),
             Self::Storage(error) => error.fmt(formatter),
+            Self::Terminal(error) => write!(formatter, "Could not use the terminal: {error}"),
         }
     }
 }

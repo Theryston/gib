@@ -4,6 +4,10 @@ Gib preserves file history for backup, recovery and synchronization. `gib-core` 
 
 ## Storage registrations
 
+Run `gib storage` in a terminal to open the storage dashboard. Use the arrow keys to browse, `N` to add, `E` to edit, `Delete` to remove, `/` to filter and `?` for the full key map. Forms accept `Ctrl+S` to save. The dashboard requires interactive mode.
+
+Click the footer actions, fields and options to work with the mouse. Right-click a destination for its actions, or a text field to select or clear its contents. Use the scroll wheel to browse the list and longer forms.
+
 Use `gib storage add` to choose a storage type and register a destination. Gib creates missing Local directories and WebDAV collections, including their parents, and uses an existing bucket for S3. `gib storage list` shows registrations offline. Use `gib storage remove` to select a registration to remove while preserving its Repository data. For scripts, pass the storage options on `add` and `--name` on `remove`.
 
 To configure a destination by hand, add a `[storage.NAME]` table to `~/.gib/config.toml`.

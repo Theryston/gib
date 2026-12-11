@@ -8,7 +8,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::mode::no_color;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
     Local,
     S3,
@@ -18,7 +18,7 @@ pub(crate) enum Backend {
 impl Backend {
     pub(crate) const ALL: [Self; 3] = [Self::Local, Self::S3, Self::WebDav];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Local => "Local",
             Self::S3 => "S3",
@@ -46,11 +46,11 @@ impl fmt::Display for StorageChoice<'_> {
     }
 }
 
-struct StorageRow<'a> {
-    name: &'a str,
-    backend: Backend,
-    destination: String,
-    details: Option<String>,
+pub(crate) struct StorageRow<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) backend: Backend,
+    pub(crate) destination: String,
+    pub(crate) details: Option<String>,
 }
 
 impl<'a> From<&'a StorageRegistration> for StorageRow<'a> {

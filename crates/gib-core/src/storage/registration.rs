@@ -201,6 +201,37 @@ impl StorageRegistry {
         ))
     }
 
+    /// Stages a new or edited registration, preserving other registered names.
+    /// An edit may change the name. Only the explicitly selected entry can be replaced.
+    pub fn save(
+        &mut self,
+        previous_name: Option<&str>,
+        name: &str,
+        settings: ValidatedStorage,
+    ) -> Result<(StorageRegistration, Option<String>), StorageRegistrationError> {
+        let name = canonical_storage_name(name)?;
+        let previous_name = previous_name.map(canonical_storage_name).transpose()?;
+        if self.names.contains_key(&name) && previous_name.as_ref() != Some(&name) {
+            return Err(StorageRegistrationError::NameAlreadyRegistered(name));
+        }
+        let previous = previous_name
+            .as_ref()
+            .map(|previous| {
+                self.names
+                    .remove(previous)
+                    .ok_or_else(|| StorageRegistrationError::UnknownName(previous.clone()))
+            })
+            .transpose()?;
+        self.names.insert(name.clone(), name.clone());
+        Ok((
+            StorageRegistration {
+                name,
+                settings: settings.0,
+            },
+            previous,
+        ))
+    }
+
     /// Stages removal and returns the original configuration key for the host to delete.
     pub fn remove(&mut self, name: &str) -> Result<String, StorageRegistrationError> {
         if self.names.is_empty() {
@@ -243,6 +274,7 @@ pub enum StorageRegistrationError {
     WebDavAccess(io::Error),
     InvalidConfig(&'static str),
     NoRegistrations,
+    NameAlreadyRegistered(String),
     UnknownName(String),
 }
 
@@ -261,6 +293,7 @@ impl fmt::Display for StorageRegistrationError {
             Self::WebDavAccess(error) => write!(formatter, "{error}"),
             Self::InvalidConfig(message) => formatter.write_str(message),
             Self::NoRegistrations => formatter.write_str("No storage destinations are registered. Add one with `gib storage add`."),
+            Self::NameAlreadyRegistered(name) => write!(formatter, "storage '{name}' is already registered"),
             #[cfg(feature = "s3")]
             Self::InvalidS3Settings(message) => formatter.write_str(message),
             #[cfg(feature = "webdav")]

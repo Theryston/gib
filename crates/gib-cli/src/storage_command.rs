@@ -84,9 +84,7 @@ pub(crate) fn uses_sensitive_options(args: &[OsString]) -> bool {
 
 pub(crate) fn command() -> Command {
     Command::new("storage")
-        .about("Manage named storage destinations")
-        .subcommand_required(true)
-        .arg_required_else_help(true)
+        .about("Open the storage dashboard or manage named destinations")
         .subcommand(
             Command::new("add")
                 .about("Validate and register a storage destination")
@@ -131,11 +129,14 @@ pub(crate) fn run(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, Com
             &Preferences::discover()?,
         )?)),
         Some(("remove", arguments)) => remove(mode, arguments),
-        _ => unreachable!("storage requires a subcommand"),
+        None => crate::tui::storage::open(mode),
+        Some(_) => unreachable!("unknown parsed storage subcommand"),
     }
 }
 
-fn registrations(preferences: &Preferences) -> Result<Vec<StorageRegistration>, CommandError> {
+pub(crate) fn registrations(
+    preferences: &Preferences,
+) -> Result<Vec<StorageRegistration>, CommandError> {
     let document = preferences.read_document()?.unwrap_or_default();
     Ok(storage_preferences::list(&document)?)
 }
@@ -212,7 +213,7 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
     })
 }
 
-fn local_directory(path: &str) -> Result<ValidatedStorage, CommandError> {
+pub(crate) fn local_directory(path: &str) -> Result<ValidatedStorage, CommandError> {
     let expanded = std::path::Path::new(path).strip_prefix("~").ok();
     if let Some(relative) = expanded {
         let home = std::env::home_dir()
@@ -243,7 +244,7 @@ fn probe_with_retry<T>(
     }
 }
 
-pub(super) fn validate<T>(
+pub(crate) fn validate<T>(
     future: impl Future<Output = Result<T, StorageRegistrationError>>,
 ) -> Result<T, CommandError> {
     let runtime = tokio::runtime::Builder::new_current_thread()

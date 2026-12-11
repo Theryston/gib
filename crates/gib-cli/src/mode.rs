@@ -212,6 +212,7 @@ impl Mode {
     fn present_output(self, output: CommandOutput) {
         let mut stdout = io::stdout().lock();
         match (self, output) {
+            (_, CommandOutput::TuiClosed) => {}
             (Self::Interactive, CommandOutput::AuthorSaved { author, path }) => {
                 let _ = writeln!(stdout, "Saved author {author} in {}", path.display());
             }

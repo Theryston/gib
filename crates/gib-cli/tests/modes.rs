@@ -3,6 +3,29 @@ use std::process::{Command, Output};
 use serde_json::Value;
 
 #[test]
+fn storage_dashboard_rejects_json_and_lists_the_script_commands() {
+    for arguments in [["storage", "--mode=json"], ["--mode=json", "storage"]] {
+        let output = gib(&arguments);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let message = error["data"]["message"].as_str().unwrap();
+        assert!(message.contains("interactive dashboard"));
+        for command in ["gib storage list", "gib storage add", "gib storage remove"] {
+            assert!(message.contains(command));
+        }
+    }
+}
+
+#[test]
+fn storage_dashboard_requires_a_terminal() {
+    let output = gib(&["storage"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires an interactive terminal"));
+}
+
+#[test]
 fn json_help_is_a_single_object_on_stdout() {
     let output = gib(&["--mode", "json", "--help"]);
 

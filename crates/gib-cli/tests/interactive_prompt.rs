@@ -12,6 +12,7 @@ use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
 
 #[test]
 fn corrects_an_invalid_prompt_value_in_place_and_saves_it() {
@@ -379,9 +380,294 @@ struct Terminal {
     master: File,
     output: Vec<u8>,
     deadline: Instant,
+    size: (u16, u16),
+}
+
+#[test]
+fn dashboard_adds_renames_filters_and_removes_a_destination() {
+    let home = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::spawn_with(home.path(), &["storage"], |command| {
+        command.current_dir(home.path());
+    });
+    terminal.wait_for_screen("No destinations yet");
+    terminal.send("N");
+    terminal.wait_for_screen("New destination");
+    terminal.send("Nightly\t\tvault/nested\x13");
+    terminal.wait_for_screen("Saved 'nightly'.");
+
+    terminal.send("/");
+    terminal.wait_for_screen("Filter by name, type or address");
+    terminal.send("unmatched");
+    terminal.wait_for_screen("No matching destinations");
+    terminal.wait_for_screen("/ unmatched");
+    terminal.send("\r");
+    terminal.wait_for_screen("R Reload");
+    terminal.send("\x1b");
+    terminal.wait_for_screen("› nightly");
+    terminal.send("E");
+    terminal.wait_for_screen("Edit destination");
+    terminal.send("\x15Archive\x13");
+    terminal.wait_for_screen("Saved 'archive'.");
+    let config = home.path().join(".gib/config.toml");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("[storage.archive]"));
+    assert!(!saved.contains("[storage.nightly]"));
+
+    terminal.send("\x1b[3~");
+    terminal.wait_for_screen("Remove registration");
+    terminal.send("\r");
+    terminal.send("\x1b[3~y");
+    terminal.wait_for_screen("Removed 'archive'.");
+    terminal.send("Q");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(terminal.output().contains("\x1b[?1049l"));
+    assert!(terminal.output().contains("\x1b[?2004l"));
+    assert!(
+        !std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("[storage.archive]")
+    );
+    assert!(home.path().join("vault/nested").is_dir());
+}
+
+#[test]
+fn dashboard_selects_webdav_and_keeps_passwords_out_of_terminal_output() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start(|request| {
+        assert_eq!(request.method, "PROPFIND");
+        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
+        Reply::new("207 Multi-Status", collection_xml(&request.path))
+    });
+    let mut terminal = Terminal::spawn(home.path(), &["storage"]);
+    terminal.wait_for_screen("No destinations yet");
+    terminal.send("n");
+    terminal.wait_for_screen("New destination");
+    terminal.send("Cloud\t\r\x1b[B\x1b[B\r");
+    terminal.wait_for_screen("Collection URL");
+    let url = server.url("/vault/");
+    terminal.send(&format!("{url}\t{USERNAME}\t{PASSWORD}\x13"));
+    terminal.wait_for_screen("Saved 'cloud'.");
+    terminal.send("e");
+    terminal.wait_for_screen("Edit destination");
+    terminal.send("\x03");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(PASSWORD));
+    let config = std::fs::read_to_string(home.path().join(".gib/config.toml")).unwrap();
+    assert!(config.contains(PASSWORD));
+    assert_eq!(server.stop().len(), 1);
+}
+
+#[test]
+fn dashboard_mouse_uses_toolbar_fields_picker_context_menu_and_confirmation() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".gib/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let original = home.path().join("archive");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::write(original.join("keep"), "archive data").unwrap();
+    std::fs::write(
+        &config,
+        format!("[storage.archive]\ntype = 'local'\npath = {original:?}\n"),
+    )
+    .unwrap();
+    let mut terminal = Terminal::spawn_with(home.path(), &["storage"], |command| {
+        command.current_dir(home.path());
+    });
+
+    terminal.click_text("N New");
+    terminal.wait_for_screen("New destination");
+    terminal.click_text("Name");
+    terminal.send("old-name");
+    let name = terminal.text_position("old-name");
+    terminal.mouse(0, name, 'M');
+    terminal.mouse(32, (name.0 + 8, name.1), 'M');
+    terminal.mouse(0, (name.0 + 8, name.1), 'm');
+    terminal.send("Nightly");
+    terminal.wait_for_screen("Nightly");
+
+    terminal.click_text("Storage type");
+    terminal.click_text("WebDAV");
+    terminal.wait_for_screen("Collection URL");
+    terminal.click_text("WebDAV  ▾");
+    terminal.click_text("Local");
+    let field = terminal.text_position("Directory");
+    let save = terminal.text_position("Save destination");
+    assert_eq!(save.0, field.0 + 2);
+    assert!(save.1 >= field.1 + 3);
+
+    terminal.click_text("Directory");
+    terminal.send("vault/nested");
+    terminal.click_text("Save destination");
+    terminal.wait_for_screen("Saved 'nightly'.");
+    assert!(home.path().join("vault/nested").is_dir());
+
+    terminal.click_text("archive");
+    terminal.wait_for_screen("› archive");
+    let selected = terminal.text_position("› archive");
+    for _ in 0..2 {
+        terminal.mouse(0, selected, 'M');
+        terminal.mouse(0, selected, 'm');
+    }
+    terminal.wait_for_screen("Destination details");
+    terminal.click_text("Esc Close");
+    terminal.right_click_text("› archive");
+    terminal.click_text("Edit destination");
+    terminal.wait_for_screen("Edit destination");
+    terminal.right_click_text("Name");
+    terminal.click_text("Select all");
+    terminal.send("Keep");
+    terminal.wait_for_screen("Keep");
+    terminal.click_text("Save destination");
+    terminal.wait_for_screen("Saved 'keep'.");
+
+    terminal.click_text("Del Remove");
+    terminal.wait_for_screen("Remove registration");
+    terminal.click_text("Cancel");
+    terminal.right_click_text("› keep");
+    terminal.click_text("Remove registration");
+    terminal.wait_for_screen("Repository data stays");
+    let confirm = terminal.text_position_on_line("Remove", |line| line.contains("Cancel"));
+    terminal.mouse(0, confirm, 'M');
+    terminal.mouse(0, confirm, 'm');
+    terminal.wait_for_screen("Removed 'keep'.");
+    terminal.click_text("Q Quit");
+    assert!(terminal.finish().success());
+    assert!(terminal.output().contains("\x1b[?1006h"));
+    assert!(terminal.output().contains("\x1b[?1006l"));
+    assert_eq!(
+        std::fs::read_to_string(original.join("keep")).unwrap(),
+        "archive data"
+    );
+    let saved = std::fs::read_to_string(config).unwrap();
+    assert!(saved.contains("[storage.nightly]"));
+    assert!(!saved.contains("[storage.keep]"));
+}
+
+#[test]
+fn dashboard_forms_fit_their_fields_in_a_tall_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".gib/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let path = home.path().join("archive");
+    std::fs::write(
+        config,
+        format!("[storage.archive]\ntype = 'local'\npath = {path:?}\n"),
+    )
+    .unwrap();
+
+    let form_border = format!("╰{}╯", "─".repeat(76));
+    let mut terminal = Terminal::spawn_with_size(home.path(), &["storage"], (80, 40), |_| {});
+    terminal.wait_for_screen("› archive");
+    terminal.send("n");
+    terminal.wait_for_screen("New destination");
+    let local_save = terminal.text_position("Save destination");
+    assert_eq!(terminal.text_position(&form_border).1, local_save.1 + 2);
+    terminal.send("\t\r\x1b[B\x1b[B\r");
+    terminal.wait_for_screen("Collection URL");
+    let webdav_save = terminal.text_position("Save destination");
+    assert!(webdav_save.1 > local_save.1);
+    assert_eq!(terminal.text_position(&form_border).1, webdav_save.1 + 2);
+    terminal.send("\x03");
+    assert!(terminal.finish().success());
+
+    let mut terminal = Terminal::spawn_with_size(home.path(), &["storage"], (80, 40), |_| {});
+    terminal.wait_for_screen("› archive");
+    terminal.send("e");
+    terminal.wait_for_screen("Edit destination");
+    assert_eq!(terminal.text_position("Save destination"), local_save);
+    assert_eq!(terminal.text_position(&form_border).1, local_save.1 + 2);
+    terminal.send("\x03");
+    assert!(terminal.finish().success());
+}
+
+#[test]
+fn dashboard_wheel_scrolls_rows_and_reveals_save_in_a_short_form() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".gib/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let destinations: String = (1..=20)
+        .map(|number| {
+            format!(
+                "[storage.target{number:02}]\ntype = 'local'\npath = {:?}\n",
+                home.path().join(format!("target{number:02}"))
+            )
+        })
+        .collect();
+    std::fs::write(config, destinations).unwrap();
+    let mut terminal = Terminal::spawn_with_size(home.path(), &["storage"], (55, 12), |_| {});
+    let row = terminal.text_position("› target01");
+    for _ in 0..5 {
+        terminal.mouse(65, row, 'M');
+    }
+    terminal.wait_for_screen("› target16");
+    terminal.click_text("N New");
+    terminal.click_text("Storage type");
+    terminal.click_text("S3");
+    terminal.wait_for_screen("Region");
+    let form = terminal.text_position("New destination");
+    terminal.mouse(65, form, 'M');
+    terminal.mouse(65, form, 'M');
+    terminal.mouse(65, form, 'M');
+    terminal.wait_for_screen("Save destination");
+    terminal.click_text("Esc Back");
+    terminal.click_text("Q Quit");
+    assert!(terminal.finish().success());
 }
 
 impl Terminal {
+    fn wait_for_screen(&mut self, message: &str) {
+        self.text_position(message);
+    }
+
+    fn text_position(&mut self, message: &str) -> (usize, usize) {
+        self.text_position_on_line(message, |_| true)
+    }
+
+    fn text_position_on_line(
+        &mut self,
+        message: &str,
+        line_matches: impl Fn(&str) -> bool,
+    ) -> (usize, usize) {
+        let mut parser = vt100::Parser::new(self.size.1, self.size.0, 0);
+        let mut read = 0;
+        loop {
+            parser.process(&self.output[read..]);
+            read = self.output.len();
+            let screen = parser.screen().contents();
+            if let Some(position) = screen
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line_matches(line))
+                .filter_map(|(row, line)| {
+                    line.find(message)
+                        .map(|index| (line[..index].width() + 1, row + 1))
+                })
+                .last()
+            {
+                return position;
+            }
+            assert!(self.read(), "expected {message:?} on screen:\n{screen}");
+        }
+    }
+
+    fn mouse(&mut self, button: u8, (column, row): (usize, usize), suffix: char) {
+        self.send(&format!("\x1b[<{button};{column};{row}{suffix}"));
+    }
+
+    fn click_text(&mut self, label: &str) {
+        let position = self.text_position(label);
+        self.mouse(0, position, 'M');
+        self.mouse(0, position, 'm');
+    }
+
+    fn right_click_text(&mut self, label: &str) {
+        let position = self.text_position(label);
+        self.mouse(2, position, 'M');
+        self.mouse(2, position, 'm');
+    }
+
     fn spawn(home: &Path, arguments: &[&str]) -> Self {
         Self::spawn_with(home, arguments, |_| {})
     }
@@ -394,6 +680,15 @@ impl Terminal {
         home: &Path,
         arguments: &[&str],
         columns: u16,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
+        Self::spawn_with_size(home, arguments, (columns, 24), configure)
+    }
+
+    fn spawn_with_size(
+        home: &Path,
+        arguments: &[&str],
+        size: (u16, u16),
         configure: impl FnOnce(&mut Command),
     ) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
@@ -412,8 +707,8 @@ impl Terminal {
         tcsetwinsize(
             &slave,
             Winsize {
-                ws_row: 24,
-                ws_col: columns,
+                ws_row: size.1,
+                ws_col: size.0,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             },
@@ -436,6 +731,7 @@ impl Terminal {
             master: File::from(master),
             output: Vec::new(),
             deadline: Instant::now() + Duration::from_secs(5),
+            size,
         }
     }
 
@@ -542,4 +838,35 @@ fn prompts_for_the_s3_secret_without_echo_and_retries_empty_input() {
     assert!(terminal.finish().success(), "{}", terminal.output());
     assert!(!terminal.output().contains(s3::SECRET_KEY));
     assert!(!server.bucket.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn dashboard_retries_a_rejected_s3_check_without_reentering_fields() {
+    let server = s3::S3Fixture::start();
+    server.bucket.lock().unwrap().deny_read = true;
+    let home = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::spawn(home.path(), &["storage"]);
+    terminal.wait_for_screen("No destinations yet");
+    terminal.send("n");
+    terminal.wait_for_screen("New destination");
+    terminal.send("ObjectStore\t\r\x1b[B\r");
+    terminal.wait_for_screen("Bucket");
+    terminal.send(&format!(
+        "{}\t{}\t{}\t{}\t{}\x13",
+        s3::REGION,
+        s3::BUCKET,
+        s3::ACCESS_KEY,
+        s3::SECRET_KEY,
+        server.endpoint,
+    ));
+    terminal.wait_for_screen("403");
+    assert!(!home.path().join(".gib/config.toml").exists());
+    server.bucket.lock().unwrap().deny_read = false;
+    terminal.send("\x13");
+    terminal.wait_for_screen("Saved 'objectstore'.");
+    terminal.send("q");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(s3::ACCESS_KEY));
+    assert!(!terminal.output().contains(s3::SECRET_KEY));
+    assert_eq!(server.bucket.lock().unwrap().requests.len(), 2);
 }

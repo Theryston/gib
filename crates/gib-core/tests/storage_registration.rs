@@ -59,3 +59,19 @@ fn stages_a_validated_candidate_and_warns_using_its_canonical_name() {
     assert_eq!(registration.name(), "casa");
     assert_eq!(registry.get("CASA").unwrap(), "casa");
 }
+
+#[test]
+fn renaming_only_replaces_the_selected_registration() {
+    let destination = tempfile::tempdir().unwrap();
+    let candidate = || ValidatedStorage::local(destination.path().to_str().unwrap()).unwrap();
+    let mut registry = StorageRegistry::new(["Casa", "archive"]).unwrap();
+    assert!(registry.save(Some("casa"), "ARCHIVE", candidate()).is_err());
+    assert_eq!(registry.get("casa").unwrap(), "Casa");
+    assert_eq!(registry.get("archive").unwrap(), "archive");
+
+    let (saved, previous) = registry.save(Some("CASA"), "Nightly", candidate()).unwrap();
+    assert_eq!(saved.name(), "nightly");
+    assert_eq!(previous.as_deref(), Some("Casa"));
+    assert!(registry.get("casa").is_err());
+    assert_eq!(registry.get("archive").unwrap(), "archive");
+}

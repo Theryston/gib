@@ -38,6 +38,25 @@ pub(crate) fn add(
 ) -> Result<StorageRegistration, StorageRegistrationError> {
     let (registration, previous_key) =
         index(storage_table(document)?)?.add(name, candidate, warn_if_replacing)?;
+    Ok(write_entry(document, registration, previous_key))
+}
+
+pub(crate) fn save(
+    document: &mut DocumentMut,
+    previous_name: Option<&str>,
+    name: &str,
+    candidate: ValidatedStorage,
+) -> Result<StorageRegistration, StorageRegistrationError> {
+    let (registration, previous_key) =
+        index(storage_table(document)?)?.save(previous_name, name, candidate)?;
+    Ok(write_entry(document, registration, previous_key))
+}
+
+fn write_entry(
+    document: &mut DocumentMut,
+    registration: StorageRegistration,
+    previous_key: Option<String>,
+) -> StorageRegistration {
     if document.get(STORAGE).is_none() {
         document[STORAGE] = Item::Table(Table::new());
     }
@@ -51,7 +70,7 @@ pub(crate) fn add(
         registration.name(),
         Item::Table(encode(registration.settings())),
     );
-    Ok(registration)
+    registration
 }
 
 pub(crate) fn remove(
