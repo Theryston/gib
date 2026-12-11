@@ -11,13 +11,19 @@ use super::{CreateOutcome, OperationLock, StorageBackend, TRANSFER_BUFFER};
 
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+use unix::BoundRoot;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::BoundRoot;
 
 #[derive(Clone)]
 pub(super) struct LocalStorage {
     root: PathBuf,
     location: String,
-    #[cfg(unix)]
-    bound: Option<Arc<unix::BoundRoot>>,
+    #[cfg(any(unix, windows))]
+    bound: Option<Arc<BoundRoot>>,
 }
 
 impl LocalStorage {
@@ -27,7 +33,7 @@ impl LocalStorage {
         Ok(Self {
             root,
             location,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             bound: None,
         })
     }
@@ -47,8 +53,8 @@ impl StorageBackend for LocalStorage {
         Ok(Some(Arc::new(Self {
             root: path.to_owned(),
             location: self.location.clone(),
-            #[cfg(unix)]
-            bound: Some(Arc::new(unix::BoundRoot::new(path)?)),
+            #[cfg(any(unix, windows))]
+            bound: Some(Arc::new(BoundRoot::new(path)?)),
         })))
     }
 
@@ -202,6 +208,12 @@ impl LocalStorage {
         if let Some(bound) = &self.bound {
             return unix::names(&bound.directory(Path::new(prefix), false)?);
         }
+        #[cfg(windows)]
+        let _directory = self
+            .bound
+            .as_ref()
+            .map(|bound| bound.directory(Path::new(prefix), false))
+            .transpose()?;
         fs::read_dir(self.root.join(prefix))?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect()
@@ -213,6 +225,12 @@ impl LocalStorage {
             let (parent, name) = bound.object(Path::new(key), false)?;
             return unix::remove_file(&parent, &name);
         }
+        #[cfg(windows)]
+        let _directory = self
+            .bound
+            .as_ref()
+            .map(|bound| bound.parent(Path::new(key), false))
+            .transpose()?;
         let path = self.root.join(key);
         fs::remove_file(&path)?;
         #[cfg(unix)]
@@ -232,6 +250,14 @@ impl LocalStorage {
             return unix::open_file(&parent, &name, flags);
         }
         let path = self.root.join(key);
+        #[cfg(windows)]
+        if let Some(bound) = &self.bound {
+            let _directory = bound.parent(Path::new(key), create)?;
+            return windows::open_file(
+                &path,
+                fs::OpenOptions::new().read(true).write(true).create(create),
+            );
+        }
         if create {
             fs::create_dir_all(path.parent().expect("operation lock has a parent"))?;
         }
@@ -248,6 +274,11 @@ impl LocalStorage {
             let (parent, name) = bound.object(Path::new(key), false)?;
             return unix::open_file(&parent, &name, rustix::fs::OFlags::RDONLY);
         }
+        #[cfg(windows)]
+        if let Some(bound) = &self.bound {
+            let _directory = bound.parent(Path::new(key), false)?;
+            return windows::open_file(&self.root.join(key), fs::OpenOptions::new().read(true));
+        }
         regular_file(&self.root.join(key))
     }
 
@@ -261,6 +292,12 @@ impl LocalStorage {
             let (parent, name) = bound.object(Path::new(key), true)?;
             return unix::create_file(&parent, &name, write);
         }
+        #[cfg(windows)]
+        let _directory = self
+            .bound
+            .as_ref()
+            .map(|bound| bound.parent(Path::new(key), true))
+            .transpose()?;
         create_file(&self.root.join(key), write)
     }
 }

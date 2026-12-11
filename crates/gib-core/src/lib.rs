@@ -11,6 +11,8 @@ mod project;
 mod repository;
 mod snapshot;
 pub mod storage;
+#[cfg(windows)]
+mod windows_directory;
 
 pub use author::{AuthorError, validate_author};
 pub use encryption::RepositoryAccess;

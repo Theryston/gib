@@ -90,10 +90,10 @@ impl Info {
 pub(super) struct Directory {
     #[cfg(unix)]
     handle: std::fs::File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     path: PathBuf,
     #[cfg(windows)]
-    handle: std::sync::Arc<windows::DirectoryHandle>,
+    handle: crate::windows_directory::PinnedDirectory,
 }
 
 impl Directory {
