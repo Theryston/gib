@@ -128,7 +128,7 @@ fn corrects_a_missing_local_storage_path_in_the_prompt() {
 
     terminal.wait_for("Storage name");
     terminal.send("Casa\r");
-    terminal.wait_for("Storage type (local)");
+    terminal.wait_for("Storage type");
     terminal.send("local\r");
     terminal.wait_for("Local directory");
     terminal.send("backup\r");
@@ -283,4 +283,42 @@ impl Drop for Terminal {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[path = "../../gib-core/tests/support/s3.rs"]
+mod s3;
+
+#[test]
+fn prompts_for_the_s3_secret_without_echo_and_retries_empty_input() {
+    let server = s3::S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "--name",
+            "Casa",
+            "--type",
+            "s3",
+            "--region",
+            s3::REGION,
+            "--bucket",
+            s3::BUCKET,
+            "--access-key",
+            s3::ACCESS_KEY,
+            "--endpoint",
+            &server.endpoint,
+        ],
+    );
+
+    terminal.wait_for("S3 secret key");
+    terminal.send("\r");
+    terminal.wait_for("expected a nonempty S3 secret key");
+    terminal.send(&format!("{}\r", s3::SECRET_KEY));
+
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(s3::SECRET_KEY));
+    assert!(!server.bucket.lock().unwrap().requests.is_empty());
 }

@@ -7,6 +7,7 @@ use std::path::{self, Path};
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 use super::Storage;
+use super::s3::{S3Settings, S3Storage};
 
 const REGISTRY: &str = "storage";
 
@@ -14,6 +15,8 @@ const REGISTRY: &str = "storage";
 pub enum StorageSettings {
     /// An absolute directory path.
     Local { path: String },
+    /// An S3 bucket.
+    S3(S3Settings),
 }
 
 impl StorageSettings {
@@ -50,6 +53,7 @@ impl StorageSettings {
                     path: path.to_owned(),
                 })
             }
+            Some("s3") => S3Settings::from_table(table).map(Self::S3),
             _ => Err(InvalidConfig("storage needs a supported backend type")),
         }
     }
@@ -61,6 +65,7 @@ impl StorageSettings {
                 table["type"] = value("local");
                 table["path"] = value(path);
             }
+            Self::S3(settings) => settings.into_table(&mut table),
         }
         table
     }
@@ -93,13 +98,13 @@ impl StorageRegistration {
 
     /// Selects a single child as a Repository destination without initializing it.
     pub fn repository_storage(&self, child: &str) -> Result<Storage, StorageRegistrationError> {
-        let child = Path::new(child);
-        if child.file_name() != Some(child.as_os_str()) {
+        let component = Path::new(child);
+        if component.file_name() != Some(component.as_os_str()) {
             return Err(StorageRegistrationError::InvalidRepositoryName);
         }
         match &self.settings {
             StorageSettings::Local { path } => {
-                let location = Path::new(path).join(child);
+                let location = Path::new(path).join(component);
                 match fs::symlink_metadata(&location) {
                     Ok(metadata) if metadata.is_symlink() => {
                         return Err(StorageRegistrationError::InvalidRepositoryName);
@@ -110,6 +115,7 @@ impl StorageRegistration {
                 }
                 Storage::local(location).map_err(StorageRegistrationError::LocalAccess)
             }
+            StorageSettings::S3(settings) => S3Storage::select(settings, child),
         }
     }
 }
@@ -241,6 +247,8 @@ pub enum StorageRegistrationError {
     InvalidRepositoryName,
     InvalidLocalPath,
     LocalAccess(io::Error),
+    InvalidS3Settings(&'static str),
+    S3Access(io::Error),
     InvalidConfig(&'static str),
     UnknownName(String),
 }
@@ -254,7 +262,8 @@ impl fmt::Display for StorageRegistrationError {
             Self::InvalidRepositoryName => formatter.write_str("expected a Repository child name"),
             Self::InvalidLocalPath => formatter.write_str("expected a nonempty UTF-8 directory path"),
             Self::LocalAccess(error) => write!(formatter, "could not read the Local directory: {error}"),
-            Self::InvalidConfig(message) => formatter.write_str(message),
+            Self::S3Access(error) => write!(formatter, "could not read the S3 bucket: {error}"),
+            Self::InvalidConfig(message) | Self::InvalidS3Settings(message) => formatter.write_str(message),
             Self::UnknownName(name) => write!(formatter, "storage '{name}' is not registered"),
         }
     }

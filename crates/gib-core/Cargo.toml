@@ -9,12 +9,19 @@ description = "The Rust library for Gib repositories"
 
 [dependencies]
 async-trait = "0.1"
+aws-credential-types = "1"
+aws-sigv4 = { version = "1", default-features = false, features = ["sign-http", "http1"] }
 email_address = { version = "0.2", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+roxmltree = "0.21"
 tempfile.workspace = true
 tokio.workspace = true
 toml_edit = "0.25"
 uuid = "1"
 
 [dev-dependencies]
+hmac = "0.13"
+sha2 = "0.11"
 tokio = { workspace = true, features = ["macros"] }

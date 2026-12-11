@@ -1,6 +1,11 @@
+mod s3;
+
+use std::future::Future;
+
 use clap::{Arg, ArgMatches, Command};
 use gib_core::storage::{
-    StorageRegistration, StorageRegistry, StorageSettings, canonical_storage_name,
+    StorageRegistration, StorageRegistrationError, StorageRegistry, StorageSettings,
+    canonical_storage_name,
 };
 
 use crate::command::{CommandError, CommandOutput};
@@ -20,14 +25,15 @@ pub(crate) fn command() -> Command {
                     Arg::new("type")
                         .long("type")
                         .value_name("TYPE")
-                        .help("Storage backend (local)"),
+                        .help("Storage backend (local, s3)"),
                 )
                 .arg(
                     Arg::new("path")
                         .long("path")
                         .value_name("PATH")
                         .help("Local directory"),
-                ),
+                )
+                .args(s3::arguments()),
         )
         .subcommand(Command::new("list").about("List configured storage destinations"))
         .subcommand(
@@ -80,23 +86,28 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
         "Storage name",
         canonical_storage_name,
     )?;
-    mode.resolve_text(
+    let backend = mode.resolve_text(
         argument(matches, "type"),
         "storage add",
         "--type <TYPE>",
-        "Storage type (local)",
+        "Storage type (local, s3)",
         |input| match input {
-            "local" => Ok(()),
-            _ => Err("expected local"),
+            "local" => Ok("local"),
+            "s3" => Ok("s3"),
+            _ => Err("expected local or s3"),
         },
     )?;
-    let settings = mode.resolve_text(
-        argument(matches, "path"),
-        "storage add",
-        "--path <PATH>",
-        "Local directory",
-        StorageSettings::local,
-    )?;
+    let settings = match backend {
+        "local" => mode.resolve_text(
+            argument(matches, "path"),
+            "storage add",
+            "--path <PATH>",
+            "Local directory",
+            StorageSettings::local,
+        )?,
+        "s3" => s3::settings(mode, matches)?,
+        _ => unreachable!("storage backend already checked"),
+    };
 
     let registration = StorageRegistration::new(&name, settings)?;
     Preferences::discover()?.edit_document(true, |document| {
@@ -104,6 +115,18 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
         registry.add(registration, |name| mode.present_replacement_warning(name))?;
         Ok(CommandOutput::StorageAdded(registry.get(&name)?))
     })
+}
+
+pub(super) fn validate<T>(
+    future: impl Future<Output = Result<T, StorageRegistrationError>>,
+) -> Result<T, CommandError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            CommandError::Usage("could not start the storage validation runtime".to_owned())
+        })?;
+    Ok(runtime.block_on(future)?)
 }
 
 fn argument<'a>(matches: &'a ArgMatches, name: &str) -> Option<&'a str> {

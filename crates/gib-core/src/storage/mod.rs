@@ -1,10 +1,13 @@
 mod local;
 mod registration;
+mod s3;
 
 pub use registration::{
     StorageRegistration, StorageRegistrationError, StorageRegistry, StorageSettings,
     canonical_storage_name,
 };
+
+pub use s3::S3Settings;
 
 use std::fmt;
 use std::io;
