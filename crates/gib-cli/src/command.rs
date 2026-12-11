@@ -54,7 +54,7 @@ pub(crate) fn run(
             author: Preferences::discover()?.author()?,
         }),
         "backup" => crate::snapshot_command::backup(mode, matches),
-        "restore" => crate::snapshot_command::restore(matches),
+        "restore" => crate::restore_command::restore(mode, matches),
         "storage" => crate::storage_command::run(mode, matches),
         _ => unreachable!("unknown parsed command: {name}"),
     }

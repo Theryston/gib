@@ -36,6 +36,7 @@ pub struct ProjectConfig {
     storage: Option<String>,
     key: Option<RepositoryKey>,
     source: Option<PathBuf>,
+    restore_target: Option<PathBuf>,
     message: Option<String>,
     exclusions: BTreeSet<BackupExclusion>,
     tuning: BackupTuningOverrides,
@@ -124,7 +125,10 @@ impl ProjectConfig {
                             .ok_or_else(|| invalid("expected a message string"))?;
                     }
                     ("restore", "target_path") => {
-                        path(item).ok_or_else(|| invalid("expected a non-empty path string"))?;
+                        project.restore_target = Some(
+                            path(item)
+                                .ok_or_else(|| invalid("expected a non-empty path string"))?,
+                        );
                     }
                     ("backup", "compress") => {
                         project.tuning.compress = Some(
@@ -169,6 +173,23 @@ impl ProjectConfig {
             }
         }
         Ok(project)
+    }
+
+    /// The default registered storage, if configured.
+    pub fn storage(&self) -> Option<&str> {
+        self.storage.as_deref()
+    }
+
+    /// The default repository key, if configured.
+    pub fn key(&self) -> Option<&RepositoryKey> {
+        self.key.as_ref()
+    }
+
+    /// Resolves the default restore target relative to the selected project's directory.
+    pub fn restore_target(&self, project_directory: &Path) -> Option<PathBuf> {
+        self.restore_target
+            .as_ref()
+            .map(|path| project_directory.join(path))
     }
 
     /// Resolves backup options relative to the supplied invocation and project directories.
