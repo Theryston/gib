@@ -28,6 +28,8 @@ pub struct Bucket {
     pub ignore_probe_ranges: bool,
     pub pack_ranges: Vec<(usize, usize, usize)>,
     held_generation: Option<HeldGeneration>,
+    pub generation_fault: GenerationFault,
+    late_generation: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,6 +55,15 @@ pub enum PackFault {
     Overlong,
     Corrupt,
     Missing,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub enum GenerationFault {
+    #[default]
+    None,
+    LoseAcknowledgement,
+    DeliverLate,
 }
 
 pub struct S3Fixture {
@@ -112,6 +123,19 @@ impl S3Fixture {
         (observed, resume)
     }
 
+    #[allow(dead_code)]
+    pub fn deliver_late_generation(&self) -> bool {
+        let mut bucket = self.bucket.lock().unwrap();
+        let (path, bytes) = bucket.late_generation.take().expect("deferred write");
+        match bucket.objects.entry(path) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(bytes);
+                true
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(worker) = self.worker.take() {
             drop(TcpStream::connect(self.address).unwrap());
@@ -133,6 +157,9 @@ struct HeldGeneration {
 
 fn serve(mut stream: TcpStream, state: &Mutex<Bucket>, request: Request) {
     let reply = respond(state, request);
+    if reply.status.is_empty() {
+        return; // Close the connection without acknowledging the write.
+    }
     let mut header = format!(
         "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,
@@ -278,6 +305,25 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
         };
         return reply("200 OK", body.as_bytes().to_vec());
     }
+    if request.method == "GET"
+        && let Some(prefix) = request.target.strip_prefix(&format!(
+            "{BUCKET_PATH}?encoding-type=url&list-type=2&max-keys=100&prefix="
+        ))
+    {
+        // The client URL-encodes slash separators. This fixture only uses
+        // alphanumeric repository and object names with dashes and slashes.
+        let prefix = prefix.replace("%2F", "/");
+        let keys = bucket
+            .objects
+            .keys()
+            .filter_map(|key| key.strip_prefix(&format!("{BUCKET_PATH}/")))
+            .filter(|key| key.starts_with(&prefix))
+            .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+            .collect::<String>();
+        let response =
+            format!("<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>");
+        return reply("200 OK", response.into_bytes());
+    }
     if !request.target.starts_with(&format!("{BUCKET_PATH}/")) {
         return reply("404 Not Found", Vec::new());
     }
@@ -339,13 +385,12 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                 request.headers.get("if-none-match").map(String::as_str),
                 Some("*")
             );
-            if request
+            let generation = request
                 .target
                 .rsplit('/')
                 .next()
-                .is_some_and(|key| key.starts_with("generation-"))
-                && let Some(held) = bucket.held_generation.take()
-            {
+                .is_some_and(|key| key.starts_with("generation-"));
+            if generation && let Some(held) = bucket.held_generation.take() {
                 drop(bucket);
                 let _ = held.entered.send(());
                 let _ = held.held.recv_timeout(Duration::from_secs(10));
@@ -363,20 +408,40 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                 }
                 WriteConditions::Rejected => return reply("501 Not Implemented", Vec::new()),
             }
+            let fault = if generation {
+                std::mem::take(&mut bucket.generation_fault)
+            } else {
+                GenerationFault::None
+            };
+            if matches!(fault, GenerationFault::DeliverLate) {
+                assert!(
+                    bucket
+                        .late_generation
+                        .replace((request.target, request.body))
+                        .is_none()
+                );
+                return reply("", Vec::new());
+            }
             match bucket.objects.entry(request.target) {
                 std::collections::btree_map::Entry::Occupied(_) => {
                     reply("412 Precondition Failed", Vec::new())
                 }
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(request.body);
-                    reply("200 OK", Vec::new())
+                    if matches!(fault, GenerationFault::LoseAcknowledgement) {
+                        reply("", Vec::new())
+                    } else {
+                        reply("200 OK", Vec::new())
+                    }
                 }
             }
         }
         "DELETE"
             if request
                 .target
-                .starts_with(&format!("{BUCKET_PATH}/.gib-probes/")) =>
+                .starts_with(&format!("{BUCKET_PATH}/.gib-probes/"))
+                || request.target.contains("/pending/")
+                || request.target.contains("/pending-work/") =>
         {
             bucket.objects.remove(&request.target);
             reply("204 No Content", Vec::new())

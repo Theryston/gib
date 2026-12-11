@@ -412,6 +412,10 @@ pub enum SnapshotError {
     PublicationConflict {
         operation_id: BackupOperationId,
     },
+    PublicationUncertain {
+        operation_id: BackupOperationId,
+        source: Box<SnapshotError>,
+    },
     BackupCanceled {
         operation_id: Option<BackupOperationId>,
     },
@@ -448,6 +452,7 @@ impl SnapshotError {
             Self::Integrity(_) => "snapshot_integrity_error",
             Self::Catalog(_) => "historical_catalog_error",
             Self::PublicationConflict { .. } => "publication_conflict",
+            Self::PublicationUncertain { .. } => "publication_uncertain",
             Self::BackupCanceled { .. } => "backup_canceled",
             Self::BackupBusy(_) => "backup_busy",
             Self::PendingBackupNotFound(_) => "pending_backup_not_found",
@@ -495,6 +500,13 @@ impl fmt::Display for SnapshotError {
                 formatter,
                 "Another backup published a newer repository generation. Continue with --continue {operation_id}"
             ),
+            Self::PublicationUncertain {
+                operation_id,
+                source,
+            } => write!(
+                formatter,
+                "Could not confirm publication for backup {operation_id}: {source}. Check with --continue {operation_id}"
+            ),
             Self::BackupCanceled { operation_id } => {
                 formatter.write_str("Backup canceled before publication")?;
                 if let Some(id) = operation_id {
@@ -540,6 +552,7 @@ impl std::error::Error for SnapshotError {
             Self::InvalidAuthor(error) => Some(error),
             Self::InvalidTuning(error) => Some(error),
             Self::Io { source, .. } | Self::UnverifiedPublication { source, .. } => Some(source),
+            Self::PublicationUncertain { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -583,21 +596,26 @@ pub async fn backup_with_progress(
     let repository = Repository::init(storage.clone()).await?;
     request.cancellation.check(None)?;
     let checkpoint = pending::Checkpoint::new(repository.id(), id, &source, &request)?;
-    let _ownership = pending::lock(&storage, id).await?;
-    checkpoint.save(&storage).await?;
-    run_backup(
-        &storage,
-        repository.id(),
-        checkpoint,
-        source,
-        request.cancellation,
-        request.reuse_cache,
-        limits,
-        false,
-        progress,
-        start,
-    )
-    .await
+    let ownership = pending::lock(&storage, id).await?;
+    let result = async {
+        checkpoint.save(&storage).await?;
+        run_backup(
+            &storage,
+            repository.id(),
+            checkpoint,
+            source,
+            request.cancellation,
+            request.reuse_cache,
+            limits,
+            false,
+            publication::Journal::default(),
+            progress,
+            start,
+        )
+        .await
+    }
+    .await;
+    pending::unlock(&storage, id, ownership, result).await
 }
 
 async fn resume(
@@ -609,58 +627,92 @@ async fn resume(
     check_storage(storage)?;
     let repository = Repository::open(storage.clone()).await?;
     let id = pending::resolve(storage, &request.reference).await?;
-    let progress = preparing(id, start, report);
-    let load_checkpoint = || async {
-        pending::Checkpoint::load(storage, repository.id(), id)
-            .await
-            .map_err(|error| match error {
-                SnapshotError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                    SnapshotError::PendingBackupNotFound(request.reference.clone())
-                }
-                error => error,
-            })
-    };
-    let checkpoint = load_checkpoint().await?;
-    request.cancellation.check(Some(id))?;
-    let path = checkpoint.source_path()?;
-    let source = source::resolve_root(storage, request.source.as_deref().unwrap_or(&path))?;
-    checkpoint.verify_source(&source)?;
-    pending::require_match(
-        request.author.as_ref(),
-        checkpoint.author.as_ref(),
-        "author",
-    )?;
-    pending::require_match(
-        request.message.as_ref(),
-        checkpoint.message.as_ref(),
-        "--message",
-    )?;
-    if let Some(exclusions) = &request.exclusions
-        && !exclusions.is_subset(&checkpoint.exclusions()?)
-    {
-        return Err(SnapshotError::ConflictingBackupOption("--ignore"));
+    let repository_id = repository.id();
+    let mut progress = preparing(id, start, report);
+    let inspect = || publication::inspect(storage, repository_id, id);
+    if let publication::Recovery::Committed(outcome) = inspect().await? {
+        return Ok(backup_outcome(
+            repository_id,
+            id,
+            outcome,
+            Vec::new(),
+            start,
+        ));
     }
-    let limits = checkpoint
-        .resume_tuning(request.tuning)?
-        .limits()
-        .map_err(SnapshotError::InvalidTuning)?;
+    let checkpoint = match pending::Checkpoint::load(storage, repository_id, id).await {
+        Ok(checkpoint) => checkpoint,
+        Err(SnapshotError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            // The first check can race with another owner committing and
+            // cleaning up the pending work.
+            if let publication::Recovery::Committed(outcome) = inspect().await? {
+                return Ok(backup_outcome(
+                    repository_id,
+                    id,
+                    outcome,
+                    Vec::new(),
+                    start,
+                ));
+            }
+            return Err(SnapshotError::PendingBackupNotFound(request.reference));
+        }
+        Err(error) => return Err(error),
+    };
     verify_publication(storage).await?;
-    let _ownership = pending::lock(storage, id).await?;
-    // Another execution may have finished while these inputs were validated.
-    let checkpoint = load_checkpoint().await?;
-    run_backup(
-        storage,
-        repository.id(),
-        checkpoint,
-        source,
-        request.cancellation,
-        request.reuse_cache,
-        limits,
-        true,
-        progress,
-        start,
-    )
-    .await
+    let ownership = pending::lock(storage, id).await?;
+    let result = async {
+        let journal = match inspect().await? {
+            publication::Recovery::Committed(outcome) => {
+                let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
+                return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
+            }
+            publication::Recovery::Awaiting(proposal) => {
+                progress.phase(BackupPhase::Publishing);
+                let outcome = proposal.recovered(proposal.commit(storage).await?);
+                let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
+                return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
+            }
+            publication::Recovery::Ready(journal) => journal,
+        };
+        request.cancellation.check(Some(id))?;
+        let path = checkpoint.source_path()?;
+        let source = source::resolve_root(storage, request.source.as_deref().unwrap_or(&path))?;
+        checkpoint.verify_source(&source)?;
+        pending::require_match(
+            request.author.as_ref(),
+            checkpoint.author.as_ref(),
+            "author",
+        )?;
+        pending::require_match(
+            request.message.as_ref(),
+            checkpoint.message.as_ref(),
+            "--message",
+        )?;
+        if let Some(exclusions) = &request.exclusions
+            && !exclusions.is_subset(&checkpoint.exclusions()?)
+        {
+            return Err(SnapshotError::ConflictingBackupOption("--ignore"));
+        }
+        let limits = checkpoint
+            .resume_tuning(request.tuning)?
+            .limits()
+            .map_err(SnapshotError::InvalidTuning)?;
+        run_backup(
+            storage,
+            repository.id(),
+            checkpoint,
+            source,
+            request.cancellation,
+            request.reuse_cache,
+            limits,
+            true,
+            journal,
+            progress,
+            start,
+        )
+        .await
+    }
+    .await;
+    pending::unlock(storage, id, ownership, result).await
 }
 
 async fn verify_publication(storage: &Storage) -> Result<(), SnapshotError> {
@@ -704,6 +756,7 @@ async fn run_backup(
     reuse_cache: bool,
     limits: tuning::Limits,
     continuing: bool,
+    journal: publication::Journal,
     mut progress: Progress<impl FnMut(BackupProgress)>,
     start: Instant,
 ) -> Result<BackupOutcome, SnapshotError> {
@@ -771,10 +824,27 @@ async fn run_backup(
         reusable.records,
         reusable.damaged_packs,
         &cancellation,
+        journal,
     )
     .await?;
-    let cleanup_warnings = work.finish(operation_id).await;
-    Ok(BackupOutcome {
+    let cleanup = work.finish(operation_id).await;
+    Ok(backup_outcome(
+        repository_id,
+        operation_id,
+        outcome,
+        cleanup,
+        start,
+    ))
+}
+
+fn backup_outcome(
+    repository_id: RepositoryId,
+    operation_id: BackupOperationId,
+    outcome: publication::Published,
+    cleanup_warnings: Vec<String>,
+    start: Instant,
+) -> BackupOutcome {
+    BackupOutcome {
         repository_id,
         operation_id,
         snapshot_id: outcome.id,
@@ -789,7 +859,7 @@ async fn run_backup(
         warnings: outcome.warnings,
         cleanup_warnings,
         elapsed: start.elapsed(),
-    })
+    }
 }
 
 /// Restores verified entries from a committed snapshot into the target directory.

@@ -1373,3 +1373,44 @@ fn restores_native_windows_readonly_metadata_and_preserves_a_locked_target() {
     drop(locked);
     fs::set_permissions(restored, writable).unwrap();
 }
+
+#[test]
+fn continuing_a_committed_operation_returns_its_original_snapshot() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), b"original").unwrap();
+    let first = fixture.backup();
+    fs::write(source.join("report"), b"newer").unwrap();
+    let second = fixture.backup();
+    fs::remove_dir_all(source).unwrap();
+
+    let operation = first["operation_id"].as_str().unwrap();
+    for reference in [operation, &operation[..12]] {
+        let replay = success(
+            fixture
+                .command()
+                .args([
+                    "backup",
+                    "-s",
+                    "local",
+                    "-k",
+                    "work",
+                    "--continue",
+                    reference,
+                ])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(replay["operation_id"], first["operation_id"]);
+        assert_eq!(replay["snapshot_id"], first["snapshot_id"]);
+        assert_eq!(replay["file_count"], first["file_count"]);
+        assert_eq!(replay["logical_bytes"], first["logical_bytes"]);
+        assert_eq!(replay["uploaded_bytes"], 0);
+    }
+
+    let destination = fixture.root().join("latest");
+    let latest = success(fixture.restore("latest", &destination).output().unwrap());
+    assert_eq!(latest["snapshot_id"], second["snapshot_id"]);
+    assert_eq!(fs::read(destination.join("report")).unwrap(), b"newer");
+}
