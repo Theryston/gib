@@ -25,12 +25,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::encryption::Encryption;
+
 use self::local::LocalStorage;
 
 /// A storage location scoped to the output of one Gib repository.
 #[derive(Clone)]
 pub struct Storage {
     pub(crate) backend: Arc<dyn StorageBackend>,
+    pub(crate) encryption: Option<Arc<Encryption>>,
 }
 
 impl Storage {
@@ -48,6 +51,7 @@ impl Storage {
     pub(crate) fn new(backend: impl StorageBackend + 'static) -> Self {
         Self {
             backend: Arc::new(backend),
+            encryption: None,
         }
     }
 }
@@ -113,13 +117,21 @@ pub(crate) trait StorageBackend: Send + Sync {
     }
 
     /// Claims an operation using the same verified atomic create as publication.
-    async fn try_lock_operation(&self, id: &str) -> io::Result<OperationLock> {
-        operation::acquire(self, id).await
+    async fn try_lock_operation(
+        &self,
+        id: &str,
+        encryption: Option<&Encryption>,
+    ) -> io::Result<OperationLock> {
+        operation::acquire(self, id, encryption).await
     }
 
     /// Inspects ownership without changing repository state.
-    async fn operation_is_active(&self, id: &str) -> io::Result<bool> {
-        operation::active(self, id).await
+    async fn operation_is_active(
+        &self,
+        id: &str,
+        encryption: Option<&Encryption>,
+    ) -> io::Result<bool> {
+        operation::active(self, id, encryption).await
     }
 
     /// Returns a label suitable for user-facing errors and diagnostics.

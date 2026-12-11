@@ -10,6 +10,7 @@ use sha2::{Digest as _, Sha256};
 use super::native::{EntryMetadata, NativeString};
 use super::{BackupOperationId, SnapshotError, SnapshotId};
 use crate::Storage;
+use crate::encryption::METADATA_OVERHEAD;
 use crate::storage::CreateOutcome;
 
 pub(super) const TREE: &str = "tree";
@@ -27,6 +28,13 @@ pub(super) struct Digest([u8; 32]);
 impl Digest {
     pub(super) fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    pub(super) fn object(storage: &Storage, kind: &str, bytes: &[u8]) -> Self {
+        match &storage.encryption {
+            Some(encryption) => Self(encryption.digest(kind, bytes)),
+            None => Self::of(bytes),
+        }
     }
 
     pub(super) fn from_sha256(hash: Sha256) -> Self {
@@ -348,39 +356,112 @@ pub(super) async fn write_object<T: Serialize>(
     uploaded: &mut u64,
 ) -> Result<Digest, SnapshotError> {
     let bytes = encode(value)?;
-    let digest = Digest::of(&bytes);
-    write_bytes(storage, kind, digest, &bytes, uploaded).await?;
-    Ok(digest)
+    write_bytes(storage, kind, bytes, uploaded).await
 }
 
 pub(super) async fn write_bytes(
     storage: &Storage,
     kind: &str,
-    digest: Digest,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     uploaded: &mut u64,
-) -> Result<(), SnapshotError> {
+) -> Result<Digest, SnapshotError> {
+    let digest = Digest::object(storage, kind, &bytes);
     let key = object_key(kind, digest);
+    let sealed = if storage.encryption.is_some() {
+        seal_metadata(storage, &key, bytes)?
+    } else {
+        bytes
+    };
     let outcome = storage
         .backend
-        .create_if_absent(&key, bytes)
+        .create_if_absent(&key, &sealed)
         .await
         .map_err(|error| storage_error(storage, &key, error))?;
     if outcome == CreateOutcome::Created {
-        *uploaded += bytes.len() as u64;
+        *uploaded += sealed.len() as u64;
     } else {
-        let existing = storage
+        let mut existing = storage
             .backend
-            .read_prefix(&key, bytes.len().saturating_add(1))
+            .read_prefix(&key, sealed.len() + 1)
             .await
-            .map_err(|error| storage_error(storage, &key, error))?;
-        if existing.as_deref() != Some(bytes) {
+            .map_err(|error| storage_error(storage, &key, error))?
+            .ok_or_else(|| SnapshotError::Integrity(format!("missing {key}")))?;
+        let matches = if storage.encryption.is_some() {
+            existing.len() == sealed.len()
+                && Digest::object(storage, kind, open_metadata(storage, &key, &mut existing)?)
+                    == digest
+        } else {
+            existing == sealed
+        };
+        if !matches {
             return Err(SnapshotError::Integrity(format!(
                 "stored {key} does not match the sealed object"
             )));
         }
     }
-    Ok(())
+    Ok(digest)
+}
+
+pub(super) fn control_limit(storage: &Storage) -> usize {
+    METADATA_LIMIT
+        + if storage.encryption.is_some() {
+            METADATA_OVERHEAD
+        } else {
+            32
+        }
+        + 1
+}
+
+pub(super) fn seal_control<T: Serialize>(
+    storage: &Storage,
+    key: &str,
+    value: &T,
+) -> Result<Vec<u8>, SnapshotError> {
+    let bytes = encode(value)?;
+    if storage.encryption.is_some() {
+        return seal_metadata(storage, key, bytes);
+    }
+    Ok([Digest::of(&bytes).as_bytes().as_slice(), &bytes].concat())
+}
+
+pub(super) fn open_control<T: DeserializeOwned>(
+    storage: &Storage,
+    key: &str,
+    mut bytes: Vec<u8>,
+) -> Result<T, SnapshotError> {
+    let body = if storage.encryption.is_some() {
+        open_metadata(storage, key, &mut bytes)?
+    } else {
+        let invalid = || SnapshotError::Integrity(format!("invalid {key}"));
+        let (checksum, payload) = bytes.split_first_chunk::<32>().ok_or_else(invalid)?;
+        if payload.len() > METADATA_LIMIT || Digest::of(payload).as_bytes() != checksum {
+            return Err(invalid());
+        }
+        payload
+    };
+    decode(key, body)
+}
+
+fn seal_metadata(storage: &Storage, key: &str, bytes: Vec<u8>) -> Result<Vec<u8>, SnapshotError> {
+    storage
+        .encryption
+        .as_ref()
+        .expect("encrypted storage")
+        .seal_metadata(key, bytes)
+        .map_err(|error| storage_error(storage, key, error))
+}
+
+fn open_metadata<'a>(
+    storage: &Storage,
+    key: &str,
+    bytes: &'a mut [u8],
+) -> Result<&'a [u8], SnapshotError> {
+    storage
+        .encryption
+        .as_ref()
+        .expect("encrypted storage")
+        .open_metadata(key, bytes, METADATA_LIMIT)
+        .map_err(|_| SnapshotError::Integrity(format!("authentication failed for {key}")))
 }
 
 pub(super) async fn verify_file(
@@ -419,16 +500,22 @@ pub(super) async fn load_object<T: DeserializeOwned>(
     digest: Digest,
 ) -> Result<T, SnapshotError> {
     let key = object_key(kind, digest);
-    let bytes = storage
+    let overhead = storage.encryption.as_ref().map_or(0, |_| METADATA_OVERHEAD);
+    let mut bytes = storage
         .backend
-        .read_prefix(&key, METADATA_LIMIT + 1)
+        .read_prefix(&key, METADATA_LIMIT + overhead + 1)
         .await
         .map_err(|error| storage_error(storage, &key, error))?
         .ok_or_else(|| SnapshotError::Integrity(format!("missing {key}")))?;
-    if bytes.len() > METADATA_LIMIT || Digest::of(&bytes) != digest {
+    let bytes = if storage.encryption.is_some() {
+        open_metadata(storage, &key, &mut bytes)?
+    } else {
+        &bytes
+    };
+    if bytes.len() > METADATA_LIMIT || Digest::object(storage, kind, bytes) != digest {
         return Err(SnapshotError::Integrity(format!(
             "checksum mismatch for {key}"
         )));
     }
-    decode(&key, &bytes)
+    decode(&key, bytes)
 }

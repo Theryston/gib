@@ -80,14 +80,17 @@ fn shard(shards: &[(u8, Digest)], key: u8) -> Option<Digest> {
         .map(|index| shards[index].1)
 }
 
-#[derive(Default)]
-struct Prepared {
+struct Prepared<'a> {
+    storage: &'a Storage,
     pages: BTreeMap<Digest, Page>,
 }
 
-impl Prepared {
-    fn build(tree: Tree) -> Result<(Self, Digest), SnapshotError> {
-        let mut built = Self::default();
+impl<'a> Prepared<'a> {
+    fn build(storage: &'a Storage, tree: Tree) -> Result<(Self, Digest), SnapshotError> {
+        let mut built = Self {
+            storage,
+            pages: BTreeMap::new(),
+        };
         let mut directories = BTreeMap::<RelativePath, Vec<PageEntry>>::new();
         // Every descendant sorts after its parent, so the reverse walk seals
         // each child directory before the page which references it.
@@ -162,7 +165,7 @@ impl Prepared {
                 shards,
             }
         };
-        let digest = Digest::of(&format::encode(&page)?);
+        let digest = Digest::object(self.storage, format::TREE, &format::encode(&page)?);
         self.pages.insert(digest, page);
         Ok(digest)
     }
@@ -189,7 +192,7 @@ pub(super) async fn stage(
     previous: Option<Digest>,
     uploaded: &mut u64,
 ) -> Result<(Digest, TreeChange), SnapshotError> {
-    let (prepared, root) = Prepared::build(tree)?;
+    let (prepared, root) = Prepared::build(storage, tree)?;
     if previous == Some(root) {
         return Ok((root, TreeChange::Unchanged));
     }
@@ -232,7 +235,7 @@ pub(super) async fn stage(
 
 struct Comparison<'a> {
     storage: &'a Storage,
-    prepared: &'a Prepared,
+    prepared: &'a Prepared<'a>,
     needed: &'a mut BTreeSet<Digest>,
 }
 

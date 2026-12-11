@@ -49,6 +49,50 @@ fn corrects_an_invalid_prompt_value_in_place_and_saves_it() {
 }
 
 #[test]
+fn confirms_a_hidden_new_repository_password_but_unlocks_with_one_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("source")).unwrap();
+    std::fs::write(home.path().join("source/private"), "personal file").unwrap();
+    let registered = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args([
+            "--mode", "json", "storage", "add", "--name", "local", "--type", "local", "--path",
+            "storage",
+        ])
+        .output()
+        .unwrap();
+    assert!(registered.status.success(), "{registered:?}");
+
+    let command = ["backup", "-s", "local", "-k", "work", "-r", "source"];
+    let password = "private-PTY-test-input";
+    let mut first = Terminal::spawn_with(
+        home.path(),
+        &[&command[..], &["--encrypt"]].concat(),
+        |cli| {
+            cli.current_dir(home.path());
+        },
+    );
+    first.wait_for("New repository password");
+    first.send(&format!("{password}\r"));
+    first.wait_for("Confirm repository password");
+    assert!(!home.path().join("storage/work/.gib-repository").exists());
+    first.send(&format!("{password}\r"));
+    assert!(first.finish().success(), "{}", first.output());
+    assert!(!first.output().contains(password));
+
+    let mut next = Terminal::spawn_with(home.path(), &command, |cli| {
+        cli.current_dir(home.path());
+    });
+    next.wait_for("Repository password");
+    next.send(&format!("{password}\r"));
+    assert!(next.finish().success(), "{}", next.output());
+    assert!(!next.output().contains(password));
+    assert!(!next.output().contains("Confirm repository password"));
+}
+
+#[test]
 fn keyboard_cancellation_preserves_the_author_preference() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join(".gib/config.toml");

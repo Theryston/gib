@@ -20,7 +20,18 @@ impl RestoreSnapshot {
     /// Resolves an exact ID, unique prefix, or `latest` in the repository's commit order.
     pub async fn open(storage: Storage, reference: &str) -> Result<Self, SnapshotError> {
         check_storage(&storage)?;
-        let repository_id = Repository::open(storage.clone()).await?.id();
+        let repository = Repository::open(storage).await?;
+        Self::open_with_repository(repository, reference).await
+    }
+
+    /// Pins a committed snapshot in the caller's unlocked repository session.
+    pub async fn open_with_repository(
+        repository: Repository,
+        reference: &str,
+    ) -> Result<Self, SnapshotError> {
+        let repository_id = repository.id();
+        let storage = repository.storage;
+        check_storage(&storage)?;
         let manifest = publication::find_snapshot(&storage, repository_id, reference).await?;
         Ok(Self {
             storage,
@@ -170,7 +181,9 @@ impl RestorePlan {
 
 /// Inspects one committed snapshot and its destination without writing.
 pub async fn plan_restore(request: RestoreRequest) -> Result<RestorePlan, SnapshotError> {
-    let snapshot = RestoreSnapshot::open(request.storage, &request.reference).await?;
+    check_storage(&request.storage)?;
+    let repository = Repository::open_with_access(request.storage, &request.access).await?;
+    let snapshot = RestoreSnapshot::open_with_repository(repository, &request.reference).await?;
     let mut plan = snapshot.plan(request.target, request.only).await?;
     plan.overwrite = request.overwrite;
     Ok(plan)
@@ -184,6 +197,14 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
 /// Returns exact committed snapshot IDs in newest-first commit order.
 pub async fn committed_snapshots(storage: Storage) -> Result<Vec<SnapshotId>, SnapshotError> {
     check_storage(&storage)?;
-    let repository = Repository::open(storage.clone()).await?;
-    publication::snapshot_ids(&storage, repository.id()).await
+    let repository = Repository::open(storage).await?;
+    repository.committed_snapshots().await
+}
+
+impl Repository {
+    /// Lists exact committed snapshot IDs using this unlocked session.
+    pub async fn committed_snapshots(&self) -> Result<Vec<SnapshotId>, SnapshotError> {
+        check_storage(&self.storage)?;
+        publication::snapshot_ids(&self.storage, self.id()).await
+    }
 }

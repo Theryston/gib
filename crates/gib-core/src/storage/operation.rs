@@ -3,7 +3,8 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CreateOutcome, StorageBackend};
+use super::{CreateOutcome, Storage, StorageBackend};
+use crate::encryption::{Encryption, METADATA_OVERHEAD};
 
 pub(crate) enum OperationLock {
     Local { _file: File },
@@ -90,12 +91,13 @@ impl ProcessIdentity {
 pub(super) async fn acquire(
     storage: &(impl StorageBackend + ?Sized),
     id: &str,
+    encryption: Option<&Encryption>,
 ) -> io::Result<OperationLock> {
     loop {
-        let sequence = match latest_slot(storage, id).await? {
+        let sequence = match latest_slot(storage, id, encryption).await? {
             Slot::Active => return Ok(OperationLock::Busy),
             Slot::Abandoned(release) => {
-                release_remote(storage, &release).await?;
+                release_remote(storage, &release, encryption).await?;
                 continue;
             }
             Slot::Available(sequence) => sequence,
@@ -109,45 +111,62 @@ pub(super) async fn acquire(
             process: ProcessIdentity::current(id),
         };
         let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let bytes = encode_owner(&claim, bytes, encryption)?;
         match storage.create_if_absent(&claim, &bytes).await {
             Ok(CreateOutcome::Created) => return Ok(OperationLock::Remote(release)),
             Ok(CreateOutcome::AlreadyExists) => continue,
             Err(error) => {
-                if matches!(read_claim(storage, &claim).await, Ok(Some(owner)) if owner.token == token)
+                if matches!(read_claim(storage, &claim, encryption).await, Ok(Some(owner)) if owner.token == token)
                 {
                     return Ok(OperationLock::Remote(release));
                 }
                 // If the create is still in flight, release only this token.
-                let _ = release_remote(storage, &release).await;
+                let _ = release_remote(storage, &release, encryption).await;
                 return Err(error);
             }
         }
     }
 }
 
-pub(super) async fn active(storage: &(impl StorageBackend + ?Sized), id: &str) -> io::Result<bool> {
-    Ok(matches!(latest_slot(storage, id).await?, Slot::Active))
+pub(super) async fn active(
+    storage: &(impl StorageBackend + ?Sized),
+    id: &str,
+    encryption: Option<&Encryption>,
+) -> io::Result<bool> {
+    Ok(matches!(
+        latest_slot(storage, id, encryption).await?,
+        Slot::Active
+    ))
 }
 
 impl OperationLock {
-    pub(crate) async fn release(self, storage: &dyn StorageBackend) -> io::Result<()> {
+    pub(crate) async fn release(self, storage: &Storage) -> io::Result<()> {
         if let Self::Remote(key) = self {
-            return release_remote(storage, &key).await;
+            return release_remote(
+                storage.backend.as_ref(),
+                &key,
+                storage.encryption.as_deref(),
+            )
+            .await;
         }
         Ok(())
     }
 }
 
-async fn latest_slot(storage: &(impl StorageBackend + ?Sized), id: &str) -> io::Result<Slot> {
+async fn latest_slot(
+    storage: &(impl StorageBackend + ?Sized),
+    id: &str,
+    encryption: Option<&Encryption>,
+) -> io::Result<Slot> {
     let mut sequence = 1_u64;
     // Each release names its claim and is immutable. A delayed request
     // from an old owner cannot remove or release a successor's claim.
     loop {
-        let Some(claim) = read_claim(storage, &claim_key(id, sequence)).await? else {
+        let Some(claim) = read_claim(storage, &claim_key(id, sequence), encryption).await? else {
             return Ok(Slot::Available(sequence));
         };
         let release = release_key(id, sequence, claim.token);
-        if !released(storage, &release).await? {
+        if !released(storage, &release, encryption).await? {
             if claim.process.is_some_and(|owner| owner.has_exited(id)) {
                 return Ok(Slot::Abandoned(release));
             }
@@ -162,43 +181,83 @@ async fn latest_slot(storage: &(impl StorageBackend + ?Sized), id: &str) -> io::
 async fn read_claim(
     storage: &(impl StorageBackend + ?Sized),
     key: &str,
+    encryption: Option<&Encryption>,
 ) -> io::Result<Option<Claim>> {
-    let Some(bytes) = storage.read_prefix(key, CLAIM_LIMIT + 1).await? else {
+    let Some(mut bytes) = read_owner(storage, key, CLAIM_LIMIT, encryption).await? else {
         return Ok(None);
     };
-    if bytes.len() > CLAIM_LIMIT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid operation claim",
-        ));
-    }
-    serde_json::from_slice(&bytes)
+    let body = decode_owner(key, &mut bytes, CLAIM_LIMIT, encryption)?;
+    serde_json::from_slice(body)
         .map(Some)
         .map_err(io::Error::other)
 }
 
-async fn released(storage: &(impl StorageBackend + ?Sized), key: &str) -> io::Result<bool> {
-    match storage.read_prefix(key, 2).await?.as_deref() {
-        Some(b"1") => Ok(true),
-        None => Ok(false),
-        Some(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid operation release",
-        )),
+async fn released(
+    storage: &(impl StorageBackend + ?Sized),
+    key: &str,
+    encryption: Option<&Encryption>,
+) -> io::Result<bool> {
+    let Some(mut bytes) = read_owner(storage, key, 1, encryption).await? else {
+        return Ok(false);
+    };
+    if decode_owner(key, &mut bytes, 1, encryption)? == b"1" {
+        return Ok(true);
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid operation release",
+    ))
 }
 
-async fn release_remote(storage: &(impl StorageBackend + ?Sized), key: &str) -> io::Result<()> {
-    match storage.create_if_absent(key, b"1").await {
+async fn release_remote(
+    storage: &(impl StorageBackend + ?Sized),
+    key: &str,
+    encryption: Option<&Encryption>,
+) -> io::Result<()> {
+    let bytes = encode_owner(key, vec![b'1'], encryption)?;
+    match storage.create_if_absent(key, &bytes).await {
         Ok(CreateOutcome::Created) => Ok(()),
         previous => {
-            if released(storage, key).await? {
+            if released(storage, key, encryption).await? {
                 return Ok(());
             }
             Err(previous
                 .err()
                 .unwrap_or_else(|| io::Error::other("Operation release could not be confirmed")))
         }
+    }
+}
+
+async fn read_owner(
+    storage: &(impl StorageBackend + ?Sized),
+    key: &str,
+    limit: usize,
+    encryption: Option<&Encryption>,
+) -> io::Result<Option<Vec<u8>>> {
+    let overhead = encryption.map_or(0, |_| METADATA_OVERHEAD);
+    storage.read_prefix(key, limit + overhead + 1).await
+}
+
+fn encode_owner(key: &str, bytes: Vec<u8>, encryption: Option<&Encryption>) -> io::Result<Vec<u8>> {
+    match encryption {
+        Some(encryption) => encryption.seal_metadata(key, bytes),
+        None => Ok(bytes),
+    }
+}
+
+fn decode_owner<'a>(
+    key: &str,
+    bytes: &'a mut [u8],
+    limit: usize,
+    encryption: Option<&Encryption>,
+) -> io::Result<&'a [u8]> {
+    match encryption {
+        Some(encryption) => encryption.open_metadata(key, bytes, limit),
+        None if bytes.len() <= limit => Ok(bytes),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid operation object",
+        )),
     }
 }
 

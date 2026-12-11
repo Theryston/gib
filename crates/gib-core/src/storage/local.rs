@@ -77,7 +77,11 @@ impl StorageBackend for LocalStorage {
         .map_err(io::Error::other)?
     }
 
-    async fn try_lock_operation(&self, id: &str) -> io::Result<OperationLock> {
+    async fn try_lock_operation(
+        &self,
+        id: &str,
+        _encryption: Option<&crate::encryption::Encryption>,
+    ) -> io::Result<OperationLock> {
         let path = self.root.join("operation-locks").join(id);
         task::spawn_blocking(move || {
             fs::create_dir_all(path.parent().expect("operation lock has a parent"))?;
@@ -93,7 +97,11 @@ impl StorageBackend for LocalStorage {
         .map_err(io::Error::other)?
     }
 
-    async fn operation_is_active(&self, id: &str) -> io::Result<bool> {
+    async fn operation_is_active(
+        &self,
+        id: &str,
+        _encryption: Option<&crate::encryption::Encryption>,
+    ) -> io::Result<bool> {
         let path = self.root.join("operation-locks").join(id);
         task::spawn_blocking(move || {
             match fs::OpenOptions::new().read(true).write(true).open(path) {

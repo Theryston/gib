@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use gib_core::storage::{StorageRegistrationError, canonical_storage_name};
-use gib_core::{RepositoryKey, RestorePlan, RestoreSnapshot, SnapshotError, committed_snapshots};
+use gib_core::{Repository, RepositoryKey, RestorePlan, RestoreSnapshot, SnapshotError};
 use inquire::{Confirm, InquireError};
 
 use crate::command::{CommandError, CommandOutput};
+use crate::credentials::repository_access;
 use crate::mode::Mode;
 use crate::preferences::Preferences;
 use crate::snapshot_command::{
@@ -125,10 +126,13 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
         None => mode.resolve_text(None, "restore", "--key <KEY>", "Repository key", str::parse)?,
     };
     let storage = select_repository(&registrations, &name, &key)?;
+    let access = repository_access(mode, args, &storage, false)?;
+    let repository = run(async { Ok(Repository::open_with_access(storage, &access).await?) })?;
+    drop(access);
     let reference = match reference {
         Some(reference) => reference.clone(),
         None => {
-            let ids = run(committed_snapshots(storage.clone()))?;
+            let ids = run(repository.committed_snapshots())?;
             if ids.is_empty() {
                 return Err(SnapshotError::SnapshotNotFound("latest".to_owned()).into());
             }
@@ -141,7 +145,9 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
             .to_string()
         }
     };
-    let snapshot = run(RestoreSnapshot::open(storage, &reference))?;
+    let snapshot = run(RestoreSnapshot::open_with_repository(
+        repository, &reference,
+    ))?;
 
     let target = match target {
         Some(target) => target,

@@ -16,7 +16,7 @@ use super::{
     locator, pack,
 };
 use crate::storage::{CreateOutcome, OperationLock};
-use crate::{BackupExclusion, BackupOutcome, Repository, RepositoryId, Storage};
+use crate::{BackupExclusion, BackupOutcome, Repository, RepositoryAccess, RepositoryId, Storage};
 
 const VERSION: u32 = 1;
 const HEADERS: &str = "pending/";
@@ -83,6 +83,7 @@ impl PendingBackups {
 #[derive(Clone, Debug)]
 pub struct ContinueBackupRequest {
     pub(super) storage: Storage,
+    pub(super) access: RepositoryAccess,
     pub(super) reference: String,
     pub(super) source: Option<PathBuf>,
     pub(super) author: Option<String>,
@@ -97,6 +98,7 @@ impl ContinueBackupRequest {
     pub fn new(storage: Storage, operation: impl Into<String>) -> Self {
         Self {
             storage,
+            access: RepositoryAccess::default(),
             reference: operation.into(),
             source: None,
             author: None,
@@ -106,6 +108,12 @@ impl ContinueBackupRequest {
             cancellation: BackupCancellation::default(),
             reuse_cache: true,
         }
+    }
+
+    /// Supplies credentials to unlock the pending operation's repository.
+    pub fn with_access(mut self, access: RepositoryAccess) -> Self {
+        self.access = access;
+        self
     }
 
     /// Verifies an explicitly supplied source against the pending operation.
@@ -150,9 +158,17 @@ impl ContinueBackupRequest {
 
 /// Lists pending operations in an existing repository without creating it.
 pub async fn pending_backups(storage: Storage) -> Result<PendingBackups, SnapshotError> {
+    pending_backups_with_access(storage, &RepositoryAccess::default()).await
+}
+
+/// Lists pending operations after unlocking the repository.
+pub async fn pending_backups_with_access(
+    storage: Storage,
+    access: &RepositoryAccess,
+) -> Result<PendingBackups, SnapshotError> {
     super::check_storage(&storage)?;
-    let repository = Repository::open(storage.clone()).await?;
-    let storage = &storage;
+    let repository = Repository::open_with_access(storage, access).await?;
+    let storage = &repository.storage;
     let mut keys = list(storage, HEADERS).await?;
     keys.sort_unstable();
     keys.dedup();
@@ -178,7 +194,7 @@ pub async fn pending_backups(storage: Storage) -> Result<PendingBackups, Snapsho
             let source = header.source_path()?;
             let active = storage
                 .backend
-                .operation_is_active(&id.to_string())
+                .operation_is_active(&id.to_string(), storage.encryption.as_deref())
                 .await
                 .map_err(|error| format::storage_error(storage, &key, error))?;
             Ok::<_, SnapshotError>(Some((source, active)))
@@ -421,7 +437,7 @@ pub(super) async fn lock(
 ) -> Result<OperationLock, SnapshotError> {
     match storage
         .backend
-        .try_lock_operation(&id.to_string())
+        .try_lock_operation(&id.to_string(), storage.encryption.as_deref())
         .await
         .map_err(|error| format::storage_error(storage, &header_key(id), error))?
     {
@@ -436,7 +452,7 @@ pub(super) async fn unlock(
     lock: OperationLock,
     mut result: Result<BackupOutcome, SnapshotError>,
 ) -> Result<BackupOutcome, SnapshotError> {
-    if let Err(error) = lock.release(storage.backend.as_ref()).await
+    if let Err(error) = lock.release(storage).await
         && let Ok(outcome) = &mut result
     {
         outcome.cleanup_warnings.push(format!(
@@ -464,7 +480,7 @@ pub(super) async fn finish_committed(storage: &Storage, id: BackupOperationId) -
             Err(error) => return Err(error),
         };
         let mut warnings = Work::new(storage, id).finish_recovered(id).await;
-        if let Err(error) = ownership.release(storage.backend.as_ref()).await {
+        if let Err(error) = ownership.release(storage).await {
             warnings.push(format!(
                 "Could not release ownership for backup {id}: {error}"
             ));
@@ -574,7 +590,7 @@ impl<'a> Work<'a> {
             let key = format::object_key(format::PACK, digest);
             if records.values().all(|record| {
                 record.pack == digest
-                    && pack::valid_reference(record)
+                    && pack::valid_reference(self.storage, record)
                     && record
                         .offset
                         .checked_add(record.length)
@@ -618,7 +634,7 @@ impl<'a> Work<'a> {
                 let mut bytes = 0u64;
                 for chunk in chunks {
                     let record = match current.get(*chunk).await? {
-                        Some(record) if pack::valid_reference(&record) => record,
+                        Some(record) if pack::valid_reference(self.storage, &record) => record,
                         _ => {
                             if let Some(record) = reusable.records.get(chunk) {
                                 *record
@@ -629,9 +645,8 @@ impl<'a> Work<'a> {
                         }
                     };
                     bytes = bytes.saturating_add(
-                        record
-                            .decoded_length
-                            .map_or(record.length, |length| length as u64),
+                        pack::logical_length(self.storage, &record)
+                            .expect("validated pack reference"),
                     );
                 }
                 if available && bytes == *length {
@@ -684,7 +699,7 @@ impl<'a> Work<'a> {
                 if let Some(bytes) = bytes {
                     stage
                         .files
-                        .push(self.write_page("files", &bytes, uploaded).await?);
+                        .push(self.write_page("files", bytes, uploaded).await?);
                 }
                 group = &group[count..];
             }
@@ -716,7 +731,7 @@ impl<'a> Work<'a> {
                     .collect(),
             };
             let bytes = format::encode(&page)?;
-            self.write_page("packs", &bytes, uploaded).await?;
+            self.write_page("packs", bytes, uploaded).await?;
         }
         Ok(())
     }
@@ -724,12 +739,11 @@ impl<'a> Work<'a> {
     async fn write_page(
         &mut self,
         name: &str,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         uploaded: &mut u64,
     ) -> Result<Digest, SnapshotError> {
         let kind = self.kind(name);
-        let digest = Digest::of(bytes);
-        format::write_bytes(self.storage, &kind, digest, bytes, uploaded).await?;
+        let digest = format::write_bytes(self.storage, &kind, bytes, uploaded).await?;
         self.keys.insert(format::object_key(&kind, digest));
         Ok(digest)
     }
@@ -812,19 +826,13 @@ pub(super) async fn read_optional_checked<T: DeserializeOwned>(
 ) -> Result<Option<T>, SnapshotError> {
     let Some(bytes) = storage
         .backend
-        .read_prefix(key, format::METADATA_LIMIT + 33)
+        .read_prefix(key, format::control_limit(storage))
         .await
         .map_err(|error| format::storage_error(storage, key, error))?
     else {
         return Ok(None);
     };
-    let (checksum, body) = bytes
-        .split_first_chunk::<32>()
-        .ok_or_else(|| invalid(key))?;
-    if body.len() > format::METADATA_LIMIT || Digest::of(body).as_bytes() != checksum {
-        return Err(invalid(key));
-    }
-    format::decode(key, body).map(Some)
+    format::open_control(storage, key, bytes).map(Some)
 }
 
 pub(super) async fn write_checked<T: Serialize>(
@@ -832,8 +840,7 @@ pub(super) async fn write_checked<T: Serialize>(
     key: &str,
     value: &T,
 ) -> Result<CreateOutcome, SnapshotError> {
-    let bytes = format::encode(value)?;
-    let sealed = [Digest::of(&bytes).as_bytes().as_slice(), &bytes].concat();
+    let sealed = format::seal_control(storage, key, value)?;
     storage
         .backend
         .create_if_absent(key, &sealed)

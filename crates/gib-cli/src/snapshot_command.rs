@@ -10,6 +10,7 @@ use gib_core::{
 };
 
 use crate::command::{CommandError, CommandOutput};
+use crate::credentials::{PASSWORD_FILE, repository_access};
 use crate::mode::Mode;
 use crate::preferences::{Preferences, PreferencesError};
 use crate::project_config;
@@ -23,6 +24,13 @@ pub(crate) fn backup_command() -> Command {
                 .about("List pending backups in an existing repository")
                 .arg(path("config").conflicts_with("no-config"))
                 .arg(skip_project_config()),
+        )
+        .arg(
+            Arg::new("encrypt")
+                .long("encrypt")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("continue")
+                .help("Initialize the repository with encryption"),
         )
         .arg(
             Arg::new("continue")
@@ -98,6 +106,7 @@ pub(crate) fn skip_project_config() -> Arg {
 
 pub(crate) fn repository_command(name: &'static str) -> Command {
     Command::new(name)
+        .arg(path(PASSWORD_FILE).help("Read the repository password from a file, or - for stdin"))
         .arg(
             Arg::new("storage")
                 .long("storage")
@@ -236,6 +245,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
             || overrides.tuning.memory_budget.is_some()
             || overrides.tuning.concurrency.is_some()
             || args.get_flag("no-cache")
+            || args.get_flag("encrypt")
             || args.get_flag("progress")
         {
             return Err(CommandError::Usage(
@@ -243,15 +253,23 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
                     .to_owned(),
             ));
         }
+        let credential_args = if selection_args.get_one::<PathBuf>(PASSWORD_FILE).is_some() {
+            selection_args
+        } else {
+            args
+        };
+        let access = repository_access(mode, credential_args, &storage, false)?;
         return Ok(CommandOutput::PendingBackups(run(
-            gib_core::pending_backups(storage),
+            gib_core::pending_backups_with_access(storage, &access),
         )?));
     }
+    let access = repository_access(mode, args, &storage, args.get_flag("encrypt"))?;
     let show_progress = args.get_flag("progress");
     let cancellation = BackupCancellation::default();
     let report = |event| mode.present_backup_progress(event, show_progress);
     if let Some(reference) = args.get_one::<String>("continue") {
         let mut request = ContinueBackupRequest::new(storage, reference)
+            .with_access(access)
             .with_tuning(BackupTuningOverrides {
                 concurrency: Some(selection.tuning.concurrency),
                 memory_budget: Some(selection.tuning.memory_budget),
@@ -277,6 +295,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         return Ok(CommandOutput::SnapshotCommitted(outcome));
     }
     let mut request = BackupRequest::new(storage, selection.source)
+        .with_access(access)
         .with_cancellation(cancellation.clone())
         .with_tuning(selection.tuning)
         .with_exclusions(selection.exclusions)

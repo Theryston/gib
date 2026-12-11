@@ -11,14 +11,17 @@ use super::locator::{self, Reader};
 use super::tuning::{BackupTuning, Limits};
 use super::{BackupCancellation, BackupOperationId, SnapshotError, at};
 use crate::Storage;
+use crate::encryption::{Encryption, FRAME_SIZE};
 use crate::storage::{CreateOutcome, PackCache, TRANSFER_BUFFER, TRANSFER_RESERVATION};
 
 const MAGIC: &[u8] = b"GIBPACK\x01";
 const PACK_TARGET: u64 = 8 * 1024 * 1024;
-const MAX_RECORD_LENGTH: u64 = (BackupTuning::MAX_CHUNK_TARGET * 2) as u64;
+const MAX_PLAIN_RECORD: u64 = (BackupTuning::MAX_CHUNK_TARGET * 2) as u64;
+const REPAIR_SALT_SIZE: usize = 16;
 // The writer keeps regular packs below the target. One large record can occupy its own pack.
 pub(super) const MAX_PACK_LENGTH: u64 = {
-    let single_record_pack = MAX_RECORD_LENGTH + MAGIC.len() as u64;
+    let single_record_pack =
+        MAX_PLAIN_RECORD + (MAGIC.len() + FRAME_SIZE + REPAIR_SALT_SIZE) as u64;
     if PACK_TARGET > single_record_pack {
         PACK_TARGET
     } else {
@@ -29,6 +32,7 @@ const SCRATCH: &str = "Backup scratch file";
 
 pub(super) struct PackBuilder {
     limits: Limits,
+    encryption: Option<Arc<Encryption>>,
     scratch: tempfile::NamedTempFile,
     length: u64,
     ranges: BTreeMap<Digest, RawRange>,
@@ -58,10 +62,14 @@ pub(super) struct TransferStats {
 }
 
 impl PackBuilder {
-    pub(super) fn new(limits: Limits) -> Result<Self, SnapshotError> {
+    pub(super) fn new(
+        limits: Limits,
+        encryption: Option<Arc<Encryption>>,
+    ) -> Result<Self, SnapshotError> {
         let scratch = at(Path::new(SCRATCH), tempfile::NamedTempFile::new())?;
         Ok(Self {
             limits,
+            encryption,
             scratch,
             length: 0,
             ranges: BTreeMap::new(),
@@ -97,9 +105,9 @@ impl PackBuilder {
         // The scanner excludes our exact scratch path.
         let mut reader = BufReader::with_capacity(TRANSFER_BUFFER, source.take(limit));
         let mut chunk = Vec::with_capacity(self.limits.max_chunk);
-        self.peak_reserved_bytes = self
-            .peak_reserved_bytes
-            .max(chunk.capacity() + TRANSFER_BUFFER);
+        self.peak_reserved_bytes = self.peak_reserved_bytes.max(
+            chunk.capacity() + TRANSFER_BUFFER + self.encryption.as_ref().map_or(0, |_| FRAME_SIZE),
+        );
         let mut hash = Sha256::new();
         let mut rolling = 0u64;
         let mut length = 0u64;
@@ -119,7 +127,7 @@ impl PackBuilder {
                     || (chunk.len() >= self.limits.min_chunk
                         && rolling & self.limits.chunk_mask == 0)
                 {
-                    self.stage_chunk(&chunk, &mut chunks, &mut ranges)?;
+                    self.stage_chunk(&mut chunk, &mut chunks, &mut ranges)?;
                     chunk.clear();
                     rolling = 0;
                 }
@@ -129,7 +137,7 @@ impl PackBuilder {
             reader.consume(read);
         }
         if !chunk.is_empty() {
-            self.stage_chunk(&chunk, &mut chunks, &mut ranges)?;
+            self.stage_chunk(&mut chunk, &mut chunks, &mut ranges)?;
         }
         Ok(StagedFile {
             content: Digest::from_sha256(hash),
@@ -142,7 +150,7 @@ impl PackBuilder {
 
     fn stage_chunk(
         &mut self,
-        bytes: &[u8],
+        bytes: &mut [u8],
         chunks: &mut Vec<Digest>,
         ranges: &mut BTreeMap<Digest, RawRange>,
     ) -> Result<(), SnapshotError> {
@@ -151,7 +159,16 @@ impl PackBuilder {
         if self.ranges.contains_key(&digest) || ranges.contains_key(&digest) {
             return Ok(());
         }
+        let frame = self
+            .encryption
+            .as_ref()
+            .map(|key| key.seal(&record_aad(digest, bytes.len(), Codec::Raw, true), bytes))
+            .transpose()
+            .map_err(|error| SnapshotError::io(SCRATCH, error))?;
         at(Path::new(SCRATCH), self.scratch.write_all(bytes))?;
+        if let Some(frame) = frame {
+            at(Path::new(SCRATCH), self.scratch.write_all(&frame))?;
+        }
         ranges.insert(
             digest,
             RawRange {
@@ -159,7 +176,7 @@ impl PackBuilder {
                 length: bytes.len(),
             },
         );
-        self.length += bytes.len() as u64;
+        self.length += (bytes.len() + frame.map_or(0, |frame| frame.len())) as u64;
         Ok(())
     }
 
@@ -195,7 +212,7 @@ impl PackBuilder {
         report_upload: impl FnMut(u64),
     ) -> Result<(Locator, TransferStats), SnapshotError> {
         cancellation.check(Some(operation_id))?;
-        let mut salt = [0; 16];
+        let mut salt = [0; REPAIR_SALT_SIZE];
         if repair {
             getrandom::fill(&mut salt)
                 .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
@@ -234,7 +251,7 @@ impl PackBuilder {
                     continue;
                 }
                 if let Some(record) = existing.get(&digest) {
-                    if !valid_reference(record) {
+                    if !valid_reference(storage, record) {
                         return Err(SnapshotError::Integrity(format!(
                             "invalid pack range for chunk {digest}"
                         )));
@@ -266,7 +283,7 @@ struct Assembler<'a, 'work, 'storage, F> {
     work: &'work mut super::pending::Work<'storage>,
     cancellation: &'a BackupCancellation,
     operation_id: BackupOperationId,
-    salt: Option<[u8; 16]>,
+    salt: Option<[u8; REPAIR_SALT_SIZE]>,
 }
 
 impl<F: FnMut(u64)> Assembler<'_, '_, '_, F> {
@@ -283,6 +300,7 @@ impl<F: FnMut(u64)> Assembler<'_, '_, '_, F> {
             .map(|(digest, range)| {
                 let scratch = Arc::clone(&self.scratch);
                 let encoder = self.limits.encoder;
+                let encryption = self.storage.encryption.clone();
                 tokio::task::spawn_blocking(move || -> io::Result<_> {
                     let mut raw = vec![0; range.length];
                     {
@@ -291,36 +309,55 @@ impl<F: FnMut(u64)> Assembler<'_, '_, '_, F> {
                             .map_err(|_| io::Error::other("backup scratch lock failed"))?;
                         file.seek(SeekFrom::Start(range.offset))?;
                         file.read_exact(&mut raw)?;
+                        if let Some(key) = &encryption {
+                            let mut frame = [0; FRAME_SIZE];
+                            file.read_exact(&mut frame)?;
+                            drop(file);
+                            key.open(
+                                &record_aad(digest, range.length, Codec::Raw, true),
+                                &mut raw,
+                                &frame,
+                            )?;
+                        }
                     }
-                    let (codec, bytes) = match encoder {
+                    let (codec, mut bytes) = match encoder {
                         Some(encoder) => encoder.encode(raw)?,
                         None => (Codec::Raw, raw),
                     };
-                    Ok((digest, range.length, codec, bytes))
+                    let frame = encryption
+                        .map(|key| {
+                            key.seal(&record_aad(digest, range.length, codec, false), &mut bytes)
+                        })
+                        .transpose()?;
+                    Ok((digest, range.length, codec, bytes, frame))
                 })
             })
             .collect();
 
         let mut ready = Vec::new();
         for handle in handles {
-            let (digest, raw_length, codec, bytes) = at(
+            let (digest, raw_length, codec, bytes, frame) = at(
                 Path::new(SCRATCH),
                 at(Path::new(SCRATCH), handle.await.map_err(io::Error::other))?,
             )?;
+            let stored_length = bytes.len() + frame.as_ref().map_or(0, |frame| frame.len());
             if self
                 .current
                 .as_ref()
-                .is_some_and(|pack| pack.length + bytes.len() as u64 > PACK_TARGET)
+                .is_some_and(|pack| pack.length + stored_length as u64 > PACK_TARGET)
             {
                 ready.extend(self.current.take());
             }
             if self.current.is_none() {
                 self.current = Some(OpenPack::new(self.salt.as_ref())?);
             }
-            self.current
-                .as_mut()
-                .expect("pack is available")
-                .add(digest, raw_length, codec, &bytes)?;
+            self.current.as_mut().expect("pack is available").add(
+                digest,
+                raw_length,
+                codec,
+                &bytes,
+                frame.as_ref(),
+            )?;
         }
         // Release all transformation buffers before reserving transfer
         // buffers. Slow uploads produce no new source or transform work.
@@ -387,7 +424,7 @@ struct OpenPack {
 }
 
 impl OpenPack {
-    fn new(salt: Option<&[u8; 16]>) -> Result<Self, SnapshotError> {
+    fn new(salt: Option<&[u8; REPAIR_SALT_SIZE]>) -> Result<Self, SnapshotError> {
         let mut file = at(Path::new(SCRATCH), tempfile::tempfile())?;
         at(Path::new(SCRATCH), file.write_all(MAGIC))?;
         let mut hash = Sha256::new();
@@ -414,39 +451,66 @@ impl OpenPack {
         raw_length: usize,
         codec: Codec,
         bytes: &[u8],
+        frame: Option<&[u8; FRAME_SIZE]>,
     ) -> Result<(), SnapshotError> {
         at(Path::new(SCRATCH), self.file.write_all(bytes))?;
         self.hash.update(bytes);
+        let mut stored_length = bytes.len() as u64;
+        if let Some(frame) = frame {
+            at(Path::new(SCRATCH), self.file.write_all(frame))?;
+            self.hash.update(frame);
+            stored_length += FRAME_SIZE as u64;
+        }
         let decoded_length = match codec {
             Codec::Raw => None,
             Codec::Zstandard => Some(raw_length),
         };
-        self.ranges.push((
-            digest,
-            self.length,
-            bytes.len() as u64,
-            codec,
-            decoded_length,
-        ));
-        self.length += bytes.len() as u64;
+        self.ranges
+            .push((digest, self.length, stored_length, codec, decoded_length));
+        self.length += stored_length;
         Ok(())
     }
 }
 
-pub(super) fn valid_reference(record: &Record) -> bool {
+fn protection_overhead(storage: &Storage) -> u64 {
+    storage.encryption.as_ref().map_or(0, |_| FRAME_SIZE as u64)
+}
+
+pub(super) fn logical_length(storage: &Storage, record: &Record) -> Option<u64> {
+    let length = record.length.checked_sub(protection_overhead(storage))?;
+    if !(1..=MAX_PLAIN_RECORD).contains(&length) {
+        return None;
+    }
+    match record.codec {
+        Codec::Raw if record.decoded_length.is_none() => Some(length),
+        Codec::Zstandard => record
+            .decoded_length
+            .map(|length| length as u64)
+            .filter(|decoded| *decoded <= MAX_PLAIN_RECORD && *decoded > length),
+        Codec::Raw => None,
+    }
+}
+
+pub(super) fn valid_reference(storage: &Storage, record: &Record) -> bool {
     record.offset >= MAGIC.len() as u64
-        && record.length > 0
-        && record.length <= MAX_RECORD_LENGTH
         && record
             .offset
             .checked_add(record.length)
             .is_some_and(|end| end <= MAX_PACK_LENGTH)
-        && match record.codec {
-            Codec::Raw => record.decoded_length.is_none(),
-            Codec::Zstandard => record.decoded_length.is_some_and(|length| {
-                length <= BackupTuning::MAX_CHUNK_TARGET * 2 && length as u64 > record.length
-            }),
-        }
+        && logical_length(storage, record).is_some()
+}
+
+fn record_aad(digest: Digest, length: usize, codec: Codec, scratch: bool) -> [u8; 55] {
+    let mut aad = [0; 55];
+    aad[..13].copy_from_slice(b"gib.v1/chunk\0");
+    aad[13] = u8::from(scratch);
+    aad[14] = match codec {
+        Codec::Raw => 0,
+        Codec::Zstandard => 1,
+    };
+    aad[15..47].copy_from_slice(digest.as_bytes());
+    aad[47..].copy_from_slice(&(length as u64).to_le_bytes());
+    aad
 }
 
 pub(super) async fn read_record(
@@ -455,14 +519,14 @@ pub(super) async fn read_record(
     digest: Digest,
     cache: &mut PackCache,
 ) -> Result<Vec<u8>, SnapshotError> {
-    if !valid_reference(&record) {
+    if !valid_reference(storage, &record) {
         return Err(SnapshotError::Integrity(format!(
             "invalid pack range for chunk {digest}"
         )));
     }
     let key = format::object_key(format::PACK, record.pack);
     let length = record.length as usize;
-    let bytes = storage
+    let mut bytes = storage
         .backend
         .read_pack_range(&key, record.pack.as_bytes(), record.offset, length, cache)
         .await
@@ -472,7 +536,17 @@ pub(super) async fn read_record(
             "truncated chunk {digest} in {key}"
         )));
     }
-    let expected = record.decoded_length.unwrap_or(length);
+    let expected = logical_length(storage, &record).expect("validated pack reference") as usize;
+    if let Some(encryption) = &storage.encryption {
+        let (body, frame) = bytes
+            .split_last_chunk_mut::<FRAME_SIZE>()
+            .expect("validated frame length");
+        let aad = record_aad(digest, expected, record.codec, false);
+        encryption.open(&aad, body, frame).map_err(|_| {
+            SnapshotError::Integrity(format!("authentication failed for chunk {digest} in {key}"))
+        })?;
+        bytes.truncate(length - FRAME_SIZE);
+    }
     let decoded = match record.codec {
         Codec::Raw => bytes,
         Codec::Zstandard => zstd::bulk::decompress(&bytes, expected)

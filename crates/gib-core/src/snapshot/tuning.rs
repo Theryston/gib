@@ -74,7 +74,7 @@ impl Default for BackupTuning {
 impl BackupTuning {
     pub(crate) const MAX_CHUNK_TARGET: usize = 8 * 1024 * 1024;
 
-    pub(super) fn limits(self) -> Result<Limits, BackupTuningError> {
+    pub(super) fn limits(self, encrypted: bool) -> Result<Limits, BackupTuningError> {
         if !(0..=22).contains(&self.compress) {
             return Err(BackupTuningError(
                 "--compress (backup.compress) must be from 0 through 22".into(),
@@ -95,8 +95,14 @@ impl BackupTuning {
             .then(|| Encoder::new(self.compress, max_chunk))
             .transpose()
             .map_err(|error| BackupTuningError(format!("--compress: {error}")))?;
-        let transform = max_chunk + encoder.map_or(0, |encoder| encoder.extra_bytes(max_chunk));
-        let minimum = (max_chunk + TRANSFER_BUFFER)
+        let frame = if encrypted {
+            crate::encryption::FRAME_SIZE
+        } else {
+            0
+        };
+        let transform =
+            max_chunk + frame + encoder.map_or(0, |encoder| encoder.extra_bytes(max_chunk));
+        let minimum = (max_chunk + TRANSFER_BUFFER + frame)
             .max(transform)
             .max(TRANSFER_RESERVATION);
         if self.memory_budget < minimum {

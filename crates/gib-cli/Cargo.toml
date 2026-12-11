@@ -25,6 +25,7 @@ tokio = { workspace = true, features = ["macros", "signal"] }
 toml_edit = "0.25"
 tui-input = { version = "0.15", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

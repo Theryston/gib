@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use gib_core::{
-    BackupRequest, HistoricalCatalog, Repository, RestoreRequest, Storage, backup, list_directory,
-    list_directory_page, restore,
+    BackupRequest, HistoricalCatalog, Repository, RepositoryAccess, RestoreRequest, Storage,
+    backup, list_directory, list_directory_page, restore,
 };
 
 #[tokio::main(flavor = "current_thread")]
@@ -27,6 +27,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [command, path, entry] if command == "history" => {
             let catalog = HistoricalCatalog::rebuild(Storage::local(path)?).await?;
+            for revision in catalog.revisions(entry)? {
+                println!("{} {:?}", revision.restore.snapshot_id, revision.restore.path);
+            }
+        }
+
+        [command, path, source, credentials] if command == "encrypted-backup" => {
+            let access = RepositoryAccess::default()
+                .encrypt_on_creation()
+                .with_password(std::fs::read(credentials)?);
+            let outcome = backup(BackupRequest::new(Storage::local(path)?, source).with_access(access)).await?;
+            println!("{} {}", outcome.snapshot_id, outcome.repository_id);
+        }
+        [command, path, reference, target, credentials] if command == "encrypted-restore" => {
+            let reference = reference.to_str().ok_or("Expected a UTF-8 snapshot reference")?;
+            let access = RepositoryAccess::default().with_password(std::fs::read(credentials)?);
+            let request = RestoreRequest::new(Storage::local(path)?, reference, target).with_access(access);
+            let outcome = restore(request).await?;
+            println!("{} {}", outcome.snapshot_id, outcome.repository_id);
+        }
+        [command, path, entry, credentials] if command == "encrypted-history" => {
+            let access = RepositoryAccess::default().with_password(std::fs::read(credentials)?);
+            let repository = Repository::open_with_access(Storage::local(path)?, &access).await?;
+            let catalog = HistoricalCatalog::rebuild_with_repository(repository).await?;
             for revision in catalog.revisions(entry)? {
                 println!("{} {:?}", revision.restore.snapshot_id, revision.restore.path);
             }
@@ -69,7 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let outcome = restore(request).await?;
             println!("{} {}", outcome.snapshot_id, outcome.repository_id);
         }
-        _ => return Err("Usage: repository-consumer <repo> | backup <repo> <source> | list <repo> <snapshot> <directory> | history <repo> <path> | catalog <repo> <cache> <batches> | restore <repo> <snapshot> <target> [path]".into()),
+        _ => return Err("Usage: repository-consumer <repo> | backup <repo> <source> | list <repo> <snapshot> <directory> | history <repo> <path> | encrypted-backup <repo> <source> <password-file> | encrypted-history <repo> <path> <password-file> | encrypted-restore <repo> <snapshot> <target> <password-file> | catalog <repo> <cache> <batches> | restore <repo> <snapshot> <target> [path]".into()),
     }
     Ok(())
 }

@@ -47,6 +47,74 @@ fn backs_up_and_restores_a_local_snapshot_across_cli_processes() {
     assert!(!selected.join("empty").exists());
 }
 
+#[test]
+fn encrypted_repository_unlocks_across_cli_processes_without_persisting_paths() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    let filename = "concealed-plan-path.txt";
+    let contents = b"concealed uncompressed payload";
+    fs::write(source.join(filename), contents).unwrap();
+    let password = "protect-this-repository";
+    fs::write(fixture.root().join("password"), format!("{password}\r\n")).unwrap();
+
+    let mut backup = fixture.command();
+    backup.args([
+        "backup",
+        "--storage",
+        "local",
+        "--key",
+        "work",
+        "--root-path",
+        "source",
+        "--encrypt",
+        "--compress",
+        "0",
+        "--password-file",
+        "password",
+    ]);
+    let backup = success(backup.output().unwrap());
+    let repo = fixture.root().join("storage/work");
+    for entry in fs::read_dir(repo).unwrap().map(Result::unwrap) {
+        if entry.file_type().unwrap().is_file() {
+            let bytes = fs::read(entry.path()).unwrap();
+            for secret in [filename.as_bytes(), &contents[..], password.as_bytes()] {
+                assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+            }
+        }
+    }
+    assert!(!fixture.root().join(".gib/source-cache").exists());
+
+    let missing_target = fixture.root().join("missing");
+    let missing = fixture.restore("latest", &missing_target).output().unwrap();
+    assert!(!missing.status.success());
+    assert!(!missing_target.exists());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--password-file"));
+    fs::write(fixture.root().join("incorrect"), "wrong-private-password").unwrap();
+    let wrong = fixture
+        .restore("latest", &missing_target)
+        .args(["--password-file", "incorrect"])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(!String::from_utf8_lossy(&wrong.stderr).contains("wrong-private-password"));
+    assert!(!missing_target.exists());
+
+    let target = fixture.root().join("restored");
+    let mut child = fixture
+        .restore("latest", &target)
+        .args(["--password-file", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), password.as_bytes()).unwrap();
+    let restored = success(child.wait_with_output().unwrap());
+    assert_eq!(restored["snapshot_id"], backup["snapshot_id"]);
+    assert_eq!(fs::read(target.join(filename)).unwrap(), contents);
+}
+
 struct Fixture(tempfile::TempDir);
 
 impl Fixture {

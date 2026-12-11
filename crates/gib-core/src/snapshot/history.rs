@@ -92,7 +92,9 @@ pub async fn list_directory(
     reference: &str,
     directory: impl AsRef<Path>,
 ) -> Result<SnapshotDirectory, SnapshotError> {
-    let page = directory_page(storage, reference, directory.as_ref(), None, usize::MAX).await?;
+    check_storage(&storage)?;
+    let repository = Repository::open(storage).await?;
+    let page = directory_page(&repository, reference, directory.as_ref(), None, usize::MAX).await?;
     Ok(SnapshotDirectory {
         snapshot_id: page.snapshot_id,
         entries: page.entries,
@@ -110,20 +112,37 @@ pub async fn list_directory_page(
     after: Option<&Path>,
     limit: NonZeroUsize,
 ) -> Result<SnapshotDirectoryPage, SnapshotError> {
-    directory_page(storage, reference, directory.as_ref(), after, limit.get()).await
+    check_storage(&storage)?;
+    let repository = Repository::open(storage).await?;
+    repository
+        .list_directory_page(reference, directory, after, limit)
+        .await
+}
+
+impl Repository {
+    /// Reads a bounded directory page in this unlocked repository session.
+    pub async fn list_directory_page(
+        &self,
+        reference: &str,
+        directory: impl AsRef<Path>,
+        after: Option<&Path>,
+        limit: NonZeroUsize,
+    ) -> Result<SnapshotDirectoryPage, SnapshotError> {
+        directory_page(self, reference, directory.as_ref(), after, limit.get()).await
+    }
 }
 
 async fn directory_page(
-    storage: Storage,
+    repository: &Repository,
     reference: &str,
     directory: &Path,
     after: Option<&Path>,
     limit: usize,
 ) -> Result<SnapshotDirectoryPage, SnapshotError> {
-    check_storage(&storage)?;
-    let repository = Repository::open(storage.clone()).await?;
-    let manifest = publication::find_snapshot(&storage, repository.id(), reference).await?;
-    snapshot_directory_page(&storage, &manifest, directory, after, limit).await
+    let storage = &repository.storage;
+    check_storage(storage)?;
+    let manifest = publication::find_snapshot(storage, repository.id(), reference).await?;
+    snapshot_directory_page(storage, &manifest, directory, after, limit).await
 }
 
 pub(super) async fn snapshot_directory_page(
@@ -238,16 +257,38 @@ impl HistoricalCatalog {
         directory: impl AsRef<Path>,
     ) -> Result<Self, SnapshotError> {
         check_storage(&storage)?;
-        let repository = Repository::open(storage.clone()).await?.id();
-        let index = Index::open(directory.as_ref(), repository)?;
-        Self::new(storage, repository, index).await
+        let repository = Repository::open(storage).await?;
+        Self::open_with_repository(repository, directory).await
+    }
+
+    /// Opens a local persistent projection for an unlocked clear repository.
+    pub async fn open_with_repository(
+        repository: Repository,
+        directory: impl AsRef<Path>,
+    ) -> Result<Self, SnapshotError> {
+        check_storage(&repository.storage)?;
+        if repository.is_encrypted() {
+            return Err(SnapshotError::Catalog(
+                "Encrypted repositories require an in-memory historical catalog".into(),
+            ));
+        }
+        let id = repository.id();
+        let index = Index::open(directory.as_ref(), id)?;
+        Self::new(repository.storage, id, index).await
     }
 
     /// Opens a transient projection without persisting paths or replay state.
     pub async fn transient(storage: Storage) -> Result<Self, SnapshotError> {
         check_storage(&storage)?;
-        let repository = Repository::open(storage.clone()).await?.id();
-        Self::new(storage, repository, Index::transient()?).await
+        let repository = Repository::open(storage).await?;
+        Self::transient_with_repository(repository).await
+    }
+
+    /// Opens a transient projection in an unlocked repository session.
+    pub async fn transient_with_repository(repository: Repository) -> Result<Self, SnapshotError> {
+        check_storage(&repository.storage)?;
+        let id = repository.id();
+        Self::new(repository.storage, id, Index::transient()?).await
     }
 
     async fn new(
@@ -270,7 +311,14 @@ impl HistoricalCatalog {
 
     /// Rebuilds a transient projection from committed metadata without reading file contents.
     pub async fn rebuild(storage: Storage) -> Result<Self, SnapshotError> {
-        let mut catalog = Self::transient(storage).await?;
+        check_storage(&storage)?;
+        let repository = Repository::open(storage).await?;
+        Self::rebuild_with_repository(repository).await
+    }
+
+    /// Rebuilds a transient projection in an unlocked repository session.
+    pub async fn rebuild_with_repository(repository: Repository) -> Result<Self, SnapshotError> {
+        let mut catalog = Self::transient_with_repository(repository).await?;
         while catalog
             .catch_up(NonZeroUsize::new(128).unwrap())
             .await?

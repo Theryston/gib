@@ -87,9 +87,8 @@ impl Proposal {
     }
 
     pub(super) async fn commit(&self, storage: &Storage) -> Result<u64, SnapshotError> {
-        let bytes = format::encode(&self.generation)?;
-        let sealed = [Digest::of(&bytes).as_bytes().as_slice(), &bytes].concat();
         let key = generation_key(self.generation.sequence);
+        let sealed = format::seal_control(storage, &key, &self.generation)?;
         let attempt = storage.backend.create_if_absent(&key, &sealed).await;
         if matches!(attempt, Ok(CreateOutcome::Created)) {
             return Ok(sealed.len() as u64);
@@ -453,17 +452,13 @@ async fn read_generation(
     let invalid = || SnapshotError::Integrity(format!("invalid {key}"));
     let Some(bytes) = storage
         .backend
-        .read_prefix(&key, format::METADATA_LIMIT + 33)
+        .read_prefix(&key, format::control_limit(storage))
         .await
         .map_err(|error| format::storage_error(storage, &key, error))?
     else {
         return Ok(None);
     };
-    let (checksum, payload) = bytes.split_first_chunk::<32>().ok_or_else(invalid)?;
-    if payload.len() > format::METADATA_LIMIT || Digest::of(payload).as_bytes() != checksum {
-        return Err(invalid());
-    }
-    let generation: Generation = format::decode(&key, payload)?;
+    let generation: Generation = format::open_control(storage, &key, bytes)?;
     if generation.version != GENERATION_FORMAT
         || generation.sequence != sequence
         || generation.repository_id != repository_id
