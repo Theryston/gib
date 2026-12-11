@@ -10,7 +10,7 @@ use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageSettings};
 use inquire::ui::RenderConfig;
 use inquire::validator::Validation;
-use inquire::{InquireError, Text};
+use inquire::{InquireError, Password, Text};
 use serde_json::{Value, json};
 
 use crate::command::{CommandError, CommandOutput};
@@ -96,7 +96,30 @@ impl Mode {
         command: &str,
         argument: &str,
         prompt: &str,
-        validate: impl Fn(&str) -> Result<T, E>,
+        validate: impl Fn(&str) -> Result<T, E> + Clone + 'static,
+    ) -> Result<T, CommandError> {
+        self.resolve_input(value, command, argument, prompt, validate, false)
+    }
+
+    pub(crate) fn resolve_secret<T, E: fmt::Display>(
+        self,
+        value: Option<&str>,
+        command: &str,
+        argument: &str,
+        prompt: &str,
+        validate: impl Fn(&str) -> Result<T, E> + Clone + 'static,
+    ) -> Result<T, CommandError> {
+        self.resolve_input(value, command, argument, prompt, validate, true)
+    }
+
+    fn resolve_input<T, E: fmt::Display>(
+        self,
+        value: Option<&str>,
+        command: &str,
+        argument: &str,
+        prompt: &str,
+        validate: impl Fn(&str) -> Result<T, E> + Clone + 'static,
+        secret: bool,
     ) -> Result<T, CommandError> {
         let validate_value = |value| {
             validate(value).map_err(|error| {
@@ -125,16 +148,28 @@ impl Mode {
         } else {
             RenderConfig::default_colored()
         };
-        let edited = Text::new(prompt)
-            .with_help_message("Enter to submit, Esc or Ctrl+C to cancel")
-            .with_render_config(render)
-            .with_validator(|input: &str| {
-                Ok(match validate(input) {
-                    Ok(_) => Validation::Valid,
-                    Err(error) => Validation::Invalid(error.to_string().into()),
-                })
+        let prompt_validator = validate.clone();
+        let validate_edit = move |input: &str| {
+            Ok(match prompt_validator(input) {
+                Ok(_) => Validation::Valid,
+                Err(error) => Validation::Invalid(error.to_string().into()),
             })
-            .prompt();
+        };
+        let help = "Enter to submit, Esc or Ctrl+C to cancel";
+        let edited = if secret {
+            Password::new(prompt)
+                .without_confirmation()
+                .with_help_message(help)
+                .with_render_config(render)
+                .with_validator(validate_edit)
+                .prompt()
+        } else {
+            Text::new(prompt)
+                .with_help_message(help)
+                .with_render_config(render)
+                .with_validator(validate_edit)
+                .prompt()
+        };
         match edited {
             Ok(value) => validate_value(&value),
             Err(InquireError::NotTTY) => Err(missing_argument()),
@@ -192,6 +227,10 @@ impl Mode {
                     match storage.settings() {
                         StorageSettings::Local { path } => {
                             let _ = writeln!(stdout, "{}\tlocal\t{path}", storage.name());
+                        }
+                        StorageSettings::WebDav(settings) => {
+                            let _ =
+                                writeln!(stdout, "{}\twebdav\t{}", storage.name(), settings.url());
                         }
                     }
                 }
@@ -261,6 +300,11 @@ fn storage_json(storage: &StorageRegistration) -> Value {
             "name": storage.name(),
             "storage_type": "local",
             "path": path,
+        }),
+        StorageSettings::WebDav(settings) => json!({
+            "name": storage.name(),
+            "storage_type": "webdav",
+            "url": settings.url(),
         }),
     }
 }

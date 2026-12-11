@@ -11,6 +11,9 @@ description = "The Rust library for Gib repositories"
 async-trait = "0.1"
 email_address = { version = "0.2", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+roxmltree = "0.21"
 tempfile.workspace = true
 tokio.workspace = true
 toml_edit = "0.25"

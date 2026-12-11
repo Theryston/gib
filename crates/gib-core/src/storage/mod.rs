@@ -1,10 +1,13 @@
 mod local;
 mod registration;
+mod webdav;
 
 pub use registration::{
     StorageRegistration, StorageRegistrationError, StorageRegistry, StorageSettings,
     canonical_storage_name,
 };
+
+pub use webdav::WebDavSettings;
 
 use std::fmt;
 use std::io;

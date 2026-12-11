@@ -128,7 +128,7 @@ fn corrects_a_missing_local_storage_path_in_the_prompt() {
 
     terminal.wait_for("Storage name");
     terminal.send("Casa\r");
-    terminal.wait_for("Storage type (local)");
+    terminal.wait_for("Storage type");
     terminal.send("local\r");
     terminal.wait_for("Local directory");
     terminal.send("backup\r");
@@ -164,6 +164,50 @@ fn json_storage_requires_the_path_even_in_a_terminal() {
             .contains("--path")
     );
     assert!(!home.path().join(".gib").exists());
+}
+
+#[path = "../../gib-core/tests/support/webdav.rs"]
+mod webdav;
+
+#[test]
+fn corrects_an_empty_webdav_password_without_echoing_it() {
+    use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start(|request| {
+        assert_eq!(request.method, "PROPFIND");
+        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
+        assert!(
+            std::str::from_utf8(&request.body)
+                .unwrap()
+                .contains("propfind")
+        );
+        Reply::new("207 Multi-Status", collection_xml(&request.path))
+    });
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "storage",
+            "add",
+            "--name",
+            "casa",
+            "--type",
+            "webdav",
+            "--url",
+            &server.url("/vault/"),
+            "--username",
+            USERNAME,
+        ],
+    );
+
+    terminal.wait_for("WebDAV password");
+    terminal.send("\r");
+    terminal.wait_for("expected a nonempty WebDAV password");
+    terminal.send(&format!("{PASSWORD}\r"));
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(PASSWORD));
+    assert_eq!(server.stop().len(), 1);
 }
 
 struct Terminal {

@@ -6,7 +6,7 @@ use std::path::{self, Path};
 
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
-use super::Storage;
+use super::{Storage, WebDavSettings};
 
 const REGISTRY: &str = "storage";
 
@@ -14,6 +14,8 @@ const REGISTRY: &str = "storage";
 pub enum StorageSettings {
     /// An absolute directory path.
     Local { path: String },
+    /// A WebDAV collection and its Basic authentication settings.
+    WebDav(WebDavSettings),
 }
 
 impl StorageSettings {
@@ -36,6 +38,15 @@ impl StorageSettings {
         })
     }
 
+    /// Verifies read access to the collection without modifying it.
+    pub async fn webdav(settings: WebDavSettings) -> Result<Self, StorageRegistrationError> {
+        settings
+            .validate_access()
+            .await
+            .map_err(StorageRegistrationError::WebDavAccess)?;
+        Ok(Self::WebDav(settings))
+    }
+
     fn from_table(table: &dyn TableLike) -> Result<Self, StorageRegistrationError> {
         use StorageRegistrationError::InvalidConfig;
 
@@ -50,6 +61,15 @@ impl StorageSettings {
                     path: path.to_owned(),
                 })
             }
+            Some("webdav") => {
+                let field = |name| {
+                    table.get(name).and_then(Item::as_str).ok_or(InvalidConfig(
+                        "WebDAV storage needs a URL, username and password",
+                    ))
+                };
+                WebDavSettings::new(field("url")?, field("username")?, field("password")?)
+                    .map(Self::WebDav)
+            }
             _ => Err(InvalidConfig("storage needs a supported backend type")),
         }
     }
@@ -60,6 +80,12 @@ impl StorageSettings {
             Self::Local { path } => {
                 table["type"] = value("local");
                 table["path"] = value(path);
+            }
+            Self::WebDav(settings) => {
+                table["type"] = value("webdav");
+                table["url"] = value(settings.url());
+                table["username"] = value(settings.username);
+                table["password"] = value(settings.password);
             }
         }
         table
@@ -93,13 +119,13 @@ impl StorageRegistration {
 
     /// Selects a single child as a Repository destination without initializing it.
     pub fn repository_storage(&self, child: &str) -> Result<Storage, StorageRegistrationError> {
-        let child = Path::new(child);
-        if child.file_name() != Some(child.as_os_str()) {
+        let child_path = Path::new(child);
+        if child_path.file_name() != Some(child_path.as_os_str()) {
             return Err(StorageRegistrationError::InvalidRepositoryName);
         }
         match &self.settings {
             StorageSettings::Local { path } => {
-                let location = Path::new(path).join(child);
+                let location = Path::new(path).join(child_path);
                 match fs::symlink_metadata(&location) {
                     Ok(metadata) if metadata.is_symlink() => {
                         return Err(StorageRegistrationError::InvalidRepositoryName);
@@ -110,6 +136,7 @@ impl StorageRegistration {
                 }
                 Storage::local(location).map_err(StorageRegistrationError::LocalAccess)
             }
+            StorageSettings::WebDav(settings) => settings.repository_storage(child),
         }
     }
 }
@@ -241,6 +268,8 @@ pub enum StorageRegistrationError {
     InvalidRepositoryName,
     InvalidLocalPath,
     LocalAccess(io::Error),
+    InvalidWebDav(&'static str),
+    WebDavAccess(io::Error),
     InvalidConfig(&'static str),
     UnknownName(String),
 }
@@ -254,7 +283,8 @@ impl fmt::Display for StorageRegistrationError {
             Self::InvalidRepositoryName => formatter.write_str("expected a Repository child name"),
             Self::InvalidLocalPath => formatter.write_str("expected a nonempty UTF-8 directory path"),
             Self::LocalAccess(error) => write!(formatter, "could not read the Local directory: {error}"),
-            Self::InvalidConfig(message) => formatter.write_str(message),
+            Self::InvalidWebDav(message) | Self::InvalidConfig(message) => formatter.write_str(message),
+            Self::WebDavAccess(error) => write!(formatter, "{error}"),
             Self::UnknownName(name) => write!(formatter, "storage '{name}' is not registered"),
         }
     }
