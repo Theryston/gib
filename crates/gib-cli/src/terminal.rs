@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 
 use crossterm::style::{Color, Stylize};
 use gib_core::storage::{StorageRegistration, StorageSettings};
@@ -83,7 +84,7 @@ pub(crate) fn supports_ui() -> bool {
     std::env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
-fn interactive_output() -> bool {
+pub(crate) fn interactive_output() -> bool {
     io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && io::stderr().is_terminal()
@@ -290,6 +291,11 @@ fn muted(text: &str, color: bool) -> String {
     } else {
         text.to_owned()
     }
+}
+
+pub(crate) fn display_path(path: &Path) -> String {
+    path.to_str()
+        .map_or_else(|| format!("{:?}", path.as_os_str()), visible_path)
 }
 
 fn visible_path(path: &str) -> String {

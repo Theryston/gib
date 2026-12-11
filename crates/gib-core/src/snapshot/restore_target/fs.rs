@@ -5,8 +5,113 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) use platform::{Directory, Fingerprint, Temporary, fingerprint};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum EntryState {
+    Missing,
+    Directory { id: (u64, u64), mode: u32 },
+    File(Fingerprint),
+    Link(PathBuf),
+    Other,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Anchor {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl Anchor {
+    /// Looks for the closest existing ordinary directory without opening through links.
+    pub(super) fn observe(target: &Path) -> io::Result<Self> {
+        for ancestor in target.ancestors() {
+            match Directory::root(ancestor) {
+                Ok(directory) => {
+                    return Ok(Self {
+                        path: ancestor.to_owned(),
+                        id: directory.id()?,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Restore target has no existing ancestor",
+        ))
+    }
+
+    pub(super) fn create_target(&self, target: &Path) -> io::Result<Directory> {
+        let mut directory = Directory::root(&self.path)?;
+        if directory.id()? != self.id {
+            return Err(changed());
+        }
+        let remainder = target.strip_prefix(&self.path).map_err(io::Error::other)?;
+        let mut current = self.path.clone();
+        for part in remainder {
+            directory.verify_location(&current, Path::new(""))?;
+            directory.mkdir(part)?;
+            directory = directory.open_child(part)?;
+            current.push(part);
+        }
+        Ok(directory)
+    }
+
+    pub(super) fn existing_target(&self, target: &Path) -> io::Result<Option<Directory>> {
+        if self.path != target {
+            return Ok(None);
+        }
+        let directory = Directory::root(target)?;
+        if directory.id()? != self.id {
+            return Err(changed());
+        }
+        Ok(Some(directory))
+    }
+}
+
+pub(super) fn absolute_target(target: &Path) -> io::Result<PathBuf> {
+    if target.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a restore target",
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for part in std::path::absolute(target)?.components() {
+        if part == Component::ParentDir {
+            // An alias or missing component must not be silently removed by folding `..`.
+            Directory::root(&normalized)?;
+            normalized.pop();
+        } else if part != Component::CurDir {
+            normalized.push(part.as_os_str());
+        }
+    }
+    for ancestor in normalized.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                // Pin the physical directory before writing. An unresolved symbolic
+                // link, including one pointing at a missing ancestor, is no anchor.
+                let suffix = normalized.strip_prefix(ancestor).expect("a parent path");
+                return Ok(ancestor.canonicalize()?.join(suffix));
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "Restore destination has no ordinary directory at this component",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Restore target has no existing ancestor",
+    ))
+}
+
 impl Directory {
-    pub(super) fn root(path: &Path, create: bool) -> io::Result<Self> {
+    pub(super) fn root(path: &Path) -> io::Result<Self> {
         let mut components = path.components().peekable();
         let mut base = PathBuf::new();
         while matches!(
@@ -23,11 +128,7 @@ impl Directory {
             let Component::Normal(name) = part else {
                 return Err(io::Error::other("Invalid restore directory"));
             };
-            directory = if create {
-                directory.ensure_child(name)?.0
-            } else {
-                directory.open_child(name)?
-            };
+            directory = directory.open_child(name)?;
         }
         Ok(directory)
     }
@@ -43,17 +144,79 @@ impl Directory {
         Ok(directory)
     }
 
-    pub(super) fn ensure_child(&self, name: &OsStr) -> io::Result<(Self, bool)> {
-        let created = match self.mkdir(name) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+    pub(super) fn prepare_child(
+        &self,
+        name: &OsStr,
+        expected: Option<&EntryState>,
+    ) -> io::Result<(EntryState, bool)> {
+        let state = self.entry(name)?;
+        if Some(&state) != expected {
+            return Err(changed());
+        }
+        match state {
+            EntryState::Missing => {
+                self.mkdir(name)?;
+                Ok((self.open_child(name)?.state()?, true))
+            }
+            EntryState::Directory { .. } => {
+                if self.open_child(name)?.state()? != state {
+                    return Err(changed());
+                }
+                Ok((state, false))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Restore destination is not an ordinary directory",
+            )),
+        }
+    }
+
+    pub(super) fn entry(&self, name: &OsStr) -> io::Result<EntryState> {
+        match self.link_target(name) {
+            Ok(Some(target)) => return Ok(EntryState::Link(target)),
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(EntryState::Missing);
+            }
             Err(error) => return Err(error),
+        }
+        match self.existing_file(name) {
+            Ok(Some(file)) => Ok(EntryState::File(file)),
+            Ok(None) => Ok(EntryState::Missing),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                match self.open_child(name) {
+                    Ok(directory) => directory.state(),
+                    Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                        Ok(EntryState::Other)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn state(&self) -> io::Result<EntryState> {
+        let metadata = self.file().metadata()?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode()
         };
-        Ok((self.open_child(name)?, created))
+        #[cfg(windows)]
+        let mode = {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+            metadata.file_attributes() & FILE_ATTRIBUTE_READONLY
+        };
+        Ok(EntryState::Directory {
+            id: self.id()?,
+            mode,
+        })
     }
 
     pub(super) fn verify_location(&self, root_path: &Path, relative: &Path) -> io::Result<()> {
-        let current = Self::root(root_path, false)?.open_relative(relative)?;
+        let current = Self::root(root_path)?.open_relative(relative)?;
         if current.id()? == self.id()? {
             Ok(())
         } else {

@@ -28,6 +28,19 @@ WebDAV backup supports rclone v1.76.1 running as a single WebDAV server over a l
 
 WebDAV restore verifies ranged responses and can fall back to streaming whole packs into the system temporary directory. A restore downloads each fallback pack at most once, then verifies the requested records before installing files.
 
+## Restore a snapshot
+
+`gib restore --storage local --key work --backup latest --target-path ./restored`
+restores a whole snapshot. Use its full ID or a unique prefix to choose an older one.
+Repeat `--only <PATH>` for literal snapshot-relative files or directory subtrees.
+
+In a terminal, `--only` without a path opens the selector. Use the arrow keys to
+navigate, Space to select, `/` to search, Enter to review, and Esc to cancel. The
+review lists conflicting destination paths before anything is written. Outside a
+terminal, supply `--backup` and a destination through `--target-path` or
+`[restore].target_path` in `gib.toml`. Pass `--overwrite` to approve replacement
+of conflicting regular files and updates to selected directory metadata.
+
 ## Development
 
 Use stable Rust with Cargo and run from the workspace root.

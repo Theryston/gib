@@ -909,3 +909,137 @@ fn backup_prompts_to_select_the_only_storage_and_to_replace_an_invalid_directory
     assert!(terminal.finish().success(), "{}", terminal.output());
     assert!(destination.join("chosen-key").is_dir());
 }
+
+#[test]
+fn restore_selector_searches_nested_paths_and_reviews_collisions_before_writing() {
+    use std::fs;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    fs::create_dir_all(root.join("source/docs")).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("source/docs/quarterly"), "saved notes").unwrap();
+    for index in 0..70 {
+        fs::write(root.join(format!("source/docs/candidate-{index:02}")), "").unwrap();
+    }
+    fs::write(root.join("source/alpha"), "saved alpha").unwrap();
+    fs::write(root.join("source/unselected"), "not chosen").unwrap();
+    fs::write(root.join("target/alpha"), "existing alpha").unwrap();
+    fs::write(root.join("target/unrelated"), "keep").unwrap();
+    for arguments in [
+        vec![
+            "storage", "add", "--name", "local", "--type", "local", "--path", "storage",
+        ],
+        vec!["backup", "-s", "local", "-k", "work", "-r", "source"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_gib"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .current_dir(root)
+            .arg("--mode=json")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    let mut json = Terminal::spawn_with(
+        root,
+        &[
+            "restore",
+            "-s",
+            "local",
+            "-k",
+            "work",
+            "--backup",
+            "latest",
+            "--target-path",
+            "target",
+            "--mode=json",
+            "--only",
+        ],
+        |command| {
+            command.current_dir(root);
+        },
+    );
+    assert_eq!(json.finish().code(), Some(2), "{}", json.output());
+    let diagnostic: Value = serde_json::from_str(&json.output()).unwrap();
+    assert_eq!(diagnostic["type"], "error");
+    assert!(
+        diagnostic["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--only")
+    );
+
+    let arguments = ["restore", "-s", "local", "-k", "work", "--only"];
+    let start = || {
+        Terminal::spawn_with(root, &arguments, |command| {
+            command.current_dir(root);
+        })
+    };
+    let mut cancelled = start();
+    cancelled.wait_for("Select snapshot");
+    cancelled.send("\r");
+    cancelled.wait_for("Restore destination");
+    cancelled.send("target\r");
+    cancelled.wait_for_screen("Select restore paths");
+    cancelled.send("\x1b");
+    assert!(!cancelled.finish().success());
+    assert_eq!(
+        fs::read_to_string(root.join("target/alpha")).unwrap(),
+        "existing alpha"
+    );
+
+    let review = |session: &mut Terminal| {
+        session.wait_for("Select snapshot");
+        session.send("\r");
+        session.wait_for("Restore destination");
+        session.send("target\r");
+        session.wait_for_screen("[ ] alpha");
+        session.send(" ");
+        session.wait_for_screen("[x] alpha");
+        session.send("\x1b[B\x1b[C");
+        session.wait_for_screen("candidate-00");
+        session.send("\x1b[D");
+        session.wait_for_screen("[x] alpha");
+        session.send("/quarterly\r");
+        session.wait_for_screen("docs/quarterly");
+        session.send(" ");
+        session.wait_for_screen("2 selected");
+        session.send("\r");
+        session.wait_for("Approve these collisions");
+        let output = session.output();
+        assert!(output.contains("Restore review"), "{output:?}");
+        assert!(output.contains("Collisions  1"), "{output:?}");
+        assert!(output.contains("quarterly"), "{output:?}");
+        assert!(!root.join("target/docs").exists());
+    };
+
+    let mut declined = start();
+    review(&mut declined);
+    declined.send("n\r");
+    assert!(!declined.finish().success());
+    assert_eq!(
+        fs::read_to_string(root.join("target/alpha")).unwrap(),
+        "existing alpha"
+    );
+
+    let mut approved = start();
+    review(&mut approved);
+    approved.send("y\r");
+    assert!(approved.finish().success(), "{}", approved.output());
+    assert_eq!(
+        fs::read_to_string(root.join("target/alpha")).unwrap(),
+        "saved alpha"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("target/docs/quarterly")).unwrap(),
+        "saved notes"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("target/unrelated")).unwrap(),
+        "keep"
+    );
+    assert!(!root.join("target/unselected").exists());
+}

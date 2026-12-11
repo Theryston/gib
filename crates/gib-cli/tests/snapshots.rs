@@ -1414,3 +1414,186 @@ fn continuing_a_committed_operation_returns_its_original_snapshot() {
     assert_eq!(latest["snapshot_id"], second["snapshot_id"]);
     assert_eq!(fs::read(destination.join("report")).unwrap(), b"newer");
 }
+
+#[test]
+fn restores_overlapping_literal_selections_from_a_unique_snapshot_prefix() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("notes/report"), "report").unwrap();
+    fs::write(source.join("special[1]"), "literal name").unwrap();
+    fs::write(source.join("special1"), "unselected").unwrap();
+    let backup = fixture.backup();
+    for object in fs::read_dir(fixture.root().join("storage/work")).unwrap() {
+        let object = object.unwrap();
+        if object.file_name().to_string_lossy().starts_with("changes-") {
+            fs::remove_file(object.path()).unwrap();
+        }
+    }
+    let id = backup["snapshot_id"].as_str().unwrap();
+    let target = fixture.root().join("selected");
+    let output = fixture
+        .restore(&id[..12], &target)
+        .args([
+            "--only",
+            "notes",
+            "--only",
+            "notes/report",
+            "--only",
+            "special[1]",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(success(output)["file_count"], 2);
+    assert_eq!(
+        fs::read_to_string(target.join("notes/report")).unwrap(),
+        "report"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("special[1]")).unwrap(),
+        "literal name"
+    );
+    assert!(!target.join("special1").exists());
+
+    let target = fixture.root().join("invalid");
+    let output = fixture
+        .restore(id, &target)
+        .args(["--only", "notes", "--only", "missing"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr).unwrap()["data"]["code"],
+        "snapshot_path_not_found"
+    );
+    assert!(!target.exists());
+}
+
+#[test]
+fn json_restore_requires_only_values_and_resolves_a_configured_target() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), "saved report").unwrap();
+    fixture.backup();
+    fs::write(
+        fixture.root().join("gib.toml"),
+        "[repository]\nstorage = 'local'\nkey = 'work'\n[restore]\ntarget_path = 'configured'\n",
+    )
+    .unwrap();
+    let invalid_calls = [
+        (vec!["restore"], "--backup"),
+        (vec!["restore", "--backup", "latest", "--only"], "--only"),
+        (vec!["restore", "--backup", "latest", "--only="], "--only"),
+    ];
+    for (arguments, expected) in invalid_calls {
+        let output = fixture.command().args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(result["type"], "error");
+        assert!(
+            result["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        assert!(!fixture.root().join("configured").exists());
+    }
+    success(
+        fixture
+            .command()
+            .args(["restore", "--backup", "latest"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("configured/report")).unwrap(),
+        "saved report"
+    );
+    success(
+        fixture
+            .command()
+            .args(["restore", "--backup", "latest", "--target-path", "explicit"])
+            .output()
+            .unwrap(),
+    );
+    assert!(fixture.root().join("explicit/report").is_file());
+
+    let output = fixture
+        .command()
+        .args([
+            "restore",
+            "--no-config",
+            "-s",
+            "local",
+            "-k",
+            "work",
+            "--backup",
+            "latest",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--target-path"));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_refuses_a_symlink_destination_and_an_unresolved_intermediate_link_alias() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    fs::create_dir_all(source.join("dir")).unwrap();
+    fs::write(source.join("report"), "independent").unwrap();
+    symlink("..", source.join("dir/UP")).unwrap();
+    symlink("dir/up/../outside", source.join("danger")).unwrap();
+    fixture.backup();
+
+    fs::create_dir(root.join("unrelated")).unwrap();
+    symlink("unrelated", root.join("alias")).unwrap();
+    let output = fixture
+        .restore("latest", &root.join("alias/nested"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!root.join("unrelated/nested").exists());
+
+    let target = root.join("restored");
+    let output = fixture.restore("latest", &target).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(result["data"]["status"], "restore_failed", "{result:?}");
+    assert_eq!(result["data"]["failures"][0]["path"], "danger");
+    assert!(fs::symlink_metadata(target.join("danger")).is_err());
+    assert_eq!(
+        fs::read_to_string(target.join("report")).unwrap(),
+        "independent"
+    );
+}
+
+#[test]
+fn an_ambiguous_prefix_cannot_write_a_restore() {
+    use std::collections::BTreeSet;
+
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("report"), "saved").unwrap();
+    let mut seen = BTreeSet::new();
+    let prefix = (0..17)
+        .find_map(|_| {
+            let backup = fixture.backup();
+            let prefix = backup["snapshot_id"].as_str().unwrap()[..1].to_owned();
+            (!seen.insert(prefix.clone())).then_some(prefix)
+        })
+        .expect("17 UUIDs share at least one first hex digit");
+    let target = fixture.root().join("ambiguous");
+    let output = fixture.restore(&prefix, &target).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(result["data"]["code"], "ambiguous_snapshot");
+    assert!(!target.exists());
+}

@@ -6,6 +6,7 @@ mod native;
 mod pack;
 mod pending;
 mod publication;
+mod restore;
 mod source;
 mod target;
 mod tree;
@@ -20,6 +21,7 @@ pub use pending::{
     BackupCancellation, ContinueBackupRequest, PendingBackupEntry, PendingBackupStatus,
     PendingBackups, continue_backup, continue_backup_with_progress, pending_backups,
 };
+pub use restore::{RestorePlan, RestoreSnapshot, committed_snapshots, plan_restore, restore};
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
 use std::collections::BTreeSet;
@@ -289,7 +291,7 @@ pub struct RestoreRequest {
     storage: Storage,
     reference: String,
     target: PathBuf,
-    only: Option<PathBuf>,
+    only: Option<Vec<PathBuf>>,
     overwrite: bool,
 }
 
@@ -307,7 +309,13 @@ impl RestoreRequest {
 
     /// Selects one literal relative path or subtree within the snapshot.
     pub fn only(mut self, path: impl Into<PathBuf>) -> Self {
-        self.only = Some(path.into());
+        self.only = Some(vec![path.into()]);
+        self
+    }
+
+    /// Selects literal paths or subtrees. Each must exist in the snapshot.
+    pub fn with_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.only = Some(paths.into_iter().collect());
         self
     }
 
@@ -425,6 +433,7 @@ pub enum SnapshotError {
     ConflictingBackupOption(&'static str),
     BackupSourceChanged(PathBuf),
     SnapshotNotFound(String),
+    AmbiguousSnapshot(String),
     PathNotFound(PathBuf),
 }
 
@@ -460,6 +469,7 @@ impl SnapshotError {
             Self::ConflictingBackupOption(_) => "conflicting_backup_option",
             Self::BackupSourceChanged(_) => "backup_source_changed",
             Self::SnapshotNotFound(_) => "snapshot_not_found",
+            Self::AmbiguousSnapshot(_) => "ambiguous_snapshot",
             Self::PathNotFound(_) => "snapshot_path_not_found",
         }
     }
@@ -537,6 +547,12 @@ impl fmt::Display for SnapshotError {
             ),
             Self::SnapshotNotFound(reference) => {
                 write!(formatter, "No committed snapshot matches '{reference}'")
+            }
+            Self::AmbiguousSnapshot(reference) => {
+                write!(
+                    formatter,
+                    "More than one committed snapshot matches '{reference}'"
+                )
             }
             Self::PathNotFound(path) => {
                 write!(formatter, "No snapshot entry matches {}", path.display())
@@ -854,42 +870,6 @@ fn backup_outcome(
         cleanup_warnings,
         elapsed: start.elapsed(),
     }
-}
-
-/// Restores verified entries from a committed snapshot into the target directory.
-pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, SnapshotError> {
-    let start = Instant::now();
-    let RestoreRequest {
-        storage,
-        reference,
-        target,
-        only,
-        overwrite,
-    } = request;
-    check_storage(&storage)?;
-    let selected = only
-        .as_deref()
-        .map(format::RelativePath::from_path)
-        .transpose()?;
-    let repository = Repository::open(storage.clone()).await?;
-    let manifest = publication::find_snapshot(&storage, repository.id(), &reference).await?;
-    let tree = tree::load(&storage, manifest.tree).await?;
-    let mut locator = locator::Reader::open(&storage, Some(manifest.locator)).await?;
-    let applied =
-        target::restore(&storage, &target, tree, &mut locator, selected, overwrite).await?;
-    Ok(RestoreOutcome {
-        repository_id: repository.id(),
-        snapshot_id: manifest.id,
-        author: manifest.author,
-        message: manifest.message,
-        file_count: applied.file_count,
-        logical_bytes: applied.logical_bytes,
-        elapsed: start.elapsed(),
-        restored_paths: applied.restored_paths,
-        unchanged_paths: applied.unchanged_paths,
-        failures: applied.failures,
-        warnings: applied.warnings,
-    })
 }
 
 fn check_storage(storage: &Storage) -> Result<(), SnapshotError> {

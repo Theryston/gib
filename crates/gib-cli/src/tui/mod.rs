@@ -1,5 +1,6 @@
 mod components;
 mod pointer;
+pub(crate) mod restore;
 pub(crate) mod storage;
 mod theme;
 
@@ -18,6 +19,10 @@ trait Screen {
     fn draw(&mut self, frame: &mut Frame<'_>);
     fn handle(&mut self, event: Event) -> bool;
     fn tick(&mut self) -> bool;
+
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(120)
+    }
 }
 
 fn run(screen: &mut impl Screen) -> io::Result<()> {
@@ -34,7 +39,7 @@ fn run(screen: &mut impl Screen) -> io::Result<()> {
         if redraw {
             terminal.draw(|frame| screen.draw(frame))?;
         }
-        redraw = if event::poll(Duration::from_millis(120))? {
+        redraw = if event::poll(screen.poll_interval())? {
             let event = event::read()?;
             match event {
                 Event::Key(key) if key.kind == KeyEventKind::Release => false,

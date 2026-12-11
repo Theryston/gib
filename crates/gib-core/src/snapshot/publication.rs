@@ -339,6 +339,28 @@ pub(super) async fn current_generation(
     load_generation(storage, repository_id, low).await.map(Some)
 }
 
+pub(super) async fn snapshot_ids(
+    storage: &Storage,
+    repository_id: RepositoryId,
+) -> Result<Vec<SnapshotId>, SnapshotError> {
+    let Some(head) = current_generation(storage, repository_id).await? else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    if !head.removed_snapshots.contains(&head.snapshot_id) {
+        ids.push(head.snapshot_id);
+    }
+    for sequence in (1..head.sequence).rev() {
+        let id = load_generation(storage, repository_id, sequence)
+            .await?
+            .snapshot_id;
+        if !head.removed_snapshots.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 pub(super) async fn find_snapshot(
     storage: &Storage,
     repository_id: RepositoryId,
@@ -348,29 +370,48 @@ pub(super) async fn find_snapshot(
     let head = current_generation(storage, repository_id)
         .await?
         .ok_or_else(not_found)?;
-    let id = if reference == "latest" {
-        None
+    let latest = reference == "latest";
+    let exact = reference.parse::<SnapshotId>().ok();
+    let prefix = reference.to_ascii_lowercase();
+    if !latest
+        && exact.is_none()
+        && (prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            || !prefix.as_bytes()[0].is_ascii_hexdigit())
+    {
+        return Err(not_found());
+    }
+
+    let mut matched = None;
+    for sequence in (1..=head.sequence).rev() {
+        let loaded = if sequence == head.sequence {
+            None
+        } else {
+            Some(load_generation(storage, repository_id, sequence).await?)
+        };
+        let candidate = loaded.as_ref().unwrap_or(&head);
+        if head.removed_snapshots.contains(&candidate.snapshot_id) {
+            continue;
+        }
+        if latest || Some(candidate.snapshot_id) == exact {
+            return load_snapshot(storage, candidate).await;
+        }
+        if exact.is_none()
+            && candidate.snapshot_id.to_string().starts_with(&prefix)
+            && matched.replace(sequence).is_some()
+        {
+            return Err(SnapshotError::AmbiguousSnapshot(reference.to_owned()));
+        }
+    }
+    let sequence = matched.ok_or_else(not_found)?;
+    let candidate = if sequence == head.sequence {
+        head
     } else {
-        let id = reference.parse::<SnapshotId>().map_err(|_| not_found())?;
-        if head.removed_snapshots.contains(&id) {
-            return Err(not_found());
-        }
-        Some(id)
+        load_generation(storage, repository_id, sequence).await?
     };
-    let matches = |generation: &Generation| {
-        id.is_none_or(|id| generation.snapshot_id == id)
-            && !head.removed_snapshots.contains(&generation.snapshot_id)
-    };
-    if matches(&head) {
-        return load_snapshot(storage, &head).await;
-    }
-    for sequence in (1..head.sequence).rev() {
-        let generation = load_generation(storage, repository_id, sequence).await?;
-        if matches(&generation) {
-            return load_snapshot(storage, &generation).await;
-        }
-    }
-    Err(not_found())
+    load_snapshot(storage, &candidate).await
 }
 
 fn next_generation(sequence: u64) -> Result<u64, SnapshotError> {
