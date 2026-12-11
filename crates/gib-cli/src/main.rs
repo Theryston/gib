@@ -1,6 +1,7 @@
 mod command;
 mod mode;
 mod preferences;
+mod project_config;
 mod snapshot_command;
 mod storage_command;
 mod storage_preferences;

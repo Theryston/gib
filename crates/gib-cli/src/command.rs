@@ -53,7 +53,7 @@ pub(crate) fn run(
         "whoami" => Ok(CommandOutput::Author {
             author: Preferences::discover()?.author()?,
         }),
-        "backup" => crate::snapshot_command::backup(matches),
+        "backup" => crate::snapshot_command::backup(mode, matches),
         "restore" => crate::snapshot_command::restore(matches),
         "storage" => crate::storage_command::run(mode, matches),
         _ => unreachable!("unknown parsed command: {name}"),
@@ -78,6 +78,7 @@ pub(crate) enum CommandError {
     Storage(StorageRegistrationError),
     Terminal(std::io::Error),
     Snapshot(SnapshotError),
+    ProjectConfig(crate::project_config::ConfigError),
 }
 
 impl CommandError {
@@ -89,12 +90,13 @@ impl CommandError {
             Self::Storage(_) => "storage_error",
             Self::Terminal(_) => "terminal_error",
             Self::Snapshot(error) => error.code(),
+            Self::ProjectConfig(_) => "project_config_error",
         }
     }
 
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Usage(_) => ExitCode::from(2),
+            Self::Usage(_) | Self::ProjectConfig(_) => ExitCode::from(2),
             Self::Prompt(_) => ExitCode::FAILURE,
             Self::Preferences(_) | Self::Storage(_) | Self::Terminal(_) | Self::Snapshot(_) => {
                 ExitCode::FAILURE
@@ -112,6 +114,7 @@ impl fmt::Display for CommandError {
             Self::Storage(error) => error.fmt(formatter),
             Self::Terminal(error) => write!(formatter, "Could not use the terminal: {error}"),
             Self::Snapshot(error) => error.fmt(formatter),
+            Self::ProjectConfig(error) => error.fmt(formatter),
         }
     }
 }

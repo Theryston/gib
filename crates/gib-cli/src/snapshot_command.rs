@@ -1,17 +1,50 @@
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use clap::{Arg, ArgMatches, Command, value_parser};
-use gib_core::storage::{StorageRegistrationError, canonical_storage_name};
-use gib_core::{BackupRequest, RepositoryKey, RestoreRequest, SnapshotError, Storage};
+use clap::builder::{OsStringValueParser, TypedValueParser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use gib_core::storage::{StorageRegistration, StorageRegistrationError, canonical_storage_name};
+use gib_core::{
+    BackupExclusion, BackupOverrides, BackupRequest, RepositoryKey, RestoreRequest, SnapshotError,
+    Storage,
+};
 
 use crate::command::{CommandError, CommandOutput};
-use crate::preferences::Preferences;
+use crate::mode::Mode;
+use crate::preferences::{Preferences, PreferencesError};
+use crate::project_config;
 use crate::storage_command;
 
 pub(crate) fn backup_command() -> Command {
     repository_command("backup")
         .about("Create a complete snapshot of a directory")
+        .arg(
+            Arg::new("ignore")
+                .long("ignore")
+                .short('i')
+                .value_name("NAME")
+                .action(ArgAction::Append)
+                .value_parser(value_parser!(BackupExclusion))
+                .help("Exclude this literal entry name at every depth"),
+        )
+        .arg(
+            Arg::new("message")
+                .long("message")
+                .short('m')
+                .value_name("MESSAGE")
+                .help("Optional snapshot message"),
+        )
+        .arg(
+            path("config")
+                .conflicts_with("no-config")
+                .help("Use this project configuration file"),
+        )
+        .arg(
+            Arg::new("no-config")
+                .long("no-config")
+                .action(ArgAction::SetTrue)
+                .help("Skip project configuration discovery"),
+        )
         .arg(
             path("root-path")
                 .short('r')
@@ -43,7 +76,7 @@ fn repository_command(name: &'static str) -> Command {
             Arg::new("storage")
                 .long("storage")
                 .short('s')
-                .required(true)
+                .required(name == "restore")
                 .value_name("NAME")
                 .help("Registered destination"),
         )
@@ -51,7 +84,7 @@ fn repository_command(name: &'static str) -> Command {
             Arg::new("key")
                 .long("key")
                 .short('k')
-                .required(true)
+                .required(name == "restore")
                 .value_name("KEY")
                 .value_parser(value_parser!(RepositoryKey))
                 .help("Repository key within the storage"),
@@ -62,16 +95,84 @@ fn path(name: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
         .value_name("PATH")
-        .value_parser(value_parser!(PathBuf))
+        .value_parser(OsStringValueParser::new().try_map(|path| {
+            if path.is_empty() {
+                Err("expected a non-empty path")
+            } else {
+                Ok(PathBuf::from(path))
+            }
+        }))
 }
 
-pub(crate) fn backup(args: &ArgMatches) -> Result<CommandOutput, CommandError> {
-    let storage = repository(args)?;
-    let source = args
-        .get_one::<PathBuf>("root-path")
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let request = BackupRequest::new(storage, source);
+pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, CommandError> {
+    let working_directory = std::env::current_dir().map_err(|error| {
+        CommandError::Usage(format!(
+            "Could not determine the working directory: {error}"
+        ))
+    })?;
+    let (project, directory) = project_config::load(
+        &working_directory,
+        args.get_one::<PathBuf>("config").map(Path::new),
+        args.get_flag("no-config"),
+    )
+    .map_err(CommandError::ProjectConfig)?;
+    let selection = project
+        .resolve_backup(
+            &working_directory,
+            &directory,
+            BackupOverrides {
+                storage: args.get_one::<String>("storage").cloned(),
+                key: args.get_one::<RepositoryKey>("key").cloned(),
+                source: args.get_one::<PathBuf>("root-path").cloned(),
+                message: args.get_one::<String>("message").cloned(),
+                exclusions: args
+                    .get_many::<BackupExclusion>("ignore")
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+            },
+        )
+        .map_err(invalid_storage_name)?;
+    let preferences = Preferences::discover()?;
+    let registrations = storage_command::registrations(&preferences)?;
+    let storage_name = match selection.storage {
+        Some(name) => name,
+        None if mode.can_prompt() && registrations.is_empty() => {
+            return Err(StorageRegistrationError::NoRegistrations.into());
+        }
+        None => mode.select(
+            "Select storage",
+            "backup",
+            "--storage <NAME>",
+            registrations
+                .iter()
+                .map(|registration| registration.name().to_owned())
+                .collect(),
+        )?,
+    };
+    let key = match selection.key {
+        Some(key) => key,
+        None if mode.can_prompt() => {
+            mode.resolve_text(None, "backup", "--key <KEY>", "Repository key", str::parse)?
+        }
+        None => return Err(CommandError::Usage(
+            "The working directory name cannot be used as a repository key. Specify --key <KEY>."
+                .to_owned(),
+        )),
+    };
+    let storage = select_repository(&registrations, &storage_name, &key)?;
+    let mut request = BackupRequest::new(storage, selection.source)
+        .with_exclusions(selection.exclusions)
+        .with_registered_storages(&registrations);
+    match preferences.author() {
+        Ok(Some(author)) => request = request.with_author(author),
+        Ok(None) | Err(PreferencesError::Missing(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    if let Some(message) = selection.message {
+        request = request.with_message(message);
+    }
     Ok(CommandOutput::SnapshotCommitted(run(gib_core::backup(
         request,
     ))?))
@@ -101,15 +202,25 @@ fn repository(args: &ArgMatches) -> Result<Storage, CommandError> {
     let key = args
         .get_one::<RepositoryKey>("key")
         .expect("required repository key");
-    let name = canonical_storage_name(name).map_err(|error| {
-        CommandError::Usage(format!("invalid value for --storage <NAME>: {error}"))
-    })?;
+    let name = canonical_storage_name(name).map_err(invalid_storage_name)?;
     let registrations = storage_command::registrations(&Preferences::discover()?)?;
-    let storage = registrations
+    select_repository(&registrations, &name, key)
+}
+
+fn invalid_storage_name(error: StorageRegistrationError) -> CommandError {
+    CommandError::Usage(format!("invalid value for --storage <NAME>: {error}"))
+}
+
+fn select_repository(
+    registrations: &[StorageRegistration],
+    name: &str,
+    key: &RepositoryKey,
+) -> Result<Storage, CommandError> {
+    let registration = registrations
         .iter()
         .find(|storage| storage.name() == name)
-        .ok_or(StorageRegistrationError::UnknownName(name))?;
-    Ok(storage.select_repository(key)?)
+        .ok_or_else(|| StorageRegistrationError::UnknownName(name.to_owned()))?;
+    Ok(registration.select_repository(key)?)
 }
 
 fn run<T>(future: impl Future<Output = Result<T, SnapshotError>>) -> Result<T, CommandError> {

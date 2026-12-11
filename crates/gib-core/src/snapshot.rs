@@ -4,6 +4,7 @@ mod publication;
 mod source;
 mod target;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Repository, RepositoryError, RepositoryId, Storage};
+use crate::storage::{StorageRegistration, StorageSettings};
+use crate::{
+    AuthorError, BackupExclusion, Repository, RepositoryError, RepositoryId, Storage,
+    validate_author,
+};
 
 /// The identity of a committed snapshot.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -39,6 +44,10 @@ impl FromStr for SnapshotId {
 pub struct BackupRequest {
     storage: Storage,
     source: PathBuf,
+    exclusions: BTreeSet<BackupExclusion>,
+    registered_local_roots: Vec<PathBuf>,
+    author: Option<String>,
+    message: Option<String>,
 }
 
 impl BackupRequest {
@@ -47,7 +56,48 @@ impl BackupRequest {
         Self {
             storage,
             source: source.into(),
+            exclusions: BTreeSet::new(),
+            registered_local_roots: Vec::new(),
+            author: None,
+            message: None,
         }
+    }
+
+    /// Records an optional author for the snapshot.
+    pub fn with_author(mut self, author: impl Into<String>) -> Self {
+        self.author = Some(author.into());
+        self
+    }
+
+    /// Records an optional description for the snapshot.
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = Some(message.into());
+        self
+    }
+
+    /// Omits entries with the supplied literal names below the source root.
+    pub fn with_exclusions(
+        mut self,
+        exclusions: impl IntoIterator<Item = BackupExclusion>,
+    ) -> Self {
+        self.exclusions.extend(exclusions);
+        self
+    }
+
+    /// Protects registered Local storage roots found strictly below the source.
+    pub fn with_registered_storages<'a>(
+        mut self,
+        registrations: impl IntoIterator<Item = &'a StorageRegistration>,
+    ) -> Self {
+        self.registered_local_roots
+            .extend(registrations.into_iter().filter_map(|registration| {
+                match registration.settings() {
+                    StorageSettings::Local { path } => Some(PathBuf::from(path)),
+                    #[cfg(any(feature = "s3", feature = "webdav"))]
+                    _ => None,
+                }
+            }));
+        self
     }
 }
 
@@ -95,6 +145,8 @@ impl RestoreRequest {
 pub struct RestoreOutcome {
     pub repository_id: RepositoryId,
     pub snapshot_id: SnapshotId,
+    pub author: Option<String>,
+    pub message: Option<String>,
     pub file_count: u64,
     pub logical_bytes: u64,
     pub elapsed: Duration,
@@ -105,6 +157,7 @@ pub struct RestoreOutcome {
 #[non_exhaustive]
 pub enum SnapshotError {
     Repository(RepositoryError),
+    InvalidAuthor(AuthorError),
     Io {
         path: PathBuf,
         source: io::Error,
@@ -137,7 +190,9 @@ impl SnapshotError {
     /// A stable machine-readable error category.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Repository(RepositoryError::Legacy { .. }) => "legacy_repository",
             Self::Repository(_) => "repository_error",
+            Self::InvalidAuthor(_) => "invalid_backup_author",
             Self::Io { .. } => "snapshot_io_error",
             Self::UnsupportedStorage(_) => "unsupported_snapshot_storage",
             Self::UnverifiedPublication { .. } => "storage_publication_unverified",
@@ -156,6 +211,7 @@ impl fmt::Display for SnapshotError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Repository(error) => error.fmt(formatter),
+            Self::InvalidAuthor(error) => error.fmt(formatter),
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::UnsupportedStorage(location) => write!(
                 formatter,
@@ -197,6 +253,7 @@ impl std::error::Error for SnapshotError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Repository(error) => Some(error),
+            Self::InvalidAuthor(error) => Some(error),
             Self::Io { source, .. } | Self::UnverifiedPublication { source, .. } => Some(source),
             _ => None,
         }
@@ -212,7 +269,17 @@ impl From<RepositoryError> for SnapshotError {
 /// Reads and publishes a complete snapshot from a source directory.
 pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotError> {
     let start = Instant::now();
-    let BackupRequest { storage, source } = request;
+    let BackupRequest {
+        storage,
+        source,
+        exclusions,
+        registered_local_roots,
+        author,
+        message,
+    } = request;
+    if let Some(author) = &author {
+        validate_author(author).map_err(SnapshotError::InvalidAuthor)?;
+    }
     check_storage(&storage)?;
     let source = source::resolve_root(&storage, &source)?;
     storage
@@ -225,10 +292,20 @@ pub async fn backup(request: BackupRequest) -> Result<BackupOutcome, SnapshotErr
         })?;
     let repository = Repository::init(storage.clone()).await?;
     let previous = publication::current_generation(&storage, repository.id()).await?;
-    let captured = tokio::task::spawn_blocking(move || source::capture(&source))
-        .await
-        .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
-    let outcome = publication::publish(&storage, repository.id(), previous, captured).await?;
+    let captured = tokio::task::spawn_blocking(move || {
+        source::capture(&source, &exclusions, &registered_local_roots)
+    })
+    .await
+    .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
+    let outcome = publication::publish(
+        &storage,
+        repository.id(),
+        previous,
+        captured,
+        author,
+        message,
+    )
+    .await?;
     Ok(BackupOutcome {
         repository_id: repository.id(),
         snapshot_id: outcome.id,
@@ -261,6 +338,8 @@ pub async fn restore(request: RestoreRequest) -> Result<RestoreOutcome, Snapshot
     Ok(RestoreOutcome {
         repository_id: repository.id(),
         snapshot_id: manifest.id,
+        author: manifest.author,
+        message: manifest.message,
         file_count,
         logical_bytes,
         elapsed: start.elapsed(),

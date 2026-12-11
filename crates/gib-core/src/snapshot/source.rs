@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::format::{Digest, EntryKind, RelativePath, Tree, TreeEntry};
 use super::pack::PackBuilder;
 use super::{SnapshotError, at};
-use crate::Storage;
+use crate::{BackupExclusion, Storage};
 
 pub(super) struct Captured {
     pub tree: Tree,
@@ -46,7 +47,22 @@ pub(super) fn resolve_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn capture(root: &Path) -> Result<Captured, SnapshotError> {
+pub(super) fn capture(
+    root: &Path,
+    exclusions: &BTreeSet<BackupExclusion>,
+    local_storage_roots: &[PathBuf],
+) -> Result<Captured, SnapshotError> {
+    let policy = ScanPolicy {
+        exclusions,
+        storage_roots: local_storage_roots
+            .iter()
+            .filter_map(|root| {
+                let path = root.canonicalize().ok()?;
+                let metadata = fs::metadata(&path).ok()?;
+                metadata.is_dir().then_some((path, metadata))
+            })
+            .collect(),
+    };
     let mut captured = Captured {
         tree: Tree {
             entries: Vec::new(),
@@ -55,11 +71,40 @@ pub(super) fn capture(root: &Path) -> Result<Captured, SnapshotError> {
         file_count: 0,
         logical_bytes: 0,
     };
-    walk(root, Path::new(""), &mut captured)?;
+    walk(root, Path::new(""), &policy, &mut captured)?;
     Ok(captured)
 }
 
-fn walk(root: &Path, parent: &Path, captured: &mut Captured) -> Result<(), SnapshotError> {
+struct ScanPolicy<'a> {
+    exclusions: &'a BTreeSet<BackupExclusion>,
+    storage_roots: Vec<(PathBuf, fs::Metadata)>,
+}
+
+impl ScanPolicy<'_> {
+    fn is_registered_storage(&self, path: &Path, metadata: &fs::Metadata) -> bool {
+        self.storage_roots
+            .iter()
+            .any(|(registered, identity)| registered == path || same_directory(identity, metadata))
+    }
+}
+
+#[cfg(unix)]
+fn same_directory(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_directory(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    false
+}
+
+fn walk(
+    root: &Path,
+    parent: &Path,
+    policy: &ScanPolicy<'_>,
+    captured: &mut Captured,
+) -> Result<(), SnapshotError> {
     let directory = root.join(parent);
     let entries = at(&directory, fs::read_dir(&directory))?;
     let mut names = at(
@@ -71,9 +116,15 @@ fn walk(root: &Path, parent: &Path, captured: &mut Captured) -> Result<(), Snaps
     names.sort();
 
     for name in names {
+        if policy.exclusions.contains(name.as_os_str()) {
+            continue;
+        }
         let relative = parent.join(name);
         let path = root.join(&relative);
         let metadata = at(&path, fs::symlink_metadata(&path))?;
+        if metadata.is_dir() && policy.is_registered_storage(&path, &metadata) {
+            continue;
+        }
         let path_in_tree = RelativePath::from_path(&relative)?;
         let kind = if metadata.is_dir() {
             EntryKind::Directory
@@ -102,7 +153,7 @@ fn walk(root: &Path, parent: &Path, captured: &mut Captured) -> Result<(), Snaps
             kind,
         });
         if metadata.is_dir() {
-            walk(root, &relative, captured)?;
+            walk(root, &relative, policy, captured)?;
         }
     }
     Ok(())

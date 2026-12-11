@@ -358,7 +358,7 @@ impl WebDavStorage {
         url.path_segments_mut()
             .expect("HTTP URL is hierarchical")
             .pop_if_empty()
-            .push(key);
+            .extend(key.split('/'));
         url
     }
 

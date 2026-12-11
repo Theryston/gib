@@ -5,11 +5,15 @@
 //! without inspecting its metadata format.
 
 mod author;
+mod exclusion;
+mod project;
 mod repository;
 mod snapshot;
 pub mod storage;
 
 pub use author::{AuthorError, validate_author};
+pub use exclusion::{BackupExclusion, BackupExclusionError};
+pub use project::{BackupOverrides, BackupSelection, ProjectConfig, ProjectConfigError};
 pub use repository::{Repository, RepositoryError, RepositoryId, RepositoryKey};
 pub use snapshot::{
     BackupOutcome, BackupRequest, RestoreOutcome, RestoreRequest, SnapshotError, SnapshotId,

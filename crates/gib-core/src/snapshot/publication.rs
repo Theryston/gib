@@ -29,6 +29,8 @@ pub(super) async fn publish(
     repository_id: RepositoryId,
     previous: Option<Generation>,
     captured: Captured,
+    author: Option<String>,
+    message: Option<String>,
 ) -> Result<Published, SnapshotError> {
     let sequence = next_generation(previous.as_ref().map_or(0, |previous| previous.sequence))?;
     let mut random = [0; 16];
@@ -68,6 +70,8 @@ pub(super) async fn publish(
         format::SNAPSHOT,
         &Manifest {
             id,
+            author,
+            message,
             tree,
             locator,
             changes,
