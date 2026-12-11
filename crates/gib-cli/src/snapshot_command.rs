@@ -5,8 +5,9 @@ use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, canonical_storage_name};
 use gib_core::{
-    BackupExclusion, BackupOverrides, BackupRequest, BackupSize, BackupTuningOverrides,
-    RepositoryKey, RestoreRequest, SnapshotError, Storage,
+    BackupCancellation, BackupExclusion, BackupOverrides, BackupRequest, BackupSize,
+    BackupTuningOverrides, ContinueBackupRequest, RepositoryKey, RestoreRequest, SnapshotError,
+    Storage,
 };
 
 use crate::command::{CommandError, CommandOutput};
@@ -18,6 +19,18 @@ use crate::storage_command;
 pub(crate) fn backup_command() -> Command {
     repository_command("backup")
         .about("Create a complete snapshot of a directory")
+        .subcommand(
+            repository_command("pending")
+                .about("List pending backups in an existing repository")
+                .arg(path("config").conflicts_with("no-config"))
+                .arg(skip_project_config()),
+        )
+        .arg(
+            Arg::new("continue")
+                .long("continue")
+                .value_name("OPERATION")
+                .help("Continue a pending backup by operation ID or unique prefix"),
+        )
         .arg(
             Arg::new("compress")
                 .long("compress")
@@ -69,17 +82,19 @@ pub(crate) fn backup_command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Read source files again and deduplicate their contents in the repository"),
         )
-        .arg(
-            Arg::new("no-config")
-                .long("no-config")
-                .action(ArgAction::SetTrue)
-                .help("Skip project configuration discovery"),
-        )
+        .arg(skip_project_config())
         .arg(
             path("root-path")
                 .short('r')
                 .help("Source directory (defaults to the working directory)"),
         )
+}
+
+fn skip_project_config() -> Arg {
+    Arg::new("no-config")
+        .long("no-config")
+        .action(ArgAction::SetTrue)
+        .help("Skip project configuration discovery")
 }
 
 pub(crate) fn restore_command() -> Command {
@@ -148,42 +163,65 @@ fn path(name: &'static str) -> Arg {
 }
 
 pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, CommandError> {
+    let pending_args = args.subcommand_matches("pending");
+    let selection_args = pending_args.unwrap_or(args);
     let working_directory = std::env::current_dir().map_err(|error| {
         CommandError::Usage(format!(
             "Could not determine the working directory: {error}"
         ))
     })?;
-    let (project, directory) = project_config::load(
-        &working_directory,
-        args.get_one::<PathBuf>("config").map(Path::new),
-        args.get_flag("no-config"),
-    )
-    .map_err(CommandError::ProjectConfig)?;
+    let config = selection_args
+        .get_one::<PathBuf>("config")
+        .or_else(|| args.get_one("config"));
+    let no_config = selection_args.get_flag("no-config") || args.get_flag("no-config");
+    if config.is_some() && no_config {
+        return Err(CommandError::Usage(
+            "--config conflicts with --no-config".to_owned(),
+        ));
+    }
+    let (project, directory) =
+        project_config::load(&working_directory, config.map(Path::new), no_config)
+            .map_err(CommandError::ProjectConfig)?;
+    let exclusions = args
+        .get_many::<BackupExclusion>("ignore")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    let overrides = BackupOverrides {
+        storage: selection_args
+            .get_one::<String>("storage")
+            .or_else(|| args.get_one("storage"))
+            .cloned(),
+        key: selection_args
+            .get_one::<RepositoryKey>("key")
+            .or_else(|| args.get_one("key"))
+            .cloned(),
+        source: args.get_one::<PathBuf>("root-path").cloned(),
+        message: args.get_one::<String>("message").cloned(),
+        tuning: BackupTuningOverrides {
+            compress: args.get_one::<i32>("compress").copied(),
+            chunk_size: args
+                .get_one::<BackupSize>("chunk-size")
+                .map(|size| size.bytes()),
+            concurrency: args.get_one::<usize>("concurrency").copied(),
+            memory_budget: args
+                .get_one::<BackupSize>("memory-budget")
+                .map(|size| size.bytes()),
+        },
+        exclusions,
+    };
     let selection = project
         .resolve_backup(
             &working_directory,
             &directory,
             BackupOverrides {
-                storage: args.get_one::<String>("storage").cloned(),
-                key: args.get_one::<RepositoryKey>("key").cloned(),
-                source: args.get_one::<PathBuf>("root-path").cloned(),
-                message: args.get_one::<String>("message").cloned(),
-                tuning: BackupTuningOverrides {
-                    compress: args.get_one::<i32>("compress").copied(),
-                    chunk_size: args
-                        .get_one::<BackupSize>("chunk-size")
-                        .map(|size| size.bytes()),
-                    concurrency: args.get_one::<usize>("concurrency").copied(),
-                    memory_budget: args
-                        .get_one::<BackupSize>("memory-budget")
-                        .map(|size| size.bytes()),
-                },
-                exclusions: args
-                    .get_many::<BackupExclusion>("ignore")
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect(),
+                storage: overrides.storage.clone(),
+                key: overrides.key.clone(),
+                source: overrides.source.clone(),
+                message: overrides.message.clone(),
+                tuning: overrides.tuning,
+                exclusions: overrides.exclusions.clone(),
             },
         )
         .map_err(invalid_storage_name)?;
@@ -215,7 +253,58 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         )),
     };
     let storage = select_repository(&registrations, &storage_name, &key)?;
+    if pending_args.is_some() {
+        if args.get_one::<String>("continue").is_some()
+            || overrides.source.is_some()
+            || overrides.message.is_some()
+            || !overrides.exclusions.is_empty()
+            || overrides.tuning.compress.is_some()
+            || overrides.tuning.chunk_size.is_some()
+            || overrides.tuning.memory_budget.is_some()
+            || overrides.tuning.concurrency.is_some()
+            || args.get_flag("no-cache")
+            || args.get_flag("progress")
+        {
+            return Err(CommandError::Usage(
+                "Pending listing accepts repository selection and project configuration options"
+                    .to_owned(),
+            ));
+        }
+        return Ok(CommandOutput::PendingBackups(run(
+            gib_core::pending_backups(storage),
+        )?));
+    }
+    let show_progress = args.get_flag("progress");
+    let cancellation = BackupCancellation::default();
+    let report = |event| mode.present_backup_progress(event, show_progress);
+    if let Some(reference) = args.get_one::<String>("continue") {
+        let mut request = ContinueBackupRequest::new(storage, reference)
+            .with_tuning(BackupTuningOverrides {
+                concurrency: Some(selection.tuning.concurrency),
+                memory_budget: Some(selection.tuning.memory_budget),
+                ..overrides.tuning
+            })
+            .with_cancellation(cancellation.clone());
+        if let Some(path) = overrides.source {
+            request = request.with_source(working_directory.join(path));
+        }
+        if let Some(message) = overrides.message {
+            request = request.with_message(message);
+        }
+        if !overrides.exclusions.is_empty() {
+            request = request.with_exclusions(overrides.exclusions);
+        }
+        if args.get_flag("no-cache") {
+            request = request.without_cache();
+        }
+        let outcome = run(cancellable(
+            cancellation,
+            gib_core::continue_backup_with_progress(request, report),
+        ))?;
+        return Ok(CommandOutput::SnapshotCommitted(outcome));
+    }
     let mut request = BackupRequest::new(storage, selection.source)
+        .with_cancellation(cancellation.clone())
         .with_tuning(selection.tuning)
         .with_exclusions(selection.exclusions)
         .with_registered_storages(&registrations);
@@ -230,10 +319,10 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     if let Some(message) = selection.message {
         request = request.with_message(message);
     }
-    let show_progress = args.get_flag("progress");
-    let outcome = run(gib_core::backup_with_progress(request, |event| {
-        mode.present_backup_progress(event, show_progress);
-    }))?;
+    let outcome = run(cancellable(
+        cancellation,
+        gib_core::backup_with_progress(request, report),
+    ))?;
     Ok(CommandOutput::SnapshotCommitted(outcome))
 }
 
@@ -283,6 +372,25 @@ fn select_repository(
         .find(|storage| storage.name() == name)
         .ok_or_else(|| StorageRegistrationError::UnknownName(name.to_owned()))?;
     Ok(registration.select_repository(key)?)
+}
+
+async fn cancellable<T>(
+    cancellation: BackupCancellation,
+    future: impl Future<Output = Result<T, SnapshotError>>,
+) -> Result<T, SnapshotError> {
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(|source| SnapshotError::Io {
+                path: PathBuf::from("Backup interrupt handler"),
+                source,
+            })?;
+            cancellation.cancel();
+            future.await
+        }
+        result = &mut future => result,
+    }
 }
 
 fn run<T>(future: impl Future<Output = Result<T, SnapshotError>>) -> Result<T, CommandError> {

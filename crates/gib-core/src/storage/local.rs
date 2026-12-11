@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tempfile::NamedTempFile;
 use tokio::task;
 
-use super::{CreateOutcome, StorageBackend, TRANSFER_BUFFER};
+use super::{CreateOutcome, OperationLock, StorageBackend, TRANSFER_BUFFER};
 
 pub(super) struct LocalStorage {
     root: PathBuf,
@@ -37,6 +37,73 @@ impl StorageBackend for LocalStorage {
 
     async fn verify_snapshot_publication(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    async fn list_keys(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let directory = self.root.join(prefix);
+        let prefix = prefix.to_owned();
+        task::spawn_blocking(move || {
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    let name = entry.file_name().into_string().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "Non-UTF-8 storage key")
+                    })?;
+                    Ok(format!("{prefix}{name}"))
+                })
+                .collect()
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn remove_object(&self, key: &str) -> io::Result<()> {
+        let path = self.root.join(key);
+        task::spawn_blocking(move || match fs::remove_file(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                File::open(path.parent().expect("object has a parent"))?.sync_all()?;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn try_lock_operation(&self, id: &str) -> io::Result<OperationLock> {
+        let path = self.root.join("operation-locks").join(id);
+        task::spawn_blocking(move || {
+            fs::create_dir_all(path.parent().expect("operation lock has a parent"))?;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            try_lock(file)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn operation_is_active(&self, id: &str) -> io::Result<bool> {
+        let path = self.root.join("operation-locks").join(id);
+        task::spawn_blocking(move || {
+            match fs::OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => try_lock(file).map(|lock| matches!(lock, OperationLock::Busy)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn read_range(&self, key: &str, offset: u64, length: usize) -> io::Result<Vec<u8>> {
@@ -101,6 +168,14 @@ impl StorageBackend for LocalStorage {
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+fn try_lock(file: File) -> io::Result<OperationLock> {
+    match file.try_lock() {
+        Ok(()) => Ok(OperationLock::Acquired(Some(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(OperationLock::Busy),
+        Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }
 

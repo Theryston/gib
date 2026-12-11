@@ -386,6 +386,73 @@ impl StorageBackend for WebDavStorage {
         self.settings.url()
     }
 
+    async fn list_keys(&self, prefix: &str) -> io::Result<Vec<String>> {
+        const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
+        let collection = self.object_url(prefix);
+        let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
+        let response = send(
+            self.request(method, collection.clone())
+                .header("Depth", "1")
+                .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+                .body(PROPFIND_BODY),
+        )
+        .await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Ok(Vec::new()),
+            StatusCode::MULTI_STATUS => {}
+            status => return Err(status_error("object listing", status)),
+        }
+        let body = read_prefix(response, MAX_LIST_BYTES + 1, request_error).await?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid WebDAV object list");
+        let xml = (body.len() <= MAX_LIST_BYTES)
+            .then(|| std::str::from_utf8(&body).ok())
+            .flatten()
+            .and_then(|text| Document::parse(text).ok())
+            .ok_or_else(invalid)?;
+        let root = xml.root_element();
+        if !root.has_tag_name((DAV, "multistatus")) {
+            return Err(invalid());
+        }
+        let mut keys = Vec::new();
+        for entry in root
+            .children()
+            .filter(|entry| entry.has_tag_name((DAV, "response")))
+        {
+            let href = child_text(entry, "href").ok_or_else(invalid)?;
+            let url = collection.join(href.trim()).map_err(|_| invalid())?;
+            if url.origin() != collection.origin()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(invalid());
+            }
+            let name = url
+                .path()
+                .strip_prefix(collection.path())
+                .ok_or_else(invalid)?;
+            let name = percent_decode_str(name)
+                .decode_utf8()
+                .map_err(|_| invalid())?;
+            if !name.is_empty()
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !matches!(name.as_ref(), "." | "..")
+            {
+                keys.push(format!("{prefix}{name}"));
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn remove_object(&self, key: &str) -> io::Result<()> {
+        let response = send(self.request(Method::DELETE, self.object_url(key))).await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(()),
+            status if status.is_success() => Ok(()),
+            status => Err(status_error("object removal", status)),
+        }
+    }
+
     async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
         let response = send(self.request(Method::GET, self.object_url(key))).await?;
         match response.status() {

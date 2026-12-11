@@ -7,13 +7,16 @@ use std::fs as std_fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use self::fs::{Directory, Fingerprint, Info, Kind};
+pub(super) use self::fs::Fingerprint;
+use self::fs::{Directory, Info, Kind};
 use super::format::{EntryKind, RelativePath, Tree, TreeEntry};
 use super::native::{EntryMetadata, NativeString, Permissions};
 use super::pack::{PackBuilder, StagedFile};
+use super::pending::{BackupCancellation, StagedFile as CheckpointFile};
 use super::tuning::Limits;
 use super::{BackupWarning, SnapshotError, SnapshotId, at};
 use crate::{BackupExclusion, RepositoryId, Storage};
+use serde::{Deserialize, Serialize};
 
 pub(super) struct Captured {
     pub tree: Tree,
@@ -24,11 +27,50 @@ pub(super) struct Captured {
     pub reused_logical_bytes: u64,
     pub warnings: Vec<BackupWarning>,
     pub cache: Option<cache::Cache>,
+    pub fingerprints: BTreeMap<RelativePath, Fingerprint>,
 }
 
 pub(super) struct SourceRoot {
     path: PathBuf,
     directory: Directory,
+}
+
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct RootIdentity {
+    filesystem: Option<fs::Identity>,
+    created: Option<super::native::Timestamp>,
+}
+
+impl SourceRoot {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn identity(&self) -> Result<RootIdentity, SnapshotError> {
+        let fingerprint = self.bound_info()?.fingerprint;
+        let metadata = at(&self.path, self.path.metadata())?;
+        let filesystem = fingerprint.identity;
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(super::native::Timestamp::from_system);
+        if filesystem.is_none() && created.is_none() {
+            return Err(SnapshotError::BackupSourceChanged(self.path.clone()));
+        }
+        Ok(RootIdentity {
+            filesystem,
+            created,
+        })
+    }
+
+    fn bound_info(&self) -> Result<Info, SnapshotError> {
+        let opened = at(&self.path, self.directory.info())?;
+        let named = at(&self.path, fs::path_info(&self.path))?;
+        if !opened.is_same_directory(named) {
+            return Err(SnapshotError::BackupSourceChanged(self.path.clone()));
+        }
+        Ok(opened)
+    }
 }
 
 pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<SourceRoot, SnapshotError> {
@@ -74,6 +116,9 @@ pub(super) struct ScanOptions<'a> {
     pub repository_id: RepositoryId,
     pub predecessor: Option<(SnapshotId, Tree)>,
     pub limits: Limits,
+    pub cancellation: &'a BackupCancellation,
+    pub operation_id: super::BackupOperationId,
+    pub pending_files: BTreeMap<RelativePath, CheckpointFile>,
 }
 
 pub(super) fn capture(
@@ -82,14 +127,14 @@ pub(super) fn capture(
 ) -> Result<Captured, SnapshotError> {
     let mut storage_roots = BTreeMap::new();
     for registered in options.local_storage_roots {
-        if let Ok(path) = registered.canonicalize() {
+        if let Ok(path) = resolve_location(registered) {
             let identity = fs::path_info(&path)
                 .ok()
                 .and_then(|info| info.fingerprint.identity);
             storage_roots.insert(path, identity);
         }
     }
-    let root_info = at(&root.path, root.directory.info())?;
+    let root_info = root.bound_info()?;
     let cache = options.cache_directory.and_then(|directory| {
         cache::Cache::prepare(
             directory,
@@ -129,6 +174,9 @@ pub(super) fn capture(
         storage_roots,
         cache_directory,
         reuse,
+        cancellation: options.cancellation,
+        operation_id: options.operation_id,
+        pending_files: options.pending_files,
     };
     let mut captured = Captured {
         tree: Tree {
@@ -141,6 +189,7 @@ pub(super) fn capture(
         reused_logical_bytes: 0,
         warnings: Vec::new(),
         cache,
+        fingerprints: BTreeMap::new(),
     };
     let mut entries = Vec::new();
     walk_directory(
@@ -159,6 +208,7 @@ pub(super) fn capture(
             walk_directory(root, &path, info, &policy, &mut captured, &mut entries)?;
         }
     }
+    root.bound_info()?;
     captured.tree.entries = entries.into_iter().map(|entry| entry.tree).collect();
     captured
         .tree
@@ -178,6 +228,9 @@ struct ScanPolicy<'a> {
     storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
     cache_directory: Option<PathBuf>,
     reuse: Option<Reuse>,
+    cancellation: &'a BackupCancellation,
+    operation_id: super::BackupOperationId,
+    pending_files: BTreeMap<RelativePath, CheckpointFile>,
 }
 
 impl ScanPolicy<'_> {
@@ -192,6 +245,11 @@ impl ScanPolicy<'_> {
     }
 
     fn cached_entry(&self, path: &RelativePath, fingerprint: Fingerprint) -> Option<EntryKind> {
+        if let Some(file) = self.pending_files.get(path)
+            && file.fingerprint == fingerprint
+        {
+            return Some(file.kind.clone());
+        }
         let reuse = self.reuse.as_ref()?;
         if !fingerprint.is_trustworthy() || reuse.fingerprints.get(path) != Some(&fingerprint) {
             return None;
@@ -238,6 +296,7 @@ fn walk_directory(
         return Err(unstable(&path));
     }
     for name in at(&path, directory.names())? {
+        policy.cancellation.check(Some(policy.operation_id))?;
         let name = at(&path, name)?;
         if policy.exclusions.contains(name.as_os_str()) {
             continue;
@@ -350,6 +409,7 @@ fn capture_entry(
                             info,
                             &mut captured.source_bytes_read,
                             &mut captured.pack,
+                            policy,
                         )?
                         else {
                             continue;
@@ -366,10 +426,11 @@ fn capture_entry(
                     };
                 captured.file_count += 1;
                 captured.logical_bytes += fingerprint.length;
-                if fingerprint.is_trustworthy()
-                    && let Some(cache) = &mut captured.cache
-                {
-                    cache.entries.insert(path_in_tree.clone(), fingerprint);
+                if metadata.is_trustworthy() {
+                    if let Some(cache) = &mut captured.cache {
+                        cache.entries.insert(path_in_tree.clone(), metadata);
+                    }
+                    captured.fingerprints.insert(path_in_tree.clone(), metadata);
                 }
                 (kind, metadata.file_metadata(name))
             }
@@ -435,6 +496,7 @@ fn read_stable_file(
     before: Info,
     bytes_read: &mut u64,
     pack: &mut PackBuilder,
+    policy: &ScanPolicy<'_>,
 ) -> Result<Option<(StagedFile, Fingerprint)>, SnapshotError> {
     let Some(mut file) = open_listed_file(parent, name, path, before)? else {
         return Ok(None);
@@ -448,9 +510,11 @@ fn read_stable_file(
         CountedReader {
             file: &mut file,
             bytes_read,
+            cancellation: policy.cancellation,
         },
         before.fingerprint.length.saturating_add(1),
     );
+    policy.cancellation.check(Some(policy.operation_id))?;
     if at(path, fs::file_info(&file))? != before || entry_changed(parent, name, path, before)? {
         if let Ok(staged) = read {
             pack.discard(staged)?;
@@ -468,10 +532,12 @@ fn read_stable_file(
 struct CountedReader<'a> {
     file: &'a mut std_fs::File,
     bytes_read: &'a mut u64,
+    cancellation: &'a BackupCancellation,
 }
 
 impl Read for CountedReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.cancellation.check(None).map_err(io::Error::other)?;
         let bytes = self.file.read(buffer)?;
         *self.bytes_read += bytes as u64;
         Ok(bytes)

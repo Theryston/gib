@@ -4,6 +4,7 @@ mod history;
 mod locator;
 mod native;
 mod pack;
+mod pending;
 mod publication;
 mod source;
 mod target;
@@ -13,6 +14,10 @@ mod tuning;
 pub use history::{
     DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreReference,
     SnapshotDirectory, list_directory,
+};
+pub use pending::{
+    BackupCancellation, ContinueBackupRequest, PendingBackupEntry, PendingBackupStatus,
+    PendingBackups, continue_backup, continue_backup_with_progress, pending_backups,
 };
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
@@ -130,6 +135,7 @@ pub struct BackupRequest {
     tuning: BackupTuning,
     reuse_cache: bool,
     cache_directory: Option<PathBuf>,
+    cancellation: BackupCancellation,
 }
 
 impl BackupRequest {
@@ -144,10 +150,17 @@ impl BackupRequest {
             message: None,
             tuning: BackupTuning::default(),
             reuse_cache: true,
+            cancellation: BackupCancellation::default(),
             cache_directory: std::env::home_dir()
                 .filter(|path| path.is_absolute())
                 .map(|home| home.join(".gib/source-cache")),
         }
+    }
+
+    /// Supplies a handle for stopping the backup before publication.
+    pub fn with_cancellation(mut self, cancellation: BackupCancellation) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 
     /// Selects a directory dedicated to disposable source-cache state.
@@ -230,6 +243,7 @@ pub struct BackupOutcome {
     /// Logical bytes reused from validated source-cache entries.
     pub reused_logical_bytes: u64,
     pub warnings: Vec<BackupWarning>,
+    pub cleanup_warnings: Vec<String>,
     pub elapsed: Duration,
 }
 
@@ -393,7 +407,17 @@ pub enum SnapshotError {
     UnsupportedSourceEntry(PathBuf),
     InvalidRelativePath(PathBuf),
     Integrity(String),
-    PublicationConflict,
+    PublicationConflict {
+        operation_id: BackupOperationId,
+    },
+    BackupCanceled {
+        operation_id: Option<BackupOperationId>,
+    },
+    BackupBusy(BackupOperationId),
+    PendingBackupNotFound(String),
+    AmbiguousPendingBackup(String),
+    ConflictingBackupOption(&'static str),
+    BackupSourceChanged(PathBuf),
     SnapshotNotFound(String),
     PathNotFound(PathBuf),
 }
@@ -420,7 +444,13 @@ impl SnapshotError {
             Self::UnsupportedSourceEntry(_) => "unsupported_source_entry",
             Self::InvalidRelativePath(_) => "invalid_snapshot_path",
             Self::Integrity(_) => "snapshot_integrity_error",
-            Self::PublicationConflict => "publication_conflict",
+            Self::PublicationConflict { .. } => "publication_conflict",
+            Self::BackupCanceled { .. } => "backup_canceled",
+            Self::BackupBusy(_) => "backup_busy",
+            Self::PendingBackupNotFound(_) => "pending_backup_not_found",
+            Self::AmbiguousPendingBackup(_) => "ambiguous_pending_backup",
+            Self::ConflictingBackupOption(_) => "conflicting_backup_option",
+            Self::BackupSourceChanged(_) => "backup_source_changed",
             Self::SnapshotNotFound(_) => "snapshot_not_found",
             Self::PathNotFound(_) => "snapshot_path_not_found",
         }
@@ -457,9 +487,38 @@ impl fmt::Display for SnapshotError {
                 path.display()
             ),
             Self::Integrity(message) => write!(formatter, "Invalid snapshot data: {message}"),
-            Self::PublicationConflict => {
-                formatter.write_str("Another backup published a newer repository generation")
+            Self::PublicationConflict { operation_id } => write!(
+                formatter,
+                "Another backup published a newer repository generation. Continue with --continue {operation_id}"
+            ),
+            Self::BackupCanceled { operation_id } => {
+                formatter.write_str("Backup canceled before publication")?;
+                if let Some(id) = operation_id {
+                    write!(formatter, ". Continue with --continue {id}")?;
+                }
+                Ok(())
             }
+            Self::BackupBusy(id) => write!(formatter, "Backup {id} is already active"),
+            Self::PendingBackupNotFound(reference) => {
+                write!(formatter, "No pending backup matches '{reference}'")
+            }
+            Self::AmbiguousPendingBackup(reference) => {
+                write!(
+                    formatter,
+                    "More than one pending backup matches '{reference}'"
+                )
+            }
+            Self::ConflictingBackupOption(option) => {
+                write!(
+                    formatter,
+                    "{option} conflicts with the saved backup settings"
+                )
+            }
+            Self::BackupSourceChanged(path) => write!(
+                formatter,
+                "Could not verify {} as the original backup source",
+                path.display()
+            ),
             Self::SnapshotNotFound(reference) => {
                 write!(formatter, "No committed snapshot matches '{reference}'")
             }
@@ -499,39 +558,108 @@ pub async fn backup_with_progress(
     report: impl FnMut(BackupProgress),
 ) -> Result<BackupOutcome, SnapshotError> {
     let start = Instant::now();
-    let BackupRequest {
-        storage,
-        source,
-        exclusions,
-        registered_local_roots,
-        author,
-        message,
-        tuning,
-        reuse_cache,
-        cache_directory,
-    } = request;
-    let limits = tuning.limits().map_err(SnapshotError::InvalidTuning)?;
-    if let Some(author) = &author {
+    let limits = request
+        .tuning
+        .limits()
+        .map_err(SnapshotError::InvalidTuning)?;
+    if let Some(author) = &request.author {
         validate_author(author).map_err(SnapshotError::InvalidAuthor)?;
     }
+    let storage = request.storage.clone();
     check_storage(&storage)?;
-    let source = source::resolve_root(&storage, &source)?;
+    let source = source::resolve_root(&storage, &request.source)?;
     let mut random = [0; 16];
     getrandom::fill(&mut random)
         .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
-    let operation_id = BackupOperationId(uuid::Builder::from_random_bytes(random).into_uuid());
-    let mut progress = Progress {
-        report,
-        emitted: start,
-        event: BackupProgress {
-            operation_id,
-            phase: BackupPhase::Preparing,
-            file_count: 0,
-            logical_bytes: 0,
-            uploaded_bytes: 0,
-        },
+    let id = BackupOperationId(uuid::Builder::from_random_bytes(random).into_uuid());
+    let progress = preparing(id, start, report);
+    request.cancellation.check(None)?;
+    verify_publication(&storage).await?;
+    request.cancellation.check(None)?;
+    let repository = Repository::init(storage.clone()).await?;
+    request.cancellation.check(None)?;
+    let checkpoint = pending::Checkpoint::new(repository.id(), id, &source, &request)?;
+    let _ownership = pending::lock(&storage, id).await?;
+    checkpoint.save(&storage).await?;
+    run_backup(
+        &storage,
+        repository.id(),
+        checkpoint,
+        source,
+        request.cancellation,
+        request.reuse_cache,
+        limits,
+        false,
+        progress,
+        start,
+    )
+    .await
+}
+
+async fn resume(
+    request: ContinueBackupRequest,
+    report: impl FnMut(BackupProgress),
+) -> Result<BackupOutcome, SnapshotError> {
+    let start = Instant::now();
+    let storage = &request.storage;
+    check_storage(storage)?;
+    let repository = Repository::open(storage.clone()).await?;
+    let id = pending::resolve(storage, &request.reference).await?;
+    let progress = preparing(id, start, report);
+    let load_checkpoint = || async {
+        pending::Checkpoint::load(storage, repository.id(), id)
+            .await
+            .map_err(|error| match error {
+                SnapshotError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                    SnapshotError::PendingBackupNotFound(request.reference.clone())
+                }
+                error => error,
+            })
     };
-    progress.phase(BackupPhase::Preparing);
+    let checkpoint = load_checkpoint().await?;
+    request.cancellation.check(Some(id))?;
+    let path = checkpoint.source_path()?;
+    let source = source::resolve_root(storage, request.source.as_deref().unwrap_or(&path))?;
+    checkpoint.verify_source(&source)?;
+    pending::require_match(
+        request.author.as_ref(),
+        checkpoint.author.as_ref(),
+        "author",
+    )?;
+    pending::require_match(
+        request.message.as_ref(),
+        checkpoint.message.as_ref(),
+        "--message",
+    )?;
+    if let Some(exclusions) = &request.exclusions
+        && !exclusions.is_subset(&checkpoint.exclusions()?)
+    {
+        return Err(SnapshotError::ConflictingBackupOption("--ignore"));
+    }
+    let limits = checkpoint
+        .resume_tuning(request.tuning)?
+        .limits()
+        .map_err(SnapshotError::InvalidTuning)?;
+    verify_publication(storage).await?;
+    let _ownership = pending::lock(storage, id).await?;
+    // Another execution may have finished while these inputs were validated.
+    let checkpoint = load_checkpoint().await?;
+    run_backup(
+        storage,
+        repository.id(),
+        checkpoint,
+        source,
+        request.cancellation,
+        request.reuse_cache,
+        limits,
+        true,
+        progress,
+        start,
+    )
+    .await
+}
+
+async fn verify_publication(storage: &Storage) -> Result<(), SnapshotError> {
     storage
         .backend
         .verify_snapshot_publication()
@@ -539,56 +667,111 @@ pub async fn backup_with_progress(
         .map_err(|source| SnapshotError::UnverifiedPublication {
             location: storage.location().to_owned(),
             source,
-        })?;
-    let repository = Repository::init(storage.clone()).await?;
-    let previous = publication::current_generation(&storage, repository.id()).await?;
+        })
+}
+
+fn preparing<F: FnMut(BackupProgress)>(
+    id: BackupOperationId,
+    start: Instant,
+    report: F,
+) -> Progress<F> {
+    let mut progress = Progress {
+        report,
+        emitted: start,
+        event: BackupProgress {
+            operation_id: id,
+            phase: BackupPhase::Preparing,
+            file_count: 0,
+            logical_bytes: 0,
+            uploaded_bytes: 0,
+        },
+    };
+    progress.phase(BackupPhase::Preparing);
+    progress
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_backup(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    checkpoint: pending::Checkpoint,
+    source: source::SourceRoot,
+    cancellation: BackupCancellation,
+    reuse_cache: bool,
+    limits: tuning::Limits,
+    continuing: bool,
+    mut progress: Progress<impl FnMut(BackupProgress)>,
+    start: Instant,
+) -> Result<BackupOutcome, SnapshotError> {
+    let operation_id = checkpoint.operation_id;
+    cancellation.check(Some(operation_id))?;
+    let previous = publication::current_generation(storage, repository_id).await?;
     let previous_snapshot = match &previous {
-        Some(generation) => Some(publication::load_snapshot(&storage, generation).await?),
+        Some(generation) => Some(publication::load_snapshot(storage, generation).await?),
         None => None,
     };
+    let exclusions = checkpoint.exclusions()?;
+    let local_storage_roots = checkpoint.storage_roots()?;
+    let cache_directory = checkpoint.cache_directory()?;
     let predecessor = match &previous_snapshot {
         Some(manifest) if reuse_cache && cache_directory.is_some() => {
-            Some((manifest.id, tree::load(&storage, manifest.tree).await?))
+            Some((manifest.id, tree::load(storage, manifest.tree).await?))
         }
         _ => None,
     };
-    let repository_id = repository.id();
+    let mut work = pending::Work::new(storage, operation_id);
+    let reusable = if continuing {
+        let root = previous_snapshot.as_ref().map(|manifest| manifest.locator);
+        work.load(root, &cancellation, operation_id).await?
+    } else {
+        pending::Reusable::default()
+    };
+    let scan_cancellation = cancellation.clone();
     progress.phase(BackupPhase::Scanning);
     let captured = tokio::task::spawn_blocking(move || {
         source::capture(
             &source,
             source::ScanOptions {
                 exclusions: &exclusions,
-                local_storage_roots: &registered_local_roots,
+                local_storage_roots: &local_storage_roots,
                 cache_directory: cache_directory.as_deref(),
                 reuse_cache,
                 repository_id,
                 predecessor,
                 limits,
+                cancellation: &scan_cancellation,
+                operation_id,
+                pending_files: reusable.files,
             },
         )
     })
     .await
     .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
+    cancellation.check(Some(operation_id))?;
     progress.event.file_count = captured.file_count;
     progress.event.logical_bytes = captured.logical_bytes;
     progress.phase(BackupPhase::Storing);
     let outcome = publication::publish(
-        &storage,
-        repository.id(),
+        storage,
+        repository_id,
         previous,
         previous_snapshot,
         captured,
         Provenance {
             operation: operation_id,
-            author,
-            message,
+            author: checkpoint.author,
+            message: checkpoint.message,
         },
         &mut progress,
+        &mut work,
+        reusable.records,
+        reusable.damaged_packs,
+        &cancellation,
     )
     .await?;
+    let cleanup_warnings = work.finish(operation_id).await;
     Ok(BackupOutcome {
-        repository_id: repository.id(),
+        repository_id,
         operation_id,
         snapshot_id: outcome.id,
         file_count: outcome.file_count,
@@ -600,6 +783,7 @@ pub async fn backup_with_progress(
         source_bytes_read: outcome.source_bytes_read,
         reused_logical_bytes: outcome.reused_logical_bytes,
         warnings: outcome.warnings,
+        cleanup_warnings,
         elapsed: start.elapsed(),
     })
 }
