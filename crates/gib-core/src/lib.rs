@@ -20,9 +20,10 @@ pub use snapshot::{
     BackupRequest, BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides,
     BackupWarning, CatalogCoverage, CatalogPage, ContinueBackupRequest, DirectoryEntry,
     HistoricalCatalog, PathEntryType, PathRevision, PendingBackupEntry, PendingBackupStatus,
-    PendingBackups, RestoreFailure, RestoreOutcome, RestoreReference, RestoreRequest,
-    RestoreWarning, RestoreWarningKind, SnapshotDirectory, SnapshotDirectoryPage, SnapshotError,
-    SnapshotId, UnsupportedSourceType, backup, backup_with_progress, continue_backup,
-    continue_backup_with_progress, list_directory, list_directory_page, pending_backups, restore,
+    PendingBackups, RestoreFailure, RestoreOutcome, RestorePlan, RestoreReference, RestoreRequest,
+    RestoreSnapshot, RestoreWarning, RestoreWarningKind, SnapshotDirectory, SnapshotDirectoryPage,
+    SnapshotError, SnapshotId, UnsupportedSourceType, backup, backup_with_progress,
+    committed_snapshots, continue_backup, continue_backup_with_progress, list_directory,
+    list_directory_page, pending_backups, plan_restore, restore,
 };
 pub use storage::Storage;

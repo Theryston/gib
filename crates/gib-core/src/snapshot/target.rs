@@ -6,17 +6,15 @@ mod metadata;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::path::{self, Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use self::fs::{Directory, Fingerprint, Temporary, fingerprint};
+use self::fs::{Anchor, Directory, EntryState, Fingerprint, Temporary, fingerprint};
 use self::metadata::Projection;
-use super::format::{Digest, EntryKind, RelativePath, Tree, native_component};
+use super::format::{Digest, EntryKind, Tree, native_component};
 use super::native::EntryMetadata;
-use super::{
-    RestoreFailure, RestoreWarning, RestoreWarningKind, SnapshotError, at, locator, pack, source,
-};
+use super::{RestoreFailure, RestoreWarning, RestoreWarningKind, SnapshotError, at, locator, pack};
 use crate::Storage;
 use crate::storage::PackCache;
 
@@ -53,109 +51,263 @@ impl Applied {
     }
 }
 
-pub(super) async fn restore(
+pub(super) fn prepare(
     storage: &Storage,
     target: &Path,
     tree: Tree,
-    locator: &mut locator::Reader<'_>,
-    selection: Option<RelativePath>,
-    overwrite: bool,
-) -> Result<Applied, SnapshotError> {
+) -> Result<RestorePlan, SnapshotError> {
     let mut outcome = Applied::default();
-    let mut plan = plan(storage, target, tree, selection, &mut outcome)?;
-    let root = match Directory::root(&plan.target, false) {
-        Ok(root) => Some(root),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(SnapshotError::io(&plan.target, error)),
-    };
-    if let Some(root) = &root {
-        inspect_existing(root, &mut plan, overwrite, &mut outcome)?;
-    }
+    let mut plan = plan(storage, target, tree, &mut outcome)?;
+    let root = at(&plan.target, plan.anchor.existing_target(&plan.target))?;
+    let mut observed = BTreeMap::new();
+    let mut collisions = Vec::new();
 
-    let root = match root {
-        Some(root) => root,
-        None => at(&plan.target, Directory::root(&plan.target, true))?,
-    };
-    let mut directories = Vec::new();
-    for (path, metadata) in plan.directories {
-        let (parent, name) = location(&path);
-        let absolute = plan.target.join(&path);
-        let result = root.open_relative(parent).and_then(|directory| {
-            directory.verify_location(&plan.target, parent)?;
-            let (directory, created) = directory.ensure_child(name)?;
-            Ok((directory.id()?, created))
-        });
-        match result {
-            Ok((id, created)) => {
-                if let Some(metadata) = metadata {
-                    directories.push((path, metadata, id, created));
+    for (path, metadata) in &mut plan.directories {
+        let state = inspect(root.as_ref(), path);
+        let absolute = plan.target.join(path);
+        match &state {
+            Ok(EntryState::Directory { id, .. }) => {
+                reject_repository_id(plan.repository, Some(*id), &absolute)?;
+                if let Some(entry) = metadata {
+                    let result = (|| {
+                        let root = root.as_ref().expect("existing target");
+                        let directory = at(&absolute, root.open_relative(path))?;
+                        let projection = Projection::new(&absolute, *entry, true)?;
+                        let actual = at(&absolute, directory.file().metadata())?;
+                        at(&absolute, projection.matches(&actual))
+                    })();
+                    match result {
+                        Ok(false) => collisions.push(path.clone()),
+                        Ok(true) => {}
+                        Err(error) => {
+                            outcome.failure(path.clone(), error);
+                            *metadata = None;
+                        }
+                    }
                 }
             }
-            Err(error) => outcome.failure(path, SnapshotError::io(absolute, error)),
+            Ok(EntryState::Missing) | Err(_) => {}
+            Ok(_) => collisions.push(path.clone()),
         }
+        observed.insert(path.clone(), state.ok());
     }
 
-    let mut packs = PackCache::new(pack::MAX_PACK_LENGTH);
-    for file in plan.files {
-        match install(storage, locator, &root, &plan.target, &file, &mut packs).await {
-            Ok((changed, time_warning)) => {
-                if changed {
-                    outcome.file_count += 1;
-                    outcome.logical_bytes += file.length;
+    let mut inspected_files = Vec::with_capacity(plan.files.len());
+    for mut file in plan.files {
+        let state = inspect(root.as_ref(), &file.path);
+        match state {
+            Ok(EntryState::File(fingerprint)) => {
+                let absolute = plan.target.join(&file.path);
+                let root = root.as_ref().expect("existing target");
+                let existing = match inspect_file(root, &file) {
+                    Ok(Some(existing)) if existing.fingerprint == fingerprint => existing,
+                    Ok(_) => return Err(SnapshotError::io(absolute, fs::changed())),
+                    Err(error) => {
+                        outcome.failure(file.path.clone(), SnapshotError::io(absolute, error));
+                        observed.insert(file.path, Some(EntryState::File(fingerprint)));
+                        continue;
+                    }
+                };
+                if !existing.same_bytes || !existing.same_metadata {
+                    collisions.push(file.path.clone());
                 }
-                outcome.warn(&file.path, file.projection.permissions_warning);
-                outcome.warn(&file.path, time_warning);
-                outcome.complete(file.path, changed);
+                file.existing = Some(existing);
             }
-            Err(error) => outcome.failure(file.path, error),
+            Ok(EntryState::Missing) | Err(_) => {}
+            Ok(_) => collisions.push(file.path.clone()),
         }
+        observed.insert(file.path.clone(), state.ok());
+        inspected_files.push(file);
     }
-
-    let link_targets: BTreeMap<_, _> = plan
-        .links
-        .iter()
-        .map(|link| (link.path.as_path(), link.target.as_path()))
-        .collect();
+    plan.files = inspected_files;
     for link in &plan.links {
-        match install_link(&root, &plan.target, link, &link_targets) {
-            Ok(changed) => outcome.complete(link.path.clone(), changed),
-            Err(error) => outcome.failure(link.path.clone(), error),
+        let state = inspect(root.as_ref(), &link.path);
+        match &state {
+            Ok(EntryState::Link(current)) if current == &link.target => {}
+            Ok(EntryState::Missing) | Err(_) => {}
+            Ok(_) => collisions.push(link.path.clone()),
         }
+        observed.insert(link.path.clone(), state.ok());
     }
-
-    for (path, metadata, id, created) in directories.into_iter().rev() {
-        let absolute = plan.target.join(&path);
-        let result = (|| {
-            let directory = at(&absolute, root.open_relative(&path))?;
-            if at(&absolute, directory.id())? != id {
-                return Err(SnapshotError::io(&absolute, fs::changed()));
-            }
-            if metadata.is_empty() {
-                return Ok(created);
-            }
-            let projected = Projection::new(&absolute, metadata, true)?;
-            let existing = at(&absolute, directory.file().metadata())?;
-            let update = !at(&absolute, projected.matches(&existing))?;
-            if update {
-                at(&absolute, directory.verify_location(&plan.target, &path))?;
-                projected.apply(&absolute, directory.file())?;
-            }
-            Ok(created || update)
-        })();
-        match result {
-            Ok(changed) => outcome.complete(path, changed),
-            Err(error) => outcome.failure(path, error),
-        }
-    }
-
-    Ok(outcome)
+    collisions.sort_unstable();
+    plan.observed = observed;
+    plan.collisions = collisions;
+    plan.outcome = outcome;
+    Ok(plan)
 }
 
-struct RestorePlan {
+pub(super) struct RestorePlan {
+    requested_target: PathBuf,
     target: PathBuf,
+    anchor: Anchor,
+    repository: Option<(u64, u64)>,
     directories: BTreeMap<PathBuf, Option<EntryMetadata>>,
     files: Vec<FilePlan>,
     links: Vec<LinkPlan>,
+    observed: BTreeMap<PathBuf, Option<EntryState>>,
+    collisions: Vec<PathBuf>,
+    outcome: Applied,
+}
+
+impl RestorePlan {
+    pub(super) fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub(super) fn collisions(&self) -> &[PathBuf] {
+        &self.collisions
+    }
+
+    pub(super) async fn apply(
+        self,
+        storage: &Storage,
+        locator: &mut locator::Reader<'_>,
+        overwrite: bool,
+    ) -> Result<Applied, SnapshotError> {
+        if !overwrite && let Some(path) = self.collisions.first() {
+            return Err(SnapshotError::io(self.target.join(path), collision()));
+        }
+        if at(
+            &self.requested_target,
+            fs::absolute_target(&self.requested_target),
+        )? != self.target
+            || at(&self.target, Anchor::observe(&self.target))? != self.anchor
+        {
+            return Err(SnapshotError::io(&self.target, fs::changed()));
+        }
+        let existing = at(&self.target, self.anchor.existing_target(&self.target))?;
+        for (path, expected) in &self.observed {
+            if inspect(existing.as_ref(), path).ok().as_ref() != expected.as_ref() {
+                return Err(SnapshotError::io(self.target.join(path), fs::changed()));
+            }
+        }
+        let root = match existing {
+            Some(root) => root,
+            None => at(&self.target, self.anchor.create_target(&self.target))?,
+        };
+        let mut outcome = self.outcome;
+        let mut directories = Vec::new();
+        let mut destination = Destination {
+            path: &self.target,
+            states: BTreeMap::from([(PathBuf::new(), at(&self.target, root.state())?)]),
+            root,
+        };
+        for (path, metadata) in self.directories {
+            let (parent, name) = location(&path);
+            let absolute = self.target.join(&path);
+            let result = destination
+                .open(parent)
+                .and_then(|directory| directory.prepare_child(name, self.observed[&path].as_ref()));
+            match result {
+                Ok((state, created)) => {
+                    destination.states.insert(path.clone(), state.clone());
+                    if let Some(metadata) = metadata {
+                        directories.push((path, metadata, created));
+                    }
+                }
+                Err(error) => outcome.failure(path, SnapshotError::io(absolute, error)),
+            }
+        }
+
+        let mut packs = PackCache::new(pack::MAX_PACK_LENGTH);
+        for file in self.files {
+            if !matches!(
+                self.observed[&file.path],
+                Some(EntryState::File(_) | EntryState::Missing)
+            ) {
+                let error = inspect(Some(&destination.root), &file.path)
+                    .err()
+                    .unwrap_or_else(collision);
+                outcome.failure(
+                    file.path.clone(),
+                    SnapshotError::io(self.target.join(&file.path), error),
+                );
+                continue;
+            }
+            match install(storage, locator, &destination, &file, &mut packs).await {
+                Ok((changed, time_warning)) => {
+                    if changed {
+                        outcome.file_count += 1;
+                        outcome.logical_bytes += file.length;
+                    }
+                    outcome.warn(&file.path, file.projection.permissions_warning);
+                    outcome.warn(&file.path, time_warning);
+                    outcome.complete(file.path, changed);
+                }
+                Err(error) => outcome.failure(file.path, error),
+            }
+        }
+
+        let link_targets: BTreeMap<_, _> = self
+            .links
+            .iter()
+            .map(|link| (link.path.as_path(), link.target.as_path()))
+            .collect();
+        for link in &self.links {
+            match install_link(
+                &destination,
+                link,
+                &link_targets,
+                self.observed[&link.path].as_ref(),
+            ) {
+                Ok(changed) => outcome.complete(link.path.clone(), changed),
+                Err(error) => outcome.failure(link.path.clone(), error),
+            }
+        }
+
+        for (path, metadata, created) in directories.into_iter().rev() {
+            let absolute = self.target.join(&path);
+            let result = (|| {
+                let directory = at(&absolute, destination.open(&path))?;
+                if metadata.is_empty() {
+                    return Ok(created);
+                }
+                let projected = Projection::new(&absolute, metadata, true)?;
+                let existing = at(&absolute, directory.file().metadata())?;
+                let update = !at(&absolute, projected.matches(&existing))?;
+                if update {
+                    at(&absolute, directory.verify_location(&self.target, &path))?;
+                    projected.apply(&absolute, directory.file())?;
+                }
+                Ok(created || update)
+            })();
+            match result {
+                Ok(changed) => outcome.complete(path, changed),
+                Err(error) => outcome.failure(path, error),
+            }
+        }
+
+        Ok(outcome)
+    }
+}
+
+struct Destination<'a> {
+    path: &'a Path,
+    root: Directory,
+    states: BTreeMap<PathBuf, EntryState>,
+}
+
+impl Destination<'_> {
+    fn open(&self, relative: &Path) -> io::Result<Directory> {
+        let directory = self.root.open_relative(relative)?;
+        if self.states.get(relative) != Some(&directory.state()?) {
+            return Err(fs::changed());
+        }
+        directory.verify_location(self.path, relative)?;
+        Ok(directory)
+    }
+}
+
+fn inspect(root: Option<&Directory>, path: &Path) -> io::Result<EntryState> {
+    let Some(root) = root else {
+        return Ok(EntryState::Missing);
+    };
+    let (parent, name) = location(path);
+    match root.open_relative(parent) {
+        Ok(directory) => directory.entry(name),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(EntryState::Missing),
+        Err(error) => Err(error),
+    }
 }
 
 struct LinkPlan {
@@ -183,38 +335,42 @@ fn plan(
     storage: &Storage,
     target: &Path,
     tree: Tree,
-    selection: Option<RelativePath>,
     outcome: &mut Applied,
 ) -> Result<RestorePlan, SnapshotError> {
-    let absolute = at(target, path::absolute(target))?;
-    match std::fs::symlink_metadata(&absolute) {
-        Ok(metadata) if !metadata.is_dir() => {
-            return Err(SnapshotError::io(&absolute, collision()));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(SnapshotError::io(&absolute, error)),
-    }
-    let target = at(&absolute, source::resolve_location(&absolute))?;
+    let requested_target = at(target, std::path::absolute(target))?;
+    let target = at(&requested_target, fs::absolute_target(&requested_target))?;
+    let anchor = at(&target, Anchor::observe(&target))?;
     let repository = storage
         .backend
         .local_root()
-        .map(|path| at(path, path.canonicalize()))
+        .map(|path| {
+            let path = at(path, path.canonicalize())?;
+            at(
+                &path,
+                Directory::root(&path).and_then(|directory| directory.id()),
+            )
+        })
         .transpose()?;
-    reject_repository_target(repository.as_deref(), &target)?;
+    if repository.is_some() {
+        for ancestor in target.ancestors() {
+            match Directory::root(ancestor) {
+                Ok(directory) => {
+                    reject_repository_id(
+                        repository,
+                        Some(at(ancestor, directory.id())?),
+                        ancestor,
+                    )?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(SnapshotError::io(ancestor, error)),
+            }
+        }
+    }
     let mut directories = BTreeMap::new();
     let mut files = Vec::new();
     let mut links = Vec::new();
     let mut paths = BTreeSet::new();
-    let mut found = selection.is_none();
     for entry in tree.entries {
-        if selection
-            .as_ref()
-            .is_some_and(|path| !entry.path.starts_with(path))
-        {
-            continue;
-        }
-        found = true;
         let path = match entry.path.to_path() {
             Ok(path) => path,
             Err(error) => {
@@ -229,7 +385,6 @@ fn plan(
             )));
         }
         let absolute = target.join(&path);
-        reject_repository_target(repository.as_deref(), &absolute)?;
         for parent in path
             .ancestors()
             .skip(1)
@@ -266,9 +421,6 @@ fn plan(
             },
         }
     }
-    if !found && let Some(selection) = selection {
-        return Err(SnapshotError::PathNotFound(selection.to_path()?));
-    }
     for path in files
         .iter()
         .map(|file| &file.path)
@@ -282,42 +434,17 @@ fn plan(
         }
     }
     Ok(RestorePlan {
+        requested_target,
         target,
+        anchor,
+        repository,
         directories,
         files,
         links,
+        observed: BTreeMap::new(),
+        collisions: Vec::new(),
+        outcome: Applied::default(),
     })
-}
-
-fn inspect_existing(
-    root: &Directory,
-    plan: &mut RestorePlan,
-    overwrite: bool,
-    outcome: &mut Applied,
-) -> Result<(), SnapshotError> {
-    let mut inspected = Vec::with_capacity(plan.files.len());
-    for mut file in plan.files.drain(..) {
-        let absolute = plan.target.join(&file.path);
-        match inspect_file(root, &file) {
-            Ok(existing) => file.existing = existing,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                outcome.failure(file.path, SnapshotError::io(absolute, error));
-                continue;
-            }
-        }
-        if !overwrite
-            && file
-                .existing
-                .as_ref()
-                .is_some_and(|state| !state.same_bytes || !state.same_metadata)
-        {
-            return Err(SnapshotError::io(absolute, collision()));
-        }
-        inspected.push(file);
-    }
-    plan.files = inspected;
-    Ok(())
 }
 
 fn inspect_file(root: &Directory, file: &FilePlan) -> io::Result<Option<ExistingFile>> {
@@ -350,8 +477,12 @@ fn inspect_file(root: &Directory, file: &FilePlan) -> io::Result<Option<Existing
     Ok(Some(result))
 }
 
-fn reject_repository_target(repository: Option<&Path>, path: &Path) -> Result<(), SnapshotError> {
-    if repository.is_some_and(|repository| path.starts_with(repository)) {
+fn reject_repository_id(
+    repository: Option<(u64, u64)>,
+    observed: Option<(u64, u64)>,
+    path: &Path,
+) -> Result<(), SnapshotError> {
+    if repository.is_some() && repository == observed {
         return Err(SnapshotError::io(
             path,
             io::Error::new(
@@ -380,17 +511,19 @@ fn location(path: &Path) -> (&Path, &OsStr) {
 async fn install(
     storage: &Storage,
     locator: &mut locator::Reader<'_>,
-    root: &Directory,
-    root_path: &Path,
+    destination: &Destination<'_>,
     file: &FilePlan,
     packs: &mut PackCache,
 ) -> Result<(bool, Option<RestoreWarningKind>), SnapshotError> {
-    let absolute = root_path.join(&file.path);
+    let absolute = destination.path.join(&file.path);
     let (parent, name) = location(&file.path);
-    let directory = at(&absolute, root.open_relative(parent))?;
+    let directory = at(&absolute, destination.open(parent))?;
     let expected = file.existing.as_ref().map(|state| state.fingerprint);
     let validate = || {
-        at(&absolute, directory.verify_location(root_path, parent))?;
+        at(
+            &absolute,
+            directory.verify_location(destination.path, parent),
+        )?;
         if at(&absolute, directory.existing_file(name))? != expected {
             return Err(SnapshotError::io(&absolute, fs::changed()));
         }
@@ -445,7 +578,10 @@ async fn install(
     }
     let warning = file.projection.apply(&absolute, temporary.file())?;
     at(&absolute, temporary.file().sync_all())?;
-    at(&absolute, directory.verify_location(root_path, parent))?;
+    at(
+        &absolute,
+        directory.verify_location(destination.path, parent),
+    )?;
     at(&absolute, temporary.install(name, expected))?;
     Ok((true, warning))
 }
@@ -475,22 +611,34 @@ fn stream_is_verified(
 }
 
 fn install_link(
-    root: &Directory,
-    root_path: &Path,
+    destination: &Destination<'_>,
     link: &LinkPlan,
     link_targets: &BTreeMap<&Path, &Path>,
+    expected: Option<&EntryState>,
 ) -> Result<bool, SnapshotError> {
-    let absolute = root_path.join(&link.path);
+    let absolute = destination.path.join(&link.path);
     let (parent, name) = location(&link.path);
-    let directory = at(&absolute, root.open_relative(parent))?;
-    let target = at(&absolute, resolve_link_target(root, link, link_targets))?;
-    let target_directory = at(&absolute, link_directory(root, &target, link.directory))?;
-    at(&absolute, directory.verify_location(root_path, parent))?;
-    match directory.link_target(name) {
-        Ok(Some(current)) if current == link.target => return Ok(false),
-        Ok(_) => return Err(SnapshotError::io(&absolute, collision())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(SnapshotError::io(&absolute, error)),
+    let directory = at(&absolute, destination.open(parent))?;
+    let target = at(
+        &absolute,
+        resolve_link_target(&destination.root, link, link_targets),
+    )?;
+    let target_directory = at(
+        &absolute,
+        link_directory(&destination.root, &target, link.directory),
+    )?;
+    at(
+        &absolute,
+        directory.verify_location(destination.path, parent),
+    )?;
+    let current = at(&absolute, directory.entry(name))?;
+    if Some(&current) != expected {
+        return Err(SnapshotError::io(&absolute, fs::changed()));
+    }
+    match current {
+        EntryState::Link(current) if current == link.target => return Ok(false),
+        EntryState::Missing => {}
+        _ => return Err(SnapshotError::io(&absolute, collision())),
     }
     at(
         &absolute,
@@ -559,15 +707,19 @@ fn resolve_link_target(
                     .and_then(|parent| parent.link_target(&name));
                 let target = match actual {
                     Ok(target) => target,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        link_targets
-                            .get(resolved.join(&name).as_path())
-                            .map(|target| target.to_path_buf())
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let component = resolved.join(&name);
+                        if let Some(target) = link_targets.get(component.as_path()) {
+                            Some((*target).to_owned())
+                        } else {
+                            // An absent name can be a not-yet-installed alias on a filesystem
+                            // that treats multiple spellings as the same name. Its depth would
+                            // change the meaning of a later `..`.
+                            if pending.iter().any(|part| matches!(part, LinkPart::Parent)) {
+                                return Err(escaping_link());
+                            }
+                            None
+                        }
                     }
                     Err(error) => return Err(error),
                 };

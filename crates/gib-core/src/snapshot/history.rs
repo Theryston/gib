@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use super::format::{ChangedEntry, EntryKind, RelativePath, TreeChange};
+use super::format::{ChangedEntry, EntryKind, Manifest, RelativePath, TreeChange};
 use super::{SnapshotError, SnapshotId, check_storage, publication, tree};
 use crate::{Repository, RepositoryId, Storage};
 
@@ -120,6 +120,19 @@ async fn directory_page(
     after: Option<&Path>,
     limit: usize,
 ) -> Result<SnapshotDirectoryPage, SnapshotError> {
+    check_storage(&storage)?;
+    let repository = Repository::open(storage.clone()).await?;
+    let manifest = publication::find_snapshot(&storage, repository.id(), reference).await?;
+    snapshot_directory_page(&storage, &manifest, directory, after, limit).await
+}
+
+pub(super) async fn snapshot_directory_page(
+    storage: &Storage,
+    snapshot: &Manifest,
+    directory: &Path,
+    after: Option<&Path>,
+    limit: usize,
+) -> Result<SnapshotDirectoryPage, SnapshotError> {
     let selected = directory_path(directory)?;
     let after = after
         .map(|path| {
@@ -130,12 +143,9 @@ async fn directory_page(
             Ok(name)
         })
         .transpose()?;
-    check_storage(&storage)?;
-    let repository = Repository::open(storage.clone()).await?;
-    let manifest = publication::find_snapshot(&storage, repository.id(), reference).await?;
     let mut entries = tree::directory_entries(
-        &storage,
-        manifest.tree,
+        storage,
+        snapshot.tree,
         &selected,
         after.as_ref(),
         limit.saturating_add(1),
@@ -156,7 +166,7 @@ async fn directory_page(
         None
     };
     Ok(SnapshotDirectoryPage {
-        snapshot_id: manifest.id,
+        snapshot_id: snapshot.id,
         entries,
         next,
     })
