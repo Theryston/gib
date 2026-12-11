@@ -519,6 +519,67 @@ fn a_stale_s3_publication_preserves_the_previous_snapshot_and_the_winner() {
     assert!(!home.path().join("continued/winner-only").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_interrupted_cli_restore_finishes_the_current_file_and_preserves_the_next_one() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    let source = home.path().join("source");
+    let target = home.path().join("target");
+    fs::create_dir_all(source.join("directory")).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("a"), b"saved first").unwrap();
+    fs::write(source.join("b"), b"saved second").unwrap();
+    fs::write(target.join("a"), b"original first").unwrap();
+    fs::write(target.join("b"), b"original second").unwrap();
+    let saved = success(s3_backup(home.path()).output().unwrap());
+
+    let (entered, release) = server.hold_next_pack_read();
+    let child = s3_restore(home.path(), "latest", "target")
+        .args(["--overwrite", "--progress"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    kill_process(
+        Pid::from_raw(child.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+    release.send(()).unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["type"], "error");
+    assert_eq!(diagnostic["data"]["code"], "restore_canceled");
+    assert_eq!(diagnostic["data"]["snapshot_id"], saved["snapshot_id"]);
+    assert_eq!(diagnostic["data"]["restored_paths"], json!(["a"]));
+    assert_eq!(
+        diagnostic["data"]["created_directories"],
+        json!(["directory"])
+    );
+    assert_eq!(diagnostic["data"]["failures"], json!([]));
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let files: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "progress" && event["data"]["phase"] == "file")
+        .map(|event| &event["data"]["path"])
+        .collect();
+    assert_eq!(files, [&json!("a")]);
+    assert!(target.join("directory").is_dir());
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"saved first");
+    assert_eq!(fs::read(target.join("b")).unwrap(), b"original second");
+}
+
 #[test]
 fn declines_to_install_s3_pack_data_without_a_verified_range_and_checksum() {
     let server = S3Fixture::start();

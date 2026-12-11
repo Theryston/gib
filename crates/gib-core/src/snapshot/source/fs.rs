@@ -6,11 +6,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::snapshot::UnsupportedSourceType;
 use crate::snapshot::native::{EntryMetadata, Permissions, Timestamp};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::{file_info, path_info};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(in crate::snapshot) struct Identity {
     volume: u64,
     file: u64,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_high: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -26,12 +33,18 @@ pub(in crate::snapshot) struct Fingerprint {
 impl Fingerprint {
     pub(in crate::snapshot) fn is_trustworthy(&self) -> bool {
         // A coarse change time cannot rule out two writes inside one timestamp tick.
-        self.identity.is_some_and(|identity| identity.file != 0)
-            && self.modified.is_some()
+        self.identity.is_some_and(|identity| {
+            #[cfg(windows)]
+            if identity.file_high.is_some() {
+                return true;
+            }
+            identity.file != 0
+        }) && self.modified.is_some()
             && self.changed.is_some_and(|changed| changed.nanos != 0)
     }
 
     pub(super) fn file_metadata(&self, _name: &OsStr) -> EntryMetadata {
+        #[cfg(not(windows))]
         let permissions = self.mode.map(Permissions::Unix);
         #[cfg(windows)]
         let permissions = Some(Permissions::Windows {
@@ -77,18 +90,21 @@ impl Info {
 pub(super) struct Directory {
     #[cfg(unix)]
     handle: std::fs::File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     path: PathBuf,
+    #[cfg(windows)]
+    handle: crate::windows_directory::PinnedDirectory,
 }
 
 impl Directory {
+    #[cfg(not(windows))]
     pub(super) fn root(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
             // The canonical pathname can still race before we get a handle.
             // Open each component without following a newly substituted link.
             Self {
-                handle: std::fs::File::open("/")?,
+                handle: open_directory(rustix::fs::CWD, "/")?,
             }
             .open_relative(path.strip_prefix("/").map_err(io::Error::other)?)
         }
@@ -116,6 +132,26 @@ impl Directory {
 }
 
 #[cfg(unix)]
+fn open_directory(
+    parent: impl std::os::fd::AsFd,
+    name: impl rustix::path::Arg,
+) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    Ok(openat(
+        parent,
+        name,
+        access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(unix)]
 impl Directory {
     fn clone_handle(&self) -> io::Result<Self> {
         Ok(Self {
@@ -124,15 +160,8 @@ impl Directory {
     }
 
     fn open_child(&self, name: &OsStr) -> io::Result<Self> {
-        use rustix::fs::{Mode, OFlags, openat};
-        let handle = openat(
-            &self.handle,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
         Ok(Self {
-            handle: handle.into(),
+            handle: open_directory(&self.handle, name)?,
         })
     }
 
@@ -150,16 +179,28 @@ impl Directory {
     }
 
     pub(super) fn names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + use<>> {
+        use rustix::fs::Dir;
         use std::os::unix::ffi::OsStringExt;
-        Ok(
-            rustix::fs::Dir::read_from(&self.handle)?.filter_map(|result| match result {
-                Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
-                Ok(entry) => Some(Ok(OsString::from_vec(
-                    entry.file_name().to_bytes().to_vec(),
-                ))),
-                Err(error) => Some(Err(error.into())),
-            }),
-        )
+        #[cfg(target_os = "linux")]
+        let entries = {
+            use rustix::fs::{Mode, OFlags, openat};
+            // A directory in the scan needs read access only when enumerated.
+            Dir::new(openat(
+                &self.handle,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let entries = Dir::read_from(&self.handle)?;
+        Ok(entries.filter_map(|result| match result {
+            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
+            Ok(entry) => Some(Ok(OsString::from_vec(
+                entry.file_name().to_bytes().to_vec(),
+            ))),
+            Err(error) => Some(Err(error.into())),
+        }))
     }
 
     pub(super) fn open_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
@@ -185,7 +226,7 @@ pub(super) fn path_info(path: &Path) -> io::Result<Info> {
     Ok(unix_info(rustix::fs::stat(path)?))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(super) fn path_info(path: &Path) -> io::Result<Info> {
     Ok(platform_info(std::fs::metadata(path)?))
 }
@@ -232,7 +273,7 @@ fn unix_info(stat: rustix::fs::Stat) -> Info {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Directory {
     fn clone_handle(&self) -> io::Result<Self> {
         Self::root(&self.path)
@@ -260,12 +301,6 @@ impl Directory {
     pub(super) fn open_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // FILE_FLAG_OPEN_REPARSE_POINT prevents following the final name.
-            options.custom_flags(0x00200000);
-        }
         self.clone_handle()?;
         let file = options.open(self.path.join(name))?;
         self.clone_handle()?;
@@ -278,7 +313,7 @@ impl Directory {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(super) fn file_info(file: &std::fs::File) -> io::Result<Info> {
     Ok(platform_info(file.metadata()?))
 }

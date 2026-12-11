@@ -1,5 +1,6 @@
 mod cache;
 mod fs;
+mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) use self::fs::Fingerprint;
 use self::fs::{Directory, Info, Kind};
+use self::queue::{DirectoryJob, DirectoryQueue};
 use super::format::{EntryKind, RelativePath, Tree, TreeEntry};
 use super::native::{EntryMetadata, NativeString, Permissions};
 use super::pack::{PackBuilder, StagedFile};
@@ -39,6 +41,17 @@ pub(super) struct SourceRoot {
 pub(super) struct RootIdentity {
     filesystem: Option<fs::Identity>,
     created: Option<super::native::Timestamp>,
+}
+
+impl RootIdentity {
+    pub(super) fn matches(&self, current: &Self) -> bool {
+        #[cfg(windows)]
+        if self.filesystem.is_none() {
+            // Pending work written without native Windows identities used creation time.
+            return self.created.is_some() && self.created == current.created;
+        }
+        self == current
+    }
 }
 
 impl SourceRoot {
@@ -208,7 +221,7 @@ pub(super) fn capture(
                     .collect(),
             })
         });
-    let pack = PackBuilder::new(options.limits, options.encryption)?;
+    let pack = PackBuilder::new(options.limits, options.encryption.clone())?;
     let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
     let policy = ScanPolicy {
         scratch_path,
@@ -233,25 +246,33 @@ pub(super) fn capture(
         cache,
         checkpoint_fingerprints: BTreeMap::new(),
     };
-    let mut entries = Vec::new();
+    let mut queue = DirectoryQueue::new(options.encryption);
     walk_directory(
         root,
         Path::new(""),
-        root_info,
+        root_info.fingerprint.identity,
         &policy,
         &mut captured,
-        &mut entries,
+        &mut queue,
     )?;
-    let mut next = 0;
-    while let Some(entry) = entries.get(next) {
-        next += 1;
-        if let Some(info) = entry.directory {
-            let path = entry.tree.path.to_path()?;
-            walk_directory(root, &path, info, &policy, &mut captured, &mut entries)?;
-        }
+    while let Some(job) = at(root.path(), queue.pop())? {
+        let entry = captured
+            .tree
+            .entries
+            .get(job.index)
+            .filter(|entry| matches!(entry.kind, EntryKind::Directory))
+            .ok_or_else(|| SnapshotError::Integrity("Invalid queued directory".to_owned()))?;
+        let path = entry.path.to_path()?;
+        walk_directory(
+            root,
+            &path,
+            job.identity,
+            &policy,
+            &mut captured,
+            &mut queue,
+        )?;
     }
     root.bound_info()?;
-    captured.tree.entries = entries.into_iter().map(|entry| entry.tree).collect();
     captured
         .tree
         .entries
@@ -331,23 +352,18 @@ impl ScanPolicy<'_> {
     }
 }
 
-struct ScannedEntry {
-    tree: TreeEntry,
-    directory: Option<Info>,
-}
-
 fn walk_directory(
     root: &SourceRoot,
     parent: &Path,
-    expected: Info,
+    expected: Option<fs::Identity>,
     policy: &ScanPolicy<'_>,
     captured: &mut Captured,
-    entries: &mut Vec<ScannedEntry>,
+    queue: &mut DirectoryQueue,
 ) -> Result<(), SnapshotError> {
     let path = root.path.join(parent);
     let directory = at(&path, root.directory.open_relative(parent))?;
     let before = at(&path, directory.info())?;
-    if !expected.is_same_directory(before) {
+    if before.kind != Kind::Directory || before.fingerprint.identity != expected {
         return Err(unstable(&path));
     }
     for name in at(&path, directory.names())? {
@@ -358,7 +374,7 @@ fn walk_directory(
         }
         let relative = parent.join(&name);
         let absolute = path.join(&name);
-        if absolute == policy.scratch_path {
+        if absolute == policy.scratch_path || queue.scratch_path() == Some(&absolute) {
             continue;
         }
         let path_in_tree = RelativePath::from_path(&relative)?;
@@ -370,13 +386,19 @@ fn walk_directory(
             policy,
             captured,
         )? {
-            entries.push(ScannedEntry {
-                tree: TreeEntry {
-                    path: path_in_tree,
-                    kind,
-                    metadata,
-                },
-                directory: (info.kind == Kind::Directory).then_some(info),
+            if info.kind == Kind::Directory {
+                at(
+                    &absolute,
+                    queue.push(DirectoryJob {
+                        index: captured.tree.entries.len(),
+                        identity: info.fingerprint.identity,
+                    }),
+                )?;
+            }
+            captured.tree.entries.push(TreeEntry {
+                path: path_in_tree,
+                kind,
+                metadata,
             });
         }
     }

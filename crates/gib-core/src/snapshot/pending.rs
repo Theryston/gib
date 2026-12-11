@@ -331,7 +331,8 @@ impl Checkpoint {
     }
 
     pub(super) fn verify_source(&self, source: &SourceRoot) -> Result<(), SnapshotError> {
-        if self.source != native_path(source.path()) || self.identity != source.identity()? {
+        if self.source != native_path(source.path()) || !self.identity.matches(&source.identity()?)
+        {
             return Err(SnapshotError::BackupSourceChanged(source.path().to_owned()));
         }
         Ok(())

@@ -27,7 +27,8 @@ pub struct Bucket {
     pub pack_fault: PackFault,
     pub ignore_probe_ranges: bool,
     pub pack_ranges: Vec<(usize, usize, usize)>,
-    held_generation: Option<HeldGeneration>,
+    held_generation: Option<HeldRequest>,
+    held_pack_read: Option<HeldRequest>,
     pub generation_fault: GenerationFault,
     pub deny_pending_removal: bool,
     late_generation: Option<(String, Vec<u8>)>,
@@ -119,7 +120,20 @@ impl S3Fixture {
             .lock()
             .unwrap()
             .held_generation
-            .replace(HeldGeneration { entered, held });
+            .replace(HeldRequest { entered, held });
+        assert!(previous.is_none());
+        (observed, resume)
+    }
+    #[allow(dead_code)]
+    pub fn hold_next_pack_read(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let previous = self
+            .bucket
+            .lock()
+            .unwrap()
+            .held_pack_read
+            .replace(HeldRequest { entered, held });
         assert!(previous.is_none());
         (observed, resume)
     }
@@ -151,7 +165,7 @@ impl Drop for S3Fixture {
     }
 }
 
-struct HeldGeneration {
+struct HeldRequest {
     entered: mpsc::Sender<()>,
     held: mpsc::Receiver<()>,
 }
@@ -378,6 +392,11 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                     PackFault::Missing => return self::reply("404 Not Found", Vec::new()),
                 }
                 bucket.pack_ranges.push((start, end, total));
+                if let Some(held) = bucket.held_pack_read.take() {
+                    drop(bucket);
+                    let _ = held.entered.send(());
+                    let _ = held.held.recv_timeout(Duration::from_secs(10));
+                }
             }
             reply
         }

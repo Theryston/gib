@@ -1,6 +1,9 @@
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use super::format::{Manifest, RelativePath};
 use super::{
@@ -104,6 +107,29 @@ impl RestoreSnapshot {
     }
 }
 
+/// The next restore action before a destination write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RestorePhase {
+    Preparing,
+    Directory,
+    File,
+    SymbolicLink,
+    DirectoryMetadata,
+}
+
+/// The upcoming action and totals for already installed regular files.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct RestoreProgress<'a> {
+    pub phase: RestorePhase,
+    /// The selected path relative to the target, when processing an entry.
+    pub path: Option<&'a Path>,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+}
+
 /// A reviewed restore anchored to a committed snapshot and destination observations.
 pub struct RestorePlan {
     snapshot: RestoreSnapshot,
@@ -145,6 +171,19 @@ impl RestorePlan {
     /// Each verified file is installed atomically. Restore does not force the destination
     /// filesystem to persist the installed entries before returning.
     pub async fn execute(self) -> Result<RestoreOutcome, SnapshotError> {
+        self.execute_with_progress(|_| ControlFlow::Continue(()))
+            .await
+    }
+
+    /// Applies the plan with an opportunity to stop before each destination action.
+    ///
+    /// Returning `ControlFlow::Break(())` stops before that action and returns
+    /// a canceled outcome with work already applied. A verified file installation
+    /// finishes atomically before the next callback runs.
+    pub async fn execute_with_progress(
+        self,
+        mut report: impl FnMut(RestoreProgress<'_>) -> ControlFlow<()>,
+    ) -> Result<RestoreOutcome, SnapshotError> {
         let Self {
             snapshot,
             destination,
@@ -164,7 +203,7 @@ impl RestorePlan {
         let mut locator =
             locator::Reader::open(&snapshot.storage, Some(snapshot.manifest.locator)).await?;
         let applied = destination
-            .apply(&snapshot.storage, &mut locator, overwrite)
+            .apply(&snapshot.storage, &mut locator, overwrite, &mut report)
             .await?;
         Ok(RestoreOutcome {
             repository_id: snapshot.repository_id,
@@ -174,7 +213,9 @@ impl RestorePlan {
             file_count: applied.file_count,
             logical_bytes: applied.logical_bytes,
             elapsed: planning_time + start.elapsed(),
+            canceled: applied.canceled,
             restored_paths: applied.restored_paths,
+            created_directories: applied.created_directories,
             unchanged_paths: applied.unchanged_paths,
             failures: applied.failures,
             warnings: applied.warnings,

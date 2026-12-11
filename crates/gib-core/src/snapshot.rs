@@ -22,7 +22,10 @@ pub use pending::{
     PendingBackups, continue_backup, continue_backup_with_progress, pending_backups,
     pending_backups_with_access,
 };
-pub use restore::{RestorePlan, RestoreSnapshot, committed_snapshots, plan_restore, restore};
+pub use restore::{
+    RestorePhase, RestorePlan, RestoreProgress, RestoreSnapshot, committed_snapshots, plan_restore,
+    restore,
+};
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
 use std::collections::BTreeSet;
@@ -352,8 +355,13 @@ pub struct RestoreOutcome {
     pub file_count: u64,
     pub logical_bytes: u64,
     pub elapsed: Duration,
-    /// Snapshot-relative paths installed or updated.
+    /// Whether execution stopped before applying all selected entries.
+    pub canceled: bool,
+    /// Snapshot-relative paths installed or updated with applicable metadata.
     pub restored_paths: Vec<PathBuf>,
+    /// Directories created below the target, including parents of selected paths.
+    /// On cancellation, a created directory may still await its saved metadata.
+    pub created_directories: Vec<PathBuf>,
     /// Snapshot-relative paths that already matched their applicable metadata and content.
     pub unchanged_paths: Vec<PathBuf>,
     pub failures: Vec<RestoreFailure>,
@@ -786,7 +794,7 @@ fn checked_local_storage(storage: &Storage) -> Result<Storage, SnapshotError> {
         return Ok(storage.clone());
     };
     let resolved = at(path, source::resolve_location(path))?;
-    Ok(storage.with_resolved_local_root(&resolved))
+    at(&resolved, storage.with_resolved_local_root(&resolved))
 }
 
 async fn verify_publication(storage: &Storage) -> Result<(), SnapshotError> {
