@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::format::{self, ChangeRecord, Digest, Manifest};
@@ -16,6 +18,8 @@ pub(super) struct Generation {
     snapshot_id: SnapshotId,
     snapshot: Digest,
     live_head: Option<SnapshotId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) removed_snapshots: BTreeSet<SnapshotId>,
 }
 
 pub(super) struct Published {
@@ -95,7 +99,10 @@ pub(super) async fn publish(
         repository_id,
         snapshot_id: id,
         snapshot,
-        live_head: previous.and_then(|previous| previous.live_head),
+        live_head: previous.as_ref().and_then(|previous| previous.live_head),
+        removed_snapshots: previous
+            .map(|previous| previous.removed_snapshots)
+            .unwrap_or_default(),
     };
 
     let bytes = format::encode(&generation)?;
@@ -163,19 +170,28 @@ pub(super) async fn find_snapshot(
     reference: &str,
 ) -> Result<Manifest, SnapshotError> {
     let not_found = || SnapshotError::SnapshotNotFound(reference.to_owned());
-    let generation = current_generation(storage, repository_id)
+    let head = current_generation(storage, repository_id)
         .await?
         .ok_or_else(not_found)?;
-    if reference == "latest" {
-        return load_snapshot(storage, &generation).await;
+    let id = if reference == "latest" {
+        None
+    } else {
+        let id = reference.parse::<SnapshotId>().map_err(|_| not_found())?;
+        if head.removed_snapshots.contains(&id) {
+            return Err(not_found());
+        }
+        Some(id)
+    };
+    let matches = |generation: &Generation| {
+        id.is_none_or(|id| generation.snapshot_id == id)
+            && !head.removed_snapshots.contains(&generation.snapshot_id)
+    };
+    if matches(&head) {
+        return load_snapshot(storage, &head).await;
     }
-    let id = reference.parse::<SnapshotId>().map_err(|_| not_found())?;
-    if generation.snapshot_id == id {
-        return load_snapshot(storage, &generation).await;
-    }
-    for sequence in (1..generation.sequence).rev() {
+    for sequence in (1..head.sequence).rev() {
         let generation = load_generation(storage, repository_id, sequence).await?;
-        if generation.snapshot_id == id {
+        if matches(&generation) {
             return load_snapshot(storage, &generation).await;
         }
     }
