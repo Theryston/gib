@@ -4,13 +4,25 @@ Gib preserves file history so people can recover files and synchronize changes a
 
 ## Language
 
+**Storage**
+
+A named backup destination that can hold multiple **Repositories**.
+
+**Repository key**
+
+The name that selects a **Repository** within a **Storage**.
+
 **Repository**
 
-The collection of retained **Snapshots** and the data needed to restore them.
+The collection of retained **Snapshots** and the data needed to restore them. It has a persistent identity and is selected through a **Storage** and a **Repository key**.
+
+**Backup source**
+
+The filesystem tree rooted at the directory whose files Gib reads for a **Snapshot**.
 
 **Snapshot**
 
-A complete, restorable view of a backup source at a recorded point in its history. Multiple **Snapshots** in a **Repository** can share unchanged data.
+A complete, restorable view of a **Backup source** at a recorded point in its history. Multiple **Snapshots** in a **Repository** can share unchanged data.
 
 **Historical catalog**
 
