@@ -19,7 +19,7 @@ const SCRATCH: &str = "Backup scratch file";
 
 pub(super) struct PackBuilder {
     limits: Limits,
-    scratch: Option<File>,
+    scratch: tempfile::NamedTempFile,
     length: u64,
     ranges: BTreeMap<Digest, RawRange>,
     peak_reserved_bytes: usize,
@@ -42,19 +42,25 @@ pub(super) struct StagedFile {
 #[derive(Default)]
 pub(super) struct TransferStats {
     pub uploaded_bytes: u64,
+    pub data_pack_bytes_uploaded: u64,
     pub peak_reserved_bytes: usize,
     pub peak_processing_workers: usize,
 }
 
 impl PackBuilder {
-    pub(super) fn new(limits: Limits) -> Self {
-        Self {
+    pub(super) fn new(limits: Limits) -> Result<Self, SnapshotError> {
+        let scratch = at(Path::new(SCRATCH), tempfile::NamedTempFile::new())?;
+        Ok(Self {
             limits,
-            scratch: None,
+            scratch,
             length: 0,
             ranges: BTreeMap::new(),
             peak_reserved_bytes: 0,
-        }
+        })
+    }
+
+    pub(super) fn scratch_path(&self) -> &Path {
+        self.scratch.path()
     }
 
     pub(super) fn stage_file(
@@ -77,9 +83,8 @@ impl PackBuilder {
         source: impl Read,
         limit: u64,
     ) -> Result<StagedFile, SnapshotError> {
-        // The scratch file is anonymous even when the source includes the
-        // system temporary directory. Only one scan buffer and one chunk
-        // coexist while reading a file.
+        // Only one scan buffer and one chunk coexist while reading a file.
+        // The scanner excludes our exact scratch path.
         let mut reader = BufReader::with_capacity(TRANSFER_BUFFER, source.take(limit));
         let mut chunk = Vec::with_capacity(self.limits.max_chunk);
         self.peak_reserved_bytes = self
@@ -136,11 +141,7 @@ impl PackBuilder {
         if self.ranges.contains_key(&digest) || ranges.contains_key(&digest) {
             return Ok(());
         }
-        if self.scratch.is_none() {
-            self.scratch = Some(at(Path::new(SCRATCH), tempfile::tempfile())?);
-        }
-        let scratch = self.scratch.as_mut().expect("scratch file is available");
-        at(Path::new(SCRATCH), scratch.write_all(bytes))?;
+        at(Path::new(SCRATCH), self.scratch.write_all(bytes))?;
         ranges.insert(
             digest,
             RawRange {
@@ -162,10 +163,11 @@ impl PackBuilder {
     }
 
     fn rewind(&mut self, start: u64) -> Result<(), SnapshotError> {
-        if let Some(scratch) = &mut self.scratch {
-            at(Path::new(SCRATCH), scratch.set_len(start))?;
-            at(Path::new(SCRATCH), scratch.seek(SeekFrom::Start(start)))?;
-        }
+        at(Path::new(SCRATCH), self.scratch.as_file().set_len(start))?;
+        at(
+            Path::new(SCRATCH),
+            self.scratch.seek(SeekFrom::Start(start)),
+        )?;
         self.length = start;
         Ok(())
     }
@@ -180,9 +182,10 @@ impl PackBuilder {
             peak_reserved_bytes: self.peak_reserved_bytes,
             ..TransferStats::default()
         };
-        let Some(scratch) = self.scratch else {
+        if self.ranges.is_empty() {
             return Ok((Locator::new(), stats));
-        };
+        }
+        let scratch = self.scratch.into_file();
         let mut output = Assembler {
             storage,
             scratch: Arc::new(Mutex::new(scratch)),
@@ -305,7 +308,8 @@ impl<F: FnMut(u64)> Assembler<'_, F> {
         match outcome {
             CreateOutcome::Created => {
                 self.stats.uploaded_bytes += pack.length;
-                (self.report_upload)(self.stats.uploaded_bytes);
+                self.stats.data_pack_bytes_uploaded += pack.length;
+                (self.report_upload)(self.stats.data_pack_bytes_uploaded);
             }
             CreateOutcome::AlreadyExists => {
                 format::verify_file(self.storage, &key, digest, pack.length).await?;

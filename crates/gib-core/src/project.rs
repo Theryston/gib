@@ -223,7 +223,11 @@ fn positive_integer(item: &Item) -> Option<u64> {
 
 fn byte_size(item: &Item) -> Option<usize> {
     if let Some(text) = item.as_str() {
-        return text.parse::<BackupSize>().ok().map(BackupSize::bytes);
+        return text
+            .bytes()
+            .any(|byte| byte.is_ascii_alphabetic())
+            .then(|| text.parse::<BackupSize>().ok().map(BackupSize::bytes))
+            .flatten();
     }
     positive_integer(item).and_then(|number| usize::try_from(number).ok())
 }

@@ -211,7 +211,10 @@ pub struct BackupOutcome {
     pub snapshot_id: SnapshotId,
     pub file_count: u64,
     pub logical_bytes: u64,
+    /// Bytes in newly written snapshot objects, including data packs.
     pub uploaded_bytes: u64,
+    /// Bytes in newly written data packs, including pack framing.
+    pub data_pack_bytes_uploaded: u64,
     /// Peak bytes reserved for source, transform or transfer buffers.
     pub peak_reserved_bytes: usize,
     /// Peak number of concurrent work reservations for transformations.
@@ -524,6 +527,7 @@ pub async fn backup_with_progress(
         file_count: outcome.file_count,
         logical_bytes: outcome.logical_bytes,
         uploaded_bytes: outcome.transfer.uploaded_bytes,
+        data_pack_bytes_uploaded: outcome.transfer.data_pack_bytes_uploaded,
         peak_reserved_bytes: outcome.transfer.peak_reserved_bytes,
         peak_processing_workers: outcome.transfer.peak_processing_workers,
         source_bytes_read: outcome.source_bytes_read,

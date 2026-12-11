@@ -1049,3 +1049,32 @@ fn restore_skips_escaping_link_chains_and_installs_independent_entries() {
     );
     assert_eq!(fs::read(target.join("report")).unwrap(), b"safe file");
 }
+
+#[test]
+fn excludes_its_exact_temporary_file_when_the_source_contains_temp_storage() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    let temp = source.join("scratch");
+    fs::create_dir_all(&temp).unwrap();
+    fs::write(temp.join(".tmp-user-file"), b"a file belonging to the user").unwrap();
+
+    let outcome = success(
+        fixture
+            .command()
+            .env("TMPDIR", &temp)
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .args(["backup", "-s", "local", "-k", "work", "-r", "source"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(outcome["file_count"], 1);
+
+    let target = fixture.root().join("restored");
+    success(fixture.restore("latest", &target).output().unwrap());
+    assert_eq!(
+        fs::read(target.join("scratch/.tmp-user-file")).unwrap(),
+        b"a file belonging to the user"
+    );
+    assert_eq!(fs::read_dir(target.join("scratch")).unwrap().count(), 1);
+}

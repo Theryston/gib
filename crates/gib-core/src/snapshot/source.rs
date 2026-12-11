@@ -121,7 +121,10 @@ pub(super) fn capture(
     } else {
         None
     };
+    let pack = PackBuilder::new(options.limits)?;
+    let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
     let policy = ScanPolicy {
+        scratch_path,
         exclusions: options.exclusions,
         storage_roots,
         cache_directory,
@@ -131,7 +134,7 @@ pub(super) fn capture(
         tree: Tree {
             entries: Vec::new(),
         },
-        pack: PackBuilder::new(options.limits),
+        pack,
         file_count: 0,
         logical_bytes: 0,
         source_bytes_read: 0,
@@ -170,6 +173,7 @@ struct Reuse {
 }
 
 struct ScanPolicy<'a> {
+    scratch_path: PathBuf,
     exclusions: &'a BTreeSet<BackupExclusion>,
     storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
     cache_directory: Option<PathBuf>,
@@ -240,6 +244,9 @@ fn walk_directory(
         }
         let relative = parent.join(&name);
         let absolute = path.join(&name);
+        if absolute == policy.scratch_path {
+            continue;
+        }
         let path_in_tree = RelativePath::from_path(&relative)?;
         if let Some((kind, metadata, info)) = capture_entry(
             &directory,
