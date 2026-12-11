@@ -157,9 +157,7 @@ impl BackupRequest {
             tuning: BackupTuning::default(),
             reuse_cache: true,
             cancellation: BackupCancellation::default(),
-            cache_directory: std::env::home_dir()
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".gib/source-cache")),
+            cache_directory: None,
         }
     }
 
@@ -183,7 +181,7 @@ impl BackupRequest {
         self
     }
 
-    /// Reads all eligible source payloads, while retaining repository deduplication.
+    /// Bypasses the source cache while retaining repository deduplication.
     pub fn without_cache(mut self) -> Self {
         self.reuse_cache = false;
         self
@@ -627,7 +625,7 @@ pub async fn backup_with_progress(
     if let Some(author) = &request.author {
         validate_author(author).map_err(SnapshotError::InvalidAuthor)?;
     }
-    let storage = request.storage.clone();
+    let storage = checked_local_storage(&request.storage)?;
     check_storage(&storage)?;
     let source = source::resolve_root(&storage, &request.source)?;
     let mut random = [0; 16];
@@ -636,6 +634,16 @@ pub async fn backup_with_progress(
     let id = BackupOperationId(uuid::Builder::from_random_bytes(random).into_uuid());
     let progress = preparing(id, start, report);
     request.cancellation.check(None)?;
+    // The user-supplied progress callback runs after initial source validation.
+    // Check that the resolved physical Local path still names the same location.
+    if let Some(path) = storage.backend.local_root()
+        && at(path, source::resolve_location(path))? != path
+    {
+        return Err(SnapshotError::io(
+            path,
+            io::Error::other("Local repository path changed"),
+        ));
+    }
     verify_publication(&storage).await?;
     request.cancellation.check(None)?;
     let repository = Repository::init_with_access(storage, &request.access).await?;
@@ -673,9 +681,9 @@ async fn resume(
     report: impl FnMut(BackupProgress),
 ) -> Result<BackupOutcome, SnapshotError> {
     let start = Instant::now();
-    let storage = &request.storage;
-    check_storage(storage)?;
-    let repository = Repository::open_with_access(storage.clone(), &request.access).await?;
+    let storage = checked_local_storage(&request.storage)?;
+    check_storage(&storage)?;
+    let repository = Repository::open_with_access(storage, &request.access).await?;
     let storage = &repository.storage;
     let id = pending::resolve(storage, &request.reference).await?;
     let repository_id = repository.id();
@@ -698,14 +706,20 @@ async fn resume(
         }
         Err(error) => return Err(error),
     };
+    // Reject invalid invocation settings while the repository is still read-only.
+    resume_limits(&checkpoint, &request, repository.is_encrypted())?;
     verify_publication(storage).await?;
     let ownership = pending::lock(storage, id).await?;
     let result = async {
-        let journal = match inspect().await? {
-            publication::Recovery::Committed(outcome) => {
-                let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
-                return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
-            }
+        let recovery = inspect().await?;
+        if let publication::Recovery::Committed(outcome) = recovery {
+            let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
+            return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
+        }
+        let checkpoint = pending::Checkpoint::load(storage, repository_id, id).await?;
+        let limits = resume_limits(&checkpoint, &request, repository.is_encrypted())?;
+        let journal = match recovery {
+            publication::Recovery::Committed(_) => unreachable!("handled above"),
             publication::Recovery::Awaiting(proposal) => {
                 progress.phase(BackupPhase::Publishing);
                 request
@@ -722,25 +736,6 @@ async fn resume(
         let path = checkpoint.source_path()?;
         let source = source::resolve_root(storage, request.source.as_deref().unwrap_or(&path))?;
         checkpoint.verify_source(&source)?;
-        pending::require_match(
-            request.author.as_ref(),
-            checkpoint.author.as_ref(),
-            "author",
-        )?;
-        pending::require_match(
-            request.message.as_ref(),
-            checkpoint.message.as_ref(),
-            "--message",
-        )?;
-        if let Some(exclusions) = &request.exclusions
-            && !exclusions.is_subset(&checkpoint.exclusions()?)
-        {
-            return Err(SnapshotError::ConflictingBackupOption("--ignore"));
-        }
-        let limits = checkpoint
-            .resume_tuning(request.tuning)?
-            .limits(repository.is_encrypted())
-            .map_err(SnapshotError::InvalidTuning)?;
         run_backup(
             storage,
             repository.id(),
@@ -758,6 +753,40 @@ async fn resume(
     }
     .await;
     pending::unlock(storage, id, ownership, result).await
+}
+
+fn resume_limits(
+    checkpoint: &pending::Checkpoint,
+    request: &ContinueBackupRequest,
+    encrypted: bool,
+) -> Result<tuning::Limits, SnapshotError> {
+    pending::require_match(
+        request.author.as_ref(),
+        checkpoint.author.as_ref(),
+        "author",
+    )?;
+    pending::require_match(
+        request.message.as_ref(),
+        checkpoint.message.as_ref(),
+        "--message",
+    )?;
+    if let Some(exclusions) = &request.exclusions
+        && !exclusions.is_subset(&checkpoint.exclusions()?)
+    {
+        return Err(SnapshotError::ConflictingBackupOption("--ignore"));
+    }
+    checkpoint
+        .resume_tuning(request.tuning)?
+        .limits(encrypted)
+        .map_err(SnapshotError::InvalidTuning)
+}
+
+fn checked_local_storage(storage: &Storage) -> Result<Storage, SnapshotError> {
+    let Some(path) = storage.backend.local_root() else {
+        return Ok(storage.clone());
+    };
+    let resolved = at(path, source::resolve_location(path))?;
+    Ok(storage.with_resolved_local_root(&resolved))
 }
 
 async fn verify_publication(storage: &Storage) -> Result<(), SnapshotError> {

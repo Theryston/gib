@@ -78,7 +78,17 @@ pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<SourceRoo
     let directory = at(&root, Directory::root(&root))?;
     if let Some(repository) = storage.backend.local_root() {
         let repository = at(repository, resolve_location(repository))?;
-        if root.starts_with(&repository) || repository.starts_with(&root) {
+        if root.starts_with(&repository)
+            || repository.starts_with(&root)
+            || ancestor_matches(&repository, at(&root, directory.info())?)?
+            || match Directory::root(&repository) {
+                Ok(repository_root) => {
+                    ancestor_matches(&root, at(&repository, repository_root.info())?)?
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(SnapshotError::io(&repository, error)),
+            }
+        {
             return Err(SnapshotError::OverlappingRoots {
                 source: root,
                 repository,
@@ -89,6 +99,23 @@ pub(super) fn resolve_root(storage: &Storage, source: &Path) -> Result<SourceRoo
         path: root,
         directory,
     })
+}
+
+fn ancestor_matches(path: &Path, directory: Info) -> Result<bool, SnapshotError> {
+    if directory.fingerprint.identity.is_none() {
+        return Ok(false);
+    }
+    for ancestor in path.ancestors() {
+        match Directory::root(ancestor) {
+            Ok(opened) if directory.is_same_directory(at(ancestor, opened.info())?) => {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SnapshotError::io(ancestor, error)),
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn resolve_location(path: &Path) -> io::Result<PathBuf> {
@@ -139,7 +166,7 @@ pub(super) fn capture(
     let encrypted = options.encryption.is_some();
     let cache = options
         .cache_directory
-        .filter(|_| !encrypted)
+        .filter(|_| !encrypted && options.reuse_cache)
         .and_then(|directory| {
             cache::Cache::prepare(
                 directory,
@@ -156,30 +183,31 @@ pub(super) fn capture(
         .as_ref()
         .map(|cache| cache.directory().to_owned())
         .or_else(|| {
-            options
-                .cache_directory
-                .filter(|_| encrypted)
-                .and_then(|directory| directory.canonicalize().ok())
-                .filter(|directory| directory.starts_with(&root.path) && *directory != root.path)
-        });
-    let reuse = if options.reuse_cache {
-        cache
-            .as_ref()
-            .zip(options.predecessor)
-            .and_then(|(cache, (snapshot, tree))| {
-                let fingerprints = cache.load(snapshot)?;
-                Some(Reuse {
-                    fingerprints,
-                    entries: tree
-                        .entries
-                        .into_iter()
-                        .map(|entry| (entry.path, entry.kind))
-                        .collect(),
+            let directory = options.cache_directory?;
+            if encrypted {
+                directory.canonicalize().ok().filter(|directory| {
+                    directory.starts_with(&root.path) && *directory != root.path
                 })
+            } else if !options.reuse_cache {
+                cache::Cache::location(directory, &root.path)
+            } else {
+                None
+            }
+        });
+    let reuse = cache
+        .as_ref()
+        .zip(options.predecessor)
+        .and_then(|(cache, (snapshot, tree))| {
+            let fingerprints = cache.load(snapshot)?;
+            Some(Reuse {
+                fingerprints,
+                entries: tree
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.kind))
+                    .collect(),
             })
-    } else {
-        None
-    };
+        });
     let pack = PackBuilder::new(options.limits, options.encryption)?;
     let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
     let policy = ScanPolicy {

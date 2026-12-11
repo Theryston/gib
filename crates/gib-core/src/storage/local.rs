@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{self, Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tempfile::NamedTempFile;
@@ -29,6 +30,13 @@ impl StorageBackend for LocalStorage {
 
     fn local_root(&self) -> Option<&Path> {
         Some(&self.root)
+    }
+
+    fn resolved_local_root(&self, path: &Path) -> Option<Arc<dyn StorageBackend>> {
+        Some(Arc::new(Self {
+            root: path.to_owned(),
+            location: self.location.clone(),
+        }))
     }
 
     fn supports_snapshot_publication(&self) -> bool {

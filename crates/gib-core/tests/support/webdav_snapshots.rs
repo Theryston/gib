@@ -19,6 +19,7 @@ pub struct SnapshotEndpointState {
     pub lock_generation_once: bool,
     pub slow_packs: bool,
     pub pack_requests: Vec<Option<String>>,
+    pub write_requests: usize,
 }
 
 impl SnapshotEndpoint {
@@ -34,6 +35,7 @@ impl SnapshotEndpoint {
             lock_generation_once: false,
             slow_packs: false,
             pack_requests: Vec::new(),
+            write_requests: 0,
         }));
         let inner = Arc::clone(&state);
         let server = Server::start(move |request| inner.lock().unwrap().respond(request));
@@ -45,6 +47,9 @@ impl SnapshotEndpointState {
     fn respond(&mut self, request: &Request) -> Reply {
         assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
         let path = &request.path;
+        if matches!(request.method.as_str(), "PUT" | "MOVE" | "DELETE" | "MKCOL") {
+            self.write_requests += 1;
+        }
         match request.method.as_str() {
             "OPTIONS" => Reply {
                 headers: "Server: rclone/v1.76.1\r\n".to_owned(),

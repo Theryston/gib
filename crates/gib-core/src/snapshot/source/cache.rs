@@ -60,16 +60,7 @@ impl Cache {
                 .collect(),
         };
         let scope = Digest::of(&format::encode(&scope).ok()?);
-        let directory = std::path::absolute(directory).ok()?;
-        let parent = super::resolve_location(directory.parent()?).ok()?;
-        let directory = parent.join(directory.file_name()?);
-        if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_symlink()) {
-            return None;
-        }
-        if root.starts_with(&directory) {
-            // The caller deliberately selected the cache or a subtree as the source.
-            return None;
-        }
+        let directory = Self::location(directory, root)?;
         // Create the exact cache directory before enumerating so creating its parents
         // does not introduce new directories in the following snapshot.
         fs::create_dir_all(&directory).ok()?;
@@ -80,6 +71,20 @@ impl Cache {
             scope,
             entries: BTreeMap::new(),
         })
+    }
+
+    pub(super) fn location(directory: &Path, root: &Path) -> Option<PathBuf> {
+        let directory = std::path::absolute(directory).ok()?;
+        let parent = super::resolve_location(directory.parent()?).ok()?;
+        let directory = parent.join(directory.file_name()?);
+        if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_symlink()) {
+            return None;
+        }
+        if root.starts_with(&directory) {
+            // The caller deliberately selected the cache or a subtree as the source.
+            return None;
+        }
+        Some(directory)
     }
 
     pub(super) fn directory(&self) -> &Path {

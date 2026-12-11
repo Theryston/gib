@@ -961,6 +961,26 @@ fn unavailable_or_bypassed_cache_rereads_without_creating_another_pack() {
     let root = fixture.root();
     fs::create_dir(root.join("source")).unwrap();
     fs::write(root.join("source/report"), b"cached payload").unwrap();
+    let backup_without_cache = || {
+        success(
+            fixture
+                .command()
+                .args([
+                    "backup",
+                    "-s",
+                    "local",
+                    "-k",
+                    "work",
+                    "-r",
+                    "source",
+                    "--no-cache",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(backup_without_cache()["source_bytes_read"], 14);
+    assert!(!root.join(".gib/source-cache").exists());
     fixture.backup();
     let cache = fs::read_dir(root.join(".gib/source-cache"))
         .unwrap()
@@ -970,23 +990,9 @@ fn unavailable_or_bypassed_cache_rereads_without_creating_another_pack() {
         .path();
     fs::write(&cache, b"corrupt cache record").unwrap();
     assert_eq!(fixture.backup()["source_bytes_read"], 14);
-    let explicit = success(
-        fixture
-            .command()
-            .args([
-                "backup",
-                "-s",
-                "local",
-                "-k",
-                "work",
-                "-r",
-                "source",
-                "--no-cache",
-            ])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(explicit["source_bytes_read"], 14);
+    fs::write(&cache, b"keep cache state unchanged").unwrap();
+    assert_eq!(backup_without_cache()["source_bytes_read"], 14);
+    assert_eq!(fs::read(&cache).unwrap(), b"keep cache state unchanged");
     fs::remove_file(cache).unwrap();
     assert_eq!(fixture.backup()["source_bytes_read"], 14);
     assert_eq!(
@@ -1709,14 +1715,18 @@ fn restore_refuses_a_symlink_destination_and_an_unresolved_intermediate_link_ali
     symlink("dir/up/../outside", source.join("danger")).unwrap();
     fixture.backup();
 
-    fs::create_dir(root.join("unrelated")).unwrap();
+    fs::create_dir_all(root.join("unrelated/existing")).unwrap();
     symlink("unrelated", root.join("alias")).unwrap();
-    let output = fixture
-        .restore("latest", &root.join("alias/nested"))
-        .output()
-        .unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(!root.join("unrelated/nested").exists());
+    for suffix in ["existing", "missing"] {
+        let output = fixture
+            .restore("latest", &root.join("alias").join(suffix))
+            .args(["--only", "report"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!root.join("unrelated").join(suffix).join("report").exists());
+    }
+    assert!(!root.join("unrelated/missing").exists());
 
     let target = root.join("restored");
     let output = fixture.restore("latest", &target).output().unwrap();
@@ -1753,4 +1763,41 @@ fn an_ambiguous_prefix_cannot_write_a_restore() {
     let result: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(result["data"]["code"], "ambiguous_snapshot");
     assert!(!target.exists());
+}
+
+#[test]
+fn tiny_chunk_targets_do_not_turn_small_files_into_large_manifests() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    let payload = vec![b'x'; 32 * 1024];
+    fs::write(source.join("report"), &payload).unwrap();
+    let outcome = success(
+        fixture
+            .command()
+            .args([
+                "backup",
+                "-s",
+                "local",
+                "-k",
+                "work",
+                "-r",
+                "source",
+                "--chunk-size",
+                "1",
+                "--compress",
+                "0",
+                "--memory-budget",
+                "128KiB",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        outcome["uploaded_bytes"].as_u64().unwrap() < (payload.len() * 4) as u64,
+        "{outcome:?}"
+    );
+    let target = fixture.root().join("target");
+    success(fixture.restore("latest", &target).output().unwrap());
+    assert_eq!(fs::read(target.join("report")).unwrap(), payload);
 }

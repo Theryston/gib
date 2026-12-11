@@ -73,6 +73,9 @@ impl Default for BackupTuning {
 
 impl BackupTuning {
     pub(crate) const MAX_CHUNK_TARGET: usize = 8 * 1024 * 1024;
+    // A 512-byte minimum boundary keeps the serialized digest list below
+    // one seventh of the input, even when every chunk ends at that boundary.
+    const MIN_EFFECTIVE_CHUNK_TARGET: usize = 1024;
 
     pub(super) fn limits(self, encrypted: bool) -> Result<Limits, BackupTuningError> {
         if !(0..=22).contains(&self.compress) {
@@ -90,7 +93,8 @@ impl BackupTuning {
                 "--concurrency (backup.concurrency) must be positive".into(),
             ));
         }
-        let max_chunk = self.chunk_size * 2;
+        let effective_target = self.chunk_size.max(Self::MIN_EFFECTIVE_CHUNK_TARGET);
+        let max_chunk = effective_target * 2;
         let encoder = (self.compress > 0)
             .then(|| Encoder::new(self.compress, max_chunk))
             .transpose()
@@ -107,14 +111,14 @@ impl BackupTuning {
             .max(TRANSFER_RESERVATION);
         if self.memory_budget < minimum {
             return Err(BackupTuningError(format!(
-                "--memory-budget (backup.memory_budget) is {} bytes. The minimum for a {}-byte chunk target at compression level {} is {minimum} bytes",
+                "--memory-budget (backup.memory_budget) is {} bytes. The minimum for a {}-byte chunk target ({effective_target} effective bytes) at compression level {} is {minimum} bytes",
                 self.memory_budget, self.chunk_size, self.compress,
             )));
         }
         Ok(Limits {
-            min_chunk: (self.chunk_size / 2).max(1),
+            min_chunk: effective_target / 2,
             max_chunk,
-            chunk_mask: (self.chunk_size.next_power_of_two() - 1) as u64,
+            chunk_mask: (effective_target.next_power_of_two() - 1) as u64,
             encoder,
             workers: self.concurrency.min(self.memory_budget / transform).min(64),
             transform,
