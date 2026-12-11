@@ -870,3 +870,42 @@ fn dashboard_retries_a_rejected_s3_check_without_reentering_fields() {
     assert!(!terminal.output().contains(s3::SECRET_KEY));
     assert_eq!(server.bucket.lock().unwrap().requests.len(), 2);
 }
+
+#[test]
+fn backup_prompts_to_select_the_only_storage_and_to_replace_an_invalid_directory_key() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("Project name");
+    let destination = home.path().join("storage");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("test.txt"), "source").unwrap();
+    let registration = Command::new(env!("CARGO_BIN_EXE_gib"))
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .args([
+            "--mode",
+            "json",
+            "storage",
+            "add",
+            "--name",
+            "only-storage",
+            "--type",
+            "local",
+            "--path",
+        ])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(registration.status.success(), "{registration:?}");
+    let mut terminal = Terminal::spawn_with(home.path(), &["backup", "--no-config"], |command| {
+        command.current_dir(&source);
+    });
+    terminal.wait_for("Select storage");
+    terminal.wait_for("only-storage");
+    assert!(!destination.join("chosen-key").exists());
+    terminal.send("\r");
+    terminal.wait_for("Repository key");
+    terminal.send("chosen-key\r");
+    terminal.wait_for("Committed snapshot");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(destination.join("chosen-key").is_dir());
+}

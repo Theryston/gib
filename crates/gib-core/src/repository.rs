@@ -66,6 +66,8 @@ impl Repository {
             return Ok(Self { storage, id });
         }
 
+        reject_legacy_layout(&storage).await?;
+
         let mut id_bytes = [0; ID_SIZE];
         getrandom::fill(&mut id_bytes)
             .map_err(|source| RepositoryError::io(&storage, source.into()))?;
@@ -145,12 +147,30 @@ async fn read_marker(storage: &Storage) -> Result<Option<RepositoryId>, Reposito
     Ok(Some(RepositoryId(id)))
 }
 
+async fn reject_legacy_layout(storage: &Storage) -> Result<(), RepositoryError> {
+    // These are specific to a saved 0.0.47 repository, whereas a directory
+    // called "backups" on its own may contain unrelated user data.
+    for key in ["indexes/backups", "indexes/chunks"] {
+        match storage.backend.read_prefix(key, 1).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(()),
+            Err(error) => return Err(RepositoryError::io(storage, error)),
+        }
+    }
+    Err(RepositoryError::Legacy {
+        location: storage.location().to_owned(),
+    })
+}
+
 /// An error while initializing or opening a repository.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RepositoryError {
     /// The configured storage has no repository marker.
     NotInitialized { location: String },
+    /// This location contains a legacy repository that needs migration.
+    Legacy { location: String },
     /// The repository marker is malformed.
     InvalidMetadata { location: String },
     /// The repository marker requires a different format reader.
@@ -174,12 +194,17 @@ impl fmt::Display for RepositoryError {
             Self::NotInitialized { location } => {
                 write!(formatter, "No Gib repository at {location}")
             }
-            Self::InvalidMetadata { location } => {
-                write!(formatter, "Invalid Gib repository metadata at {location}")
-            }
+            Self::Legacy { location } => write!(
+                formatter,
+                "Legacy Gib repository at {location}. Use 'gib migrate' to import its history to a separate destination."
+            ),
+            Self::InvalidMetadata { location } => write!(
+                formatter,
+                "Invalid Gib repository metadata at {location}. To import a legacy repository to a separate destination, use 'gib migrate'."
+            ),
             Self::UnsupportedFormat { location, version } => write!(
                 formatter,
-                "Unsupported Gib repository format {version} at {location}",
+                "Unsupported Gib repository format {version} at {location}. To import a legacy repository to a separate destination, use 'gib migrate'.",
             ),
             Self::Io { location, source } => write!(formatter, "{location}: {source}"),
         }

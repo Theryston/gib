@@ -203,7 +203,12 @@ impl Mode {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                self.present_error(error.code(), &error.to_string());
+                let message = error.to_string();
+                let mut data = json!({ "code": error.code(), "message": message });
+                if let CommandError::ProjectConfig(diagnostic) = &error {
+                    diagnostic.add_location(data.as_object_mut().expect("error data is an object"));
+                }
+                self.present_error_data(data, &message);
                 error.exit_code()
             }
         }
@@ -250,6 +255,8 @@ impl Mode {
                 "output",
                 json!({
                     "status": "restored",
+                    "author": outcome.author,
+                    "message": outcome.message,
                     "repository_id": outcome.repository_id,
                     "snapshot_id": outcome.snapshot_id,
                     "file_count": outcome.file_count,
@@ -334,12 +341,16 @@ impl Mode {
     }
 
     fn present_error(self, code: &str, message: &str) {
+        self.present_error_data(json!({ "code": code, "message": message }), message);
+    }
+
+    fn present_error_data(self, data: Value, message: &str) {
         let mut stderr = io::stderr().lock();
         match self {
             Self::Interactive => {
                 let _ = writeln!(stderr, "error: {message}");
             }
-            Self::Json => write_json(stderr, "error", json!({ "code": code, "message": message })),
+            Self::Json => write_json(stderr, "error", data),
         }
     }
 

@@ -139,6 +139,10 @@ pub(super) enum Codec {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Manifest {
     pub id: SnapshotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub tree: Digest,
     pub locator: Digest,
     pub changes: Digest,
