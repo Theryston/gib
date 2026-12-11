@@ -1,0 +1,17 @@
+[package]
+name = "gib-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "The Gib command-line interface"
+publish = false
+
+[[bin]]
+name = "gib"
+path = "src/main.rs"
+
+[dependencies]
+clap = "4"
+gib-core.workspace = true
