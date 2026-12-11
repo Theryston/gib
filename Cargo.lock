@@ -280,6 +280,7 @@ dependencies = [
  "getrandom",
  "tempfile",
  "tokio",
+ "toml_edit",
  "uuid",
 ]
 

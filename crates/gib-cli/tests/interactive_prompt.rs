@@ -118,6 +118,54 @@ fn nonterminal_stdin_disables_color_when_output_is_a_terminal() {
     }
 }
 
+#[test]
+fn corrects_a_missing_local_storage_path_in_the_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("backups")).unwrap();
+    let mut terminal = Terminal::spawn_with(home.path(), &["storage", "add"], |command| {
+        command.current_dir(home.path());
+    });
+
+    terminal.wait_for("Storage name");
+    terminal.send("Casa\r");
+    terminal.wait_for("Storage type (local)");
+    terminal.send("local\r");
+    terminal.wait_for("Local directory");
+    terminal.send("backup\r");
+    terminal.wait_for("could not read the Local directory");
+    terminal.send("s\r");
+    terminal.wait_for("Registered storage casa");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+}
+
+#[test]
+fn json_storage_requires_the_path_even_in_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let mut terminal = Terminal::spawn(
+        home.path(),
+        &[
+            "--mode=json",
+            "storage",
+            "add",
+            "--name",
+            "Casa",
+            "--type",
+            "local",
+        ],
+    );
+
+    assert_eq!(terminal.finish().code(), Some(2));
+    let response: Value = serde_json::from_slice(&terminal.output).unwrap();
+    assert_eq!(response["type"], "error");
+    assert!(
+        response["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--path")
+    );
+    assert!(!home.path().join(".gib").exists());
+}
+
 struct Terminal {
     child: Child,
     master: File,

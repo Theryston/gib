@@ -1,6 +1,7 @@
 mod command;
 mod mode;
 mod preferences;
+mod storage_command;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -22,7 +23,8 @@ fn main() -> ExitCode {
         .arg_required_else_help(true)
         .arg(Mode::argument())
         .subcommand(command::config_command())
-        .subcommand(command::whoami_command());
+        .subcommand(command::whoami_command())
+        .subcommand(storage_command::command());
     if mode == Mode::Json
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
+use gib_core::storage::{StorageRegistration, StorageSettings};
 use inquire::ui::RenderConfig;
 use inquire::validator::Validation;
 use inquire::{InquireError, Text};
@@ -89,14 +90,14 @@ impl Mode {
         ExitCode::from(diagnostic.exit_code() as u8)
     }
 
-    pub(crate) fn resolve_text<E: fmt::Display>(
+    pub(crate) fn resolve_text<T, E: fmt::Display>(
         self,
         value: Option<&str>,
         command: &str,
         argument: &str,
         prompt: &str,
-        validate: impl Fn(&str) -> Result<String, E>,
-    ) -> Result<String, CommandError> {
+        validate: impl Fn(&str) -> Result<T, E>,
+    ) -> Result<T, CommandError> {
         let validate_value = |value| {
             validate(value).map_err(|error| {
                 CommandError::Usage(format!("invalid value for {argument}: {error}"))
@@ -180,6 +181,52 @@ impl Mode {
             (Self::Json, CommandOutput::Author { author }) => {
                 write_json(stdout, "output", json!({ "author": author }));
             }
+            (Self::Interactive, CommandOutput::StorageAdded(storage)) => {
+                let _ = writeln!(stdout, "Registered storage {}", storage.name());
+            }
+            (Self::Interactive, CommandOutput::StorageList(storages)) => {
+                if storages.is_empty() {
+                    let _ = writeln!(stdout, "No storage destinations are registered.");
+                }
+                for storage in storages {
+                    match storage.settings() {
+                        StorageSettings::Local { path } => {
+                            let _ = writeln!(stdout, "{}\tlocal\t{path}", storage.name());
+                        }
+                    }
+                }
+            }
+            (Self::Interactive, CommandOutput::StorageRemoved { name }) => {
+                let _ = writeln!(stdout, "Removed storage registration {name}");
+            }
+            (Self::Json, CommandOutput::StorageAdded(storage)) => {
+                write_json(stdout, "output", storage_json(&storage));
+            }
+            (Self::Json, CommandOutput::StorageList(storages)) => {
+                write_json(
+                    stdout,
+                    "output",
+                    Value::Array(storages.iter().map(storage_json).collect()),
+                );
+            }
+            (Self::Json, CommandOutput::StorageRemoved { name }) => {
+                write_json(stdout, "output", json!({ "name": name, "removed": true }));
+            }
+        }
+    }
+
+    pub(crate) fn present_replacement_warning(self, name: &str) {
+        let mut stderr = io::stderr().lock();
+        let message = format!("Replacing storage registration '{name}'");
+        match self {
+            Self::Interactive => {
+                let _ = writeln!(stderr, "warning: {message}");
+            }
+            Self::Json => write_json(
+                stderr,
+                "warning",
+                json!({ "code": "storage_replaced", "message": message, "name": name }),
+            ),
         }
     }
 
@@ -205,6 +252,16 @@ impl Mode {
             }
             Self::Json => write_json(stdout, kind, json!({ "text": text })),
         }
+    }
+}
+
+fn storage_json(storage: &StorageRegistration) -> Value {
+    match storage.settings() {
+        StorageSettings::Local { path } => json!({
+            "name": storage.name(),
+            "storage_type": "local",
+            "path": path,
+        }),
     }
 }
 

@@ -1,4 +1,10 @@
 mod local;
+mod registration;
+
+pub use registration::{
+    StorageRegistration, StorageRegistrationError, StorageRegistry, StorageSettings,
+    canonical_storage_name,
+};
 
 use std::fmt;
 use std::io;

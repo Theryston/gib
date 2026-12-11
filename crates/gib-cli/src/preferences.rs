@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 
@@ -43,17 +43,45 @@ impl Preferences {
     }
 
     pub(crate) fn save_author(&self, author: &str) -> Result<(), PreferencesError> {
-        let mut document = self.read_document()?.unwrap_or_default();
-        let mut replacement = Value::from(author);
-        if let Some(previous) = document.get(AUTHOR).and_then(Item::as_value) {
-            *replacement.decor_mut() = previous.decor().clone();
-        }
-        document[AUTHOR] = Item::Value(replacement);
+        self.edit_document(false, |document| {
+            let mut replacement = Value::from(author);
+            if let Some(previous) = document.get(AUTHOR).and_then(Item::as_value) {
+                *replacement.decor_mut() = previous.decor().clone();
+            }
+            document[AUTHOR] = Item::Value(replacement);
+            Ok(())
+        })
+    }
 
+    pub(crate) fn edit_document<T, E: From<PreferencesError>>(
+        &self,
+        include_legacy_author: bool,
+        edit: impl FnOnce(&mut DocumentMut) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let directory = self.path.parent().expect("preferences path has a parent");
+        let lock = (|| {
+            fs::create_dir_all(directory)?;
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(directory.join("config.lock"))?;
+            lock.lock()?;
+            Ok::<_, io::Error>(lock)
+        })()
+        .map_err(|error| file_error(&self.path, "lock", error))?;
+
+        let mut document = match self.read_document()? {
+            Some(document) => document,
+            None if include_legacy_author => self.legacy_document()?.unwrap_or_default(),
+            None => DocumentMut::new(),
+        };
+        let result = edit(&mut document)?;
         self.stage_document(&document)?
             .persist(&self.path)
             .map_err(|error| file_error(&self.path, "write", error.error))?;
-        Ok(())
+        drop(lock);
+        Ok(result)
     }
 
     fn read_or_migrate_document(&self) -> Result<DocumentMut, PreferencesError> {
@@ -71,9 +99,23 @@ impl Preferences {
     }
 
     fn migrate_legacy_author(&self) -> Result<(), PreferencesError> {
+        let Some(document) = self.legacy_document()? else {
+            return Ok(());
+        };
+        match self
+            .stage_document(&document)?
+            .persist_noclobber(&self.path)
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(file_error(&self.path, "write", error.error)),
+        }
+    }
+
+    fn legacy_document(&self) -> Result<Option<DocumentMut>, PreferencesError> {
         let legacy_path = self.path.with_file_name("config.msgpack");
         if !is_existing_preference_file(&legacy_path)? {
-            return Ok(());
+            return Ok(None);
         }
 
         let contents =
@@ -94,17 +136,10 @@ impl Preferences {
 
         let mut document = DocumentMut::new();
         document[AUTHOR] = Item::Value(Value::from(author));
-        match self
-            .stage_document(&document)?
-            .persist_noclobber(&self.path)
-        {
-            Ok(_) => Ok(()),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            Err(error) => Err(file_error(&self.path, "write", error.error)),
-        }
+        Ok(Some(document))
     }
 
-    fn read_document(&self) -> Result<Option<DocumentMut>, PreferencesError> {
+    pub(crate) fn read_document(&self) -> Result<Option<DocumentMut>, PreferencesError> {
         if !is_existing_preference_file(&self.path)? {
             return Ok(None);
         }
@@ -114,7 +149,7 @@ impl Preferences {
         contents
             .parse()
             .map(Some)
-            .map_err(|error| file_error(&self.path, "parse", error))
+            .map_err(|_| file_error(&self.path, "parse", "invalid TOML syntax"))
     }
 
     fn stage_document(&self, document: &DocumentMut) -> Result<NamedTempFile, PreferencesError> {
