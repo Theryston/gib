@@ -9,12 +9,12 @@ use aws_sigv4::http_request::{
 };
 use aws_sigv4::sign::v4;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, IF_NONE_MATCH, RANGE};
+use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use super::http::read_prefix;
+use super::http::{matches_content_range, read_prefix};
 use super::{
     CreateOutcome, Storage, StorageBackend, StorageRegistrationError, StorageSettings,
     ValidatedStorage,
@@ -583,38 +583,6 @@ impl StorageBackend for S3Storage {
             .put_file_if_absent(&self.object_url(key), file, length, checksum)
             .await
     }
-}
-
-fn matches_content_range(headers: &HeaderMap, first: u64, last: u64) -> bool {
-    let mut values = headers.get_all(CONTENT_RANGE).iter();
-    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
-    }
-    let Some((unit, range)) = value.split_once(' ') else {
-        return false;
-    };
-    let Some((bounds, complete_length)) = range.split_once('/') else {
-        return false;
-    };
-    let Some((start, end)) = bounds.split_once('-') else {
-        return false;
-    };
-    unit.eq_ignore_ascii_case("bytes")
-        && range_number(start) == Some(first)
-        && range_number(end) == Some(last)
-        && (complete_length == "*"
-            || range_number(complete_length).is_some_and(|length| length > last))
-}
-
-fn range_number(number: &str) -> Option<u64> {
-    number
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| number.parse().ok())
-        .flatten()
 }
 
 fn invalid_bucket_response() -> io::Error {

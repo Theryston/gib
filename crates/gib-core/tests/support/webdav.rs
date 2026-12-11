@@ -37,8 +37,15 @@ impl Server {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 let request = Request::read(&stream);
                 let reply = respond(&request);
+                if reply.disconnect {
+                    requests.push(request);
+                    continue;
+                }
                 write!(
                     stream,
                     "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
@@ -48,7 +55,14 @@ impl Server {
                 )
                 .unwrap();
                 // A client can close the connection upon reaching a read limit.
-                let _ = stream.write_all(&reply.body);
+                for chunk in reply.body.chunks(16 * 1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                    if let Some(delay) = reply.chunk_delay {
+                        thread::sleep(delay);
+                    }
+                }
                 requests.push(request);
             }
             requests
@@ -129,9 +143,11 @@ impl Request {
 }
 
 pub struct Reply {
-    status: &'static str,
+    pub(super) status: &'static str,
     pub headers: String,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
+    pub(super) disconnect: bool,
+    pub(super) chunk_delay: Option<Duration>,
 }
 
 impl Reply {
@@ -140,6 +156,8 @@ impl Reply {
             status,
             headers: String::new(),
             body: body.into(),
+            disconnect: false,
+            chunk_delay: None,
         }
     }
 }

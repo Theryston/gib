@@ -1,6 +1,5 @@
 #![cfg(feature = "webdav")]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use gib_core::storage::{StorageRegistration, StorageSettings, ValidatedStorage, WebDavSettings};
@@ -8,7 +7,11 @@ use gib_core::{Repository, RepositoryError};
 
 #[path = "support/webdav.rs"]
 mod webdav;
-use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+use webdav::{PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+#[path = "support/webdav_snapshots.rs"]
+mod webdav_snapshots;
+use webdav_snapshots::SnapshotEndpoint;
 
 #[tokio::test]
 async fn read_only_validation_leaves_a_missing_collection_untouched() {
@@ -27,34 +30,8 @@ async fn initializes_and_reopens_independent_repositories_under_a_webdav_collect
     let source_file = source.path().join("source.txt");
     fs::write(&source_file, "original source").unwrap();
 
-    let mut collections = BTreeSet::from(["/vault/".to_owned()]);
-    let mut files = BTreeMap::new();
-    let server = Server::start(move |request| {
-        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
-        let path = request.path.as_str();
-        match request.method.as_str() {
-            "PROPFIND" => Reply::new("207 Multi-Status", collection_xml(path)),
-            "GET" => match files.get(path) {
-                Some(bytes) => Reply::new("200 OK", Vec::<u8>::clone(bytes)),
-                None => Reply::new("404 Not Found", []),
-            },
-            "MKCOL" if collections.insert(path.to_owned()) => Reply::new("201 Created", []),
-            "MKCOL" => Reply::new("405 Method Not Allowed", []),
-            "PUT" => {
-                assert_eq!(request.header("If-None-Match"), Some("*"));
-                let (parent, _) = path.rsplit_once('/').unwrap();
-                if !collections.contains(&format!("{parent}/")) {
-                    return Reply::new("409 Conflict", []);
-                }
-                if files.contains_key(path) {
-                    return Reply::new("412 Precondition Failed", []);
-                }
-                files.insert(path.to_owned(), request.body.clone());
-                Reply::new("201 Created", [])
-            }
-            _ => panic!("unexpected request {request:?}"),
-        }
-    });
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let server = endpoint.server;
     let root = server.url("/vault/");
     let settings = WebDavSettings::new(&root, USERNAME, PASSWORD).unwrap();
     let registration =
@@ -80,8 +57,353 @@ async fn initializes_and_reopens_independent_repositories_under_a_webdav_collect
     assert_eq!(Repository::open(photos).await.unwrap().id(), photos_id);
     assert_eq!(fs::read_to_string(source_file).unwrap(), "original source");
     let requests = server.stop();
-    assert!(requests.iter().all(|request| {
-        request.path.starts_with("/vault/reports%20%231/")
-            || request.path.starts_with("/vault/photos/")
-    }));
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request.method == "MOVE")
+            .all(|request| { request.path.starts_with("/vault/.gib-staging/") })
+    );
+    let state = endpoint.state.lock().unwrap();
+    assert_eq!(
+        state.objects.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "/vault/photos/.gib-repository",
+            "/vault/reports%20%231/.gib-repository"
+        ],
+    );
+}
+
+#[tokio::test]
+async fn rejects_backup_and_direct_initialization_on_an_unverified_webdav_provider() {
+    let server = Server::start(|request| match request.method.as_str() {
+        "PROPFIND" => Reply::new("207 Multi-Status", collection_xml(&request.path)),
+        "OPTIONS" => Reply::new("200 OK", []),
+        "GET" => Reply::new("404 Not Found", []),
+        _ => panic!("incompatible provider received a write: {request:?}"),
+    });
+    let registration = StorageRegistration::from_config(
+        "Casa",
+        StorageSettings::WebDav(
+            WebDavSettings::new(&server.url("/vault/"), USERNAME, PASSWORD).unwrap(),
+        ),
+    )
+    .unwrap();
+    let storage = registration.repository_storage("reports").unwrap();
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("report"), "a report").unwrap();
+
+    let failure = gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), "storage_publication_unverified");
+    assert!(Repository::init(storage.clone()).await.is_err());
+    assert!(matches!(
+        Repository::open(storage).await,
+        Err(RepositoryError::NotInitialized { .. })
+    ));
+    assert!(
+        server
+            .stop()
+            .iter()
+            .all(|request| { matches!(request.method.as_str(), "PROPFIND" | "OPTIONS" | "GET") })
+    );
+}
+
+#[tokio::test]
+async fn restores_verified_webdav_pack_ranges_through_public_core() {
+    let endpoint = SnapshotEndpoint::start("/vault/with%20space/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/with%20space/");
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("report"), b"the report\x00\xff").unwrap();
+    fs::write(source.path().join("other"), b"another file").unwrap();
+    let outcome = gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap();
+
+    let restored = gib_core::restore(
+        gib_core::RestoreRequest::new(storage, "latest", target.path()).only("report"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.snapshot_id, outcome.snapshot_id);
+    assert_eq!(
+        fs::read(target.path().join("report")).unwrap(),
+        b"the report\x00\xff"
+    );
+    assert!(!target.path().join("other").exists());
+    let state = endpoint.state.lock().unwrap();
+    assert!(
+        matches!(state.pack_requests.as_slice(), [Some(range)] if !range.starts_with("bytes=0-"))
+    );
+}
+
+#[tokio::test]
+async fn rejected_move_capability_leaves_the_previous_snapshot_recoverable() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("report"), b"original report").unwrap();
+    let first = gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap();
+    let previous = endpoint.state.lock().unwrap().objects.clone();
+
+    endpoint.state.lock().unwrap().overwrite = true;
+    fs::write(source.path().join("report"), b"candidate report").unwrap();
+    let failure = gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), "storage_publication_unverified");
+    assert!(
+        failure
+            .to_string()
+            .contains("exactly one winning staged MOVE")
+    );
+    assert_eq!(endpoint.state.lock().unwrap().objects, previous);
+
+    let restored = gib_core::restore(gib_core::RestoreRequest::new(
+        storage,
+        "latest",
+        target.path(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.snapshot_id, first.snapshot_id);
+    assert_eq!(
+        fs::read(target.path().join("report")).unwrap(),
+        b"original report"
+    );
+}
+
+fn snapshot_storage(server: &Server, root: &str) -> gib_core::Storage {
+    StorageRegistration::from_config(
+        "Casa",
+        StorageSettings::WebDav(
+            WebDavSettings::new(&server.url(root), USERNAME, PASSWORD).unwrap(),
+        ),
+    )
+    .unwrap()
+    .repository_storage("work")
+    .unwrap()
+}
+
+#[tokio::test]
+async fn streams_a_slow_range_ignoring_pack_once_per_restore_plan() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let selected = tempfile::tempdir().unwrap();
+    fs::create_dir(source.path().join("reports")).unwrap();
+    let payload = (0..256 * 1024)
+        .scan(1u32, |state, _| {
+            *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            Some((*state >> 24) as u8)
+        })
+        .collect::<Vec<_>>();
+    for name in ["reports/report", "reports/copy"] {
+        fs::write(source.path().join(name), &payload).unwrap();
+    }
+    fs::write(source.path().join("other"), b"distinct data").unwrap();
+    let tuning = gib_core::BackupTuning {
+        chunk_size: 32 * 1024,
+        compress: 0,
+        memory_budget: 128 * 1024,
+        ..gib_core::BackupTuning::default()
+    };
+    gib_core::backup(
+        gib_core::BackupRequest::new(storage.clone(), source.path()).with_tuning(tuning),
+    )
+    .await
+    .unwrap();
+    {
+        let mut state = endpoint.state.lock().unwrap();
+        state.ignore_ranges = true;
+        state.slow_packs = true;
+        state.pack_requests.clear();
+        let pack = state
+            .objects
+            .iter()
+            .find(|(key, _)| key.contains("/pack-"))
+            .unwrap()
+            .1;
+        assert!(pack.len() > tuning.memory_budget);
+    }
+
+    let restored = gib_core::restore(gib_core::RestoreRequest::new(
+        storage.clone(),
+        "latest",
+        full.path(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.file_count, 3);
+    for name in ["reports/report", "reports/copy"] {
+        assert_eq!(fs::read(full.path().join(name)).unwrap(), payload);
+    }
+    assert_eq!(
+        fs::read(full.path().join("other")).unwrap(),
+        b"distinct data"
+    );
+    assert!(matches!(
+        endpoint.state.lock().unwrap().pack_requests.as_slice(),
+        [Some(_)]
+    ));
+    assert_eq!(fs::read_dir(full.path()).unwrap().count(), 2);
+
+    let restored = gib_core::restore(
+        gib_core::RestoreRequest::new(storage, "latest", selected.path()).only("reports"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.file_count, 2);
+    assert_eq!(
+        fs::read(selected.path().join("reports/copy")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        fs::read(selected.path().join("reports/report")).unwrap(),
+        payload
+    );
+    assert!(!selected.path().join("other").exists());
+    assert!(matches!(
+        endpoint.state.lock().unwrap().pack_requests.as_slice(),
+        [Some(_), Some(_)]
+    ));
+    assert_eq!(fs::read_dir(selected.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn declines_to_install_a_file_from_a_corrupt_webdav_fallback_pack() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("report"), b"expected report").unwrap();
+    fs::write(source.path().join("copy"), b"expected report").unwrap();
+    gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap();
+    {
+        let mut state = endpoint.state.lock().unwrap();
+        state.ignore_ranges = true;
+        state.corrupt_pack = true;
+    }
+    let restored = gib_core::restore(gib_core::RestoreRequest::new(
+        storage,
+        "latest",
+        target.path(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.failures.len(), 2);
+    assert!(
+        restored
+            .failures
+            .iter()
+            .all(|failure| failure.error.to_string().contains("checksum mismatch"))
+    );
+    assert!(matches!(
+        endpoint.state.lock().unwrap().pack_requests.as_slice(),
+        [Some(_)]
+    ));
+    assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn reconciles_a_lost_move_acknowledgment_and_rejects_a_stale_backup() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    let report = source.path().join("report");
+    fs::write(&report, b"original report").unwrap();
+    let first = gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap();
+
+    let stale_storage = snapshot_storage(&endpoint.server, "/vault/");
+    let stale_source = tempfile::tempdir().unwrap();
+    fs::write(stale_source.path().join("report"), b"stale report").unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let stale = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(gib_core::backup_with_progress(
+            gib_core::BackupRequest::new(stale_storage, stale_source.path()),
+            |event| {
+                if matches!(event.phase, gib_core::BackupPhase::Publishing) {
+                    entered.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            },
+        ))
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let previous = tempfile::tempdir().unwrap();
+    let during = gib_core::restore(gib_core::RestoreRequest::new(
+        storage.clone(),
+        "latest",
+        previous.path(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(during.snapshot_id, first.snapshot_id);
+    assert_eq!(
+        fs::read(previous.path().join("report")).unwrap(),
+        b"original report"
+    );
+
+    {
+        let mut state = endpoint.state.lock().unwrap();
+        state.lose_generation_ack = true;
+        state.lock_generation_once = true;
+    }
+    fs::write(&report, b"winning report").unwrap();
+    let winner = gib_core::backup(gib_core::BackupRequest::new(storage.clone(), source.path()))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        stale.join().unwrap().unwrap_err().code(),
+        "publication_conflict"
+    );
+
+    let latest = tempfile::tempdir().unwrap();
+    let restored = gib_core::restore(gib_core::RestoreRequest::new(
+        storage,
+        "latest",
+        latest.path(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.snapshot_id, winner.snapshot_id);
+    assert_eq!(
+        fs::read(latest.path().join("report")).unwrap(),
+        b"winning report"
+    );
+    let state = endpoint.state.lock().unwrap();
+    assert_eq!(
+        state
+            .objects
+            .keys()
+            .filter(|path| path.contains("/generation-"))
+            .count(),
+        2
+    );
+    assert!(
+        !state
+            .objects
+            .keys()
+            .any(|path| path.contains("/.gib-staging/"))
+    );
 }

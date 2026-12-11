@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 mod webdav;
 use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
 
+#[path = "../../gib-core/tests/support/webdav_snapshots.rs"]
+mod webdav_snapshots;
+use webdav_snapshots::SnapshotEndpoint;
+
 #[test]
 fn registers_a_webdav_collection_read_only_then_lists_and_removes_it_offline() {
     let home = tempfile::tempdir().unwrap();
@@ -496,4 +500,185 @@ fn success(output: Output) -> Value {
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["type"], "output");
     response["data"].clone()
+}
+
+#[test]
+fn refuses_cli_backup_on_a_registered_webdav_provider_without_atomic_moves() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let home = tempfile::tempdir().unwrap();
+    success(add_webdav(
+        home.path(),
+        &endpoint.server.url("/vault/"),
+        PASSWORD,
+    ));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(home.path().join("source/report"), b"private source data").unwrap();
+    endpoint.state.lock().unwrap().overwrite = true;
+
+    let output = webdav_backup(home.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        diagnostic(&output)["code"],
+        "storage_publication_unverified"
+    );
+    assert!(endpoint.state.lock().unwrap().objects.is_empty());
+}
+
+#[test]
+#[ignore = "requires the pinned rclone v1.76.1 executable"]
+fn backs_up_and_restores_retained_webdav_snapshots_after_provider_restart() {
+    use std::net::{SocketAddr, TcpListener};
+
+    let binary = std::env::var_os("GIB_TEST_RCLONE_BIN").expect("set GIB_TEST_RCLONE_BIN");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("storage");
+    fs::create_dir(&root).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    drop(listener);
+    let run_provider = || RcloneFixture::start(Path::new(&binary), scratch.path(), &root, address);
+    let provider = run_provider();
+
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("gib.toml"), "").unwrap();
+    let collection = format!("http://{address}/vault/archive%20files/");
+    assert_eq!(
+        success(add_webdav(home.path(), &collection, PASSWORD))["url"],
+        collection
+    );
+    let source = home.path().join("source");
+    fs::create_dir_all(source.join("notes")).unwrap();
+    fs::write(source.join("contents"), b"another file").unwrap();
+    let report = source.join("notes/report");
+    fs::write(&report, b"original report\x00\xff").unwrap();
+    let first = success(webdav_backup(home.path()));
+    fs::write(report, b"amended report\x00\xff").unwrap();
+    let second = success(webdav_backup(home.path()));
+    assert_ne!(first["snapshot_id"], second["snapshot_id"]);
+    assert_eq!(first["repository_id"], second["repository_id"]);
+
+    drop(provider);
+    let _provider = run_provider();
+    let prior = first["snapshot_id"].as_str().unwrap();
+    let restored = success(
+        webdav_restore(home.path(), prior, "previous")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(restored["snapshot_id"], prior);
+    assert_eq!(
+        fs::read(home.path().join("previous/notes/report")).unwrap(),
+        b"original report\x00\xff"
+    );
+    assert_eq!(
+        fs::read(home.path().join("previous/contents")).unwrap(),
+        b"another file"
+    );
+
+    let latest = success(
+        webdav_restore(home.path(), "latest", "selected")
+            .args(["--only", "notes/report"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(latest["snapshot_id"], second["snapshot_id"]);
+    assert_eq!(latest["file_count"], 1);
+    assert_eq!(
+        fs::read(home.path().join("selected/notes/report")).unwrap(),
+        b"amended report\x00\xff"
+    );
+    assert!(!home.path().join("selected/contents").exists());
+    assert_eq!(
+        fs::read_dir(root.join("vault/archive files/.gib-staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+fn webdav_backup(home: &Path) -> Output {
+    gib(home)
+        .current_dir(home)
+        .args([
+            "backup",
+            "--no-config",
+            "-s",
+            "casa",
+            "-k",
+            "work",
+            "-r",
+            "source",
+        ])
+        .output()
+        .unwrap()
+}
+
+fn webdav_restore(home: &Path, reference: &str, target: &str) -> Command {
+    let mut command = gib(home);
+    command.current_dir(home).args([
+        "restore",
+        "-s",
+        "casa",
+        "-k",
+        "work",
+        "--backup",
+        reference,
+        "--target-path",
+        target,
+    ]);
+    command
+}
+
+struct RcloneFixture(std::process::Child);
+
+impl RcloneFixture {
+    fn start(binary: &Path, scratch: &Path, storage: &Path, address: std::net::SocketAddr) -> Self {
+        use std::net::TcpStream;
+        use std::process::Stdio;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let mut server = Self(
+            Command::new(binary)
+                .arg("--config")
+                .arg(scratch.join("rclone.conf"))
+                .arg("--cache-dir")
+                .arg(scratch.join("cache"))
+                .args(["serve", "webdav"])
+                .arg(storage)
+                .args([
+                    "--addr",
+                    &address.to_string(),
+                    "--user",
+                    USERNAME,
+                    "--pass",
+                    PASSWORD,
+                    "--vfs-cache-mode",
+                    "off",
+                ])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            assert_eq!(
+                server.0.try_wait().unwrap(),
+                None,
+                "rclone exited during startup"
+            );
+            if TcpStream::connect(address).is_ok() {
+                return server;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("rclone did not open its loopback endpoint");
+    }
+}
+
+impl Drop for RcloneFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
