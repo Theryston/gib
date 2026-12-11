@@ -577,6 +577,72 @@ pub(super) async fn load(storage: &Storage, digest: Digest) -> Result<Tree, Snap
     Ok(Tree { entries })
 }
 
+pub(super) async fn load_selection(
+    storage: &Storage,
+    digest: Digest,
+    selections: BTreeSet<RelativePath>,
+) -> Result<(Tree, Vec<RelativePath>), SnapshotError> {
+    let root = format::load_object(storage, format::TREE, digest).await?;
+    let mut disjoint: Vec<RelativePath> = Vec::new();
+    let mut entries = Vec::new();
+    match root {
+        StoredTree::Flat(tree) => {
+            let available: BTreeSet<_> = tree.entries.iter().map(|entry| &entry.path).collect();
+            for path in selections {
+                if !available.contains(&path) {
+                    return Err(SnapshotError::PathNotFound(path.to_path()?));
+                }
+                if disjoint
+                    .last()
+                    .is_none_or(|parent| !path.starts_with(parent))
+                {
+                    disjoint.push(path);
+                }
+            }
+            entries = tree
+                .entries
+                .into_iter()
+                .filter(|entry| disjoint.iter().any(|path| entry.path.starts_with(path)))
+                .collect();
+        }
+        StoredTree::Paged(root) => {
+            for path in selections {
+                let (parent, name) = path.clone().split_parent()?;
+                let mut page = root.clone();
+                for component in parent.components() {
+                    let Some(child) = find_entry(storage, page, component)
+                        .await?
+                        .and_then(|entry| entry.children)
+                    else {
+                        return Err(SnapshotError::PathNotFound(path.to_path()?));
+                    };
+                    page = format::load_object(storage, format::TREE, child).await?;
+                }
+                let Some(entry) = find_entry(storage, page, &name).await? else {
+                    return Err(SnapshotError::PathNotFound(path.to_path()?));
+                };
+                if disjoint
+                    .last()
+                    .is_some_and(|parent| path.starts_with(parent))
+                {
+                    continue;
+                }
+                let children = entry.children;
+                entries.push(entry.at(&parent));
+                if let Some(children) = children {
+                    visit(storage, children, path.clone(), |entry| {
+                        entries.push(entry);
+                        Ok(())
+                    })
+                    .await?;
+                }
+                disjoint.push(path);
+            }
+        }
+    }
+    Ok((Tree { entries }, disjoint))
+}
+
 pub(super) async fn directory_entries(
     storage: &Storage,
     root: Digest,
@@ -608,7 +674,10 @@ pub(super) async fn directory_entries(
         }
         StoredTree::Paged(mut page) => {
             for name in directory.components() {
-                let Some(child) = find_directory(storage, page, name).await? else {
+                let Some(child) = find_entry(storage, page, name)
+                    .await?
+                    .and_then(|entry| entry.children)
+                else {
                     return Err(missing()?);
                 };
                 page = format::load_object(storage, format::TREE, child).await?;
@@ -664,11 +733,11 @@ pub(super) async fn directory_entries(
     }
 }
 
-async fn find_directory(
+async fn find_entry(
     storage: &Storage,
     mut page: Page,
     name: &NativeString,
-) -> Result<Option<Digest>, SnapshotError> {
+) -> Result<Option<PageEntry>, SnapshotError> {
     let key = name.ordering_key();
     loop {
         match page {
@@ -676,7 +745,7 @@ async fn find_directory(
                 return Ok(entries
                     .binary_search_by(|entry| entry.name.cmp(name))
                     .ok()
-                    .and_then(|index| entries[index].children));
+                    .map(|index| entries[index].clone()));
             }
             Page::Shards { depth, shards, .. } => {
                 let Some(digest) = shard(&shards, bucket(&key, depth)) else {

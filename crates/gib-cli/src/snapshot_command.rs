@@ -3,11 +3,10 @@ use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use gib_core::storage::{StorageRegistration, StorageRegistrationError, canonical_storage_name};
+use gib_core::storage::{StorageRegistration, StorageRegistrationError};
 use gib_core::{
     BackupCancellation, BackupExclusion, BackupOverrides, BackupRequest, BackupSize,
-    BackupTuningOverrides, ContinueBackupRequest, RepositoryKey, RestoreRequest, SnapshotError,
-    Storage,
+    BackupTuningOverrides, ContinueBackupRequest, RepositoryKey, SnapshotError, Storage,
 };
 
 use crate::command::{CommandError, CommandOutput};
@@ -98,45 +97,20 @@ pub(crate) fn backup_command() -> Command {
         )
 }
 
-fn skip_project_config() -> Arg {
+pub(crate) fn skip_project_config() -> Arg {
     Arg::new("no-config")
         .long("no-config")
         .action(ArgAction::SetTrue)
         .help("Skip project configuration discovery")
 }
 
-pub(crate) fn restore_command() -> Command {
-    repository_command("restore")
-        .about("Restore verified files from one committed snapshot")
-        .arg(
-            Arg::new("backup")
-                .long("backup")
-                .required(true)
-                .value_name("ID")
-                .help("Exact snapshot ID or latest"),
-        )
-        .arg(
-            path("target-path")
-                .required(true)
-                .help("Restore destination"),
-        )
-        .arg(path("only").help("Restore only this literal relative path or subtree"))
-        .arg(
-            Arg::new("overwrite")
-                .long("overwrite")
-                .action(ArgAction::SetTrue)
-                .help("Replace existing files that differ from the snapshot"),
-        )
-}
-
-fn repository_command(name: &'static str) -> Command {
+pub(crate) fn repository_command(name: &'static str) -> Command {
     Command::new(name)
         .arg(path(PASSWORD_FILE).help("Read the repository password from a file, or - for stdin"))
         .arg(
             Arg::new("storage")
                 .long("storage")
                 .short('s')
-                .required(name == "restore")
                 .value_name("NAME")
                 .help("Registered destination"),
         )
@@ -144,7 +118,6 @@ fn repository_command(name: &'static str) -> Command {
             Arg::new("key")
                 .long("key")
                 .short('k')
-                .required(name == "restore")
                 .value_name("KEY")
                 .value_parser(value_parser!(RepositoryKey))
                 .help("Repository key within the storage"),
@@ -158,7 +131,7 @@ fn size(name: &'static str) -> Arg {
         .value_parser(value_parser!(BackupSize))
 }
 
-fn path(name: &'static str) -> Arg {
+pub(crate) fn path(name: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
         .value_name("PATH")
@@ -345,44 +318,11 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
     Ok(CommandOutput::SnapshotCommitted(outcome))
 }
 
-pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, CommandError> {
-    let storage = repository(args)?;
-    let reference = args
-        .get_one::<String>("backup")
-        .expect("required snapshot reference");
-    let target = args
-        .get_one::<PathBuf>("target-path")
-        .expect("required restore destination");
-    let access = repository_access(mode, args, &storage, false)?;
-    let mut request = RestoreRequest::new(storage, reference, target).with_access(access);
-    if let Some(only) = args.get_one::<PathBuf>("only") {
-        request = request.only(only);
-    }
-    if args.get_flag("overwrite") {
-        request = request.with_overwrite();
-    }
-    Ok(CommandOutput::SnapshotRestored(run(gib_core::restore(
-        request,
-    ))?))
-}
-
-fn repository(args: &ArgMatches) -> Result<Storage, CommandError> {
-    let name = args
-        .get_one::<String>("storage")
-        .expect("required storage name");
-    let key = args
-        .get_one::<RepositoryKey>("key")
-        .expect("required repository key");
-    let name = canonical_storage_name(name).map_err(invalid_storage_name)?;
-    let registrations = storage_command::registrations(&Preferences::discover()?)?;
-    select_repository(&registrations, &name, key)
-}
-
-fn invalid_storage_name(error: StorageRegistrationError) -> CommandError {
+pub(crate) fn invalid_storage_name(error: StorageRegistrationError) -> CommandError {
     CommandError::Usage(format!("invalid value for --storage <NAME>: {error}"))
 }
 
-fn select_repository(
+pub(crate) fn select_repository(
     registrations: &[StorageRegistration],
     name: &str,
     key: &RepositoryKey,
@@ -416,12 +356,15 @@ async fn cancellable<T>(
 pub(crate) fn run<T>(
     future: impl Future<Output = Result<T, SnapshotError>>,
 ) -> Result<T, CommandError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    Ok(runtime()?.block_on(future)?)
+}
+
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, SnapshotError> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|source| SnapshotError::Io {
             path: PathBuf::from("Snapshot runtime"),
             source,
-        })?;
-    Ok(runtime.block_on(future)?)
+        })
 }

@@ -3,6 +3,7 @@ mod credentials;
 mod mode;
 mod preferences;
 mod project_config;
+mod restore_command;
 mod snapshot_command;
 mod storage_command;
 mod storage_preferences;
@@ -37,7 +38,7 @@ fn main() -> ExitCode {
         .subcommand(command::whoami_command())
         .subcommand(storage_command::command())
         .subcommand(snapshot_command::backup_command())
-        .subcommand(snapshot_command::restore_command());
+        .subcommand(restore_command::command());
     if mode == Mode::Json
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()

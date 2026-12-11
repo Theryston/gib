@@ -78,7 +78,9 @@ impl RelativePath {
         let parts = path
             .components()
             .map(|component| match component {
-                Component::Normal(name) => Ok(NativeString::from_os(name)),
+                Component::Normal(name) if native_component(name) => {
+                    Ok(NativeString::from_os(name))
+                }
                 _ => Err(invalid()),
             })
             .collect::<Result<Vec<_>, _>>()?;
