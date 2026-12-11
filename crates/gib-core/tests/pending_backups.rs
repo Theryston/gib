@@ -6,6 +6,95 @@ use gib_core::{
     restore,
 };
 
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_refuses_repository_replacement_after_scanning_and_preserves_the_snapshot() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let repository = fixture.path().join("repository");
+    let original_repository = fixture.path().join("original");
+    let destination = fixture.path().join("restored");
+    let redirected = source.join("redirected");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file"), b"committed").unwrap();
+    let storage = Storage::local(&repository).unwrap();
+    let previous = gib_core::backup(BackupRequest::new(storage.clone(), &source))
+        .await
+        .unwrap();
+    fs::write(source.join("file"), b"new file contents").unwrap();
+
+    let mut copied = 0;
+    let result = backup_with_progress(BackupRequest::new(storage, &source), |progress| {
+        if matches!(progress.phase, BackupPhase::Storing) && !original_repository.exists() {
+            fs::rename(&repository, &original_repository).unwrap();
+            fs::create_dir(&redirected).unwrap();
+            for entry in fs::read_dir(&original_repository).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    fs::copy(entry.path(), redirected.join(entry.file_name())).unwrap();
+                    copied += 1;
+                }
+            }
+            symlink(&redirected, &repository).unwrap();
+        }
+    })
+    .await;
+    assert_eq!(fs::read_dir(&redirected).unwrap().count(), copied);
+    assert_eq!(fs::read(source.join("file")).unwrap(), b"new file contents");
+    assert!(result.is_err(), "{result:?}");
+
+    let storage = Storage::local(original_repository).unwrap();
+    let restored = restore(RestoreRequest::new(storage, "latest", &destination))
+        .await
+        .unwrap();
+    assert_eq!(restored.snapshot_id, previous.snapshot_id);
+    assert_eq!(fs::read(destination.join("file")).unwrap(), b"committed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_refuses_an_operation_directory_redirected_into_the_source() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let repository = fixture.path().join("repository");
+    let redirected = source.join("redirected");
+    let target = fixture.path().join("restored");
+    fs::create_dir_all(&redirected).unwrap();
+    fs::write(source.join("file"), b"committed").unwrap();
+    let storage = Storage::local(&repository).unwrap();
+    let previous = gib_core::backup(BackupRequest::new(storage.clone(), &source))
+        .await
+        .unwrap();
+    fs::write(source.join("file"), b"changed bytes").unwrap();
+
+    let mut replaced = false;
+    let result = backup_with_progress(BackupRequest::new(storage.clone(), &source), |progress| {
+        if matches!(progress.phase, BackupPhase::Storing) && !replaced {
+            fs::rename(
+                repository.join("pending-work"),
+                repository.join("original-work"),
+            )
+            .unwrap();
+            symlink(&redirected, repository.join("pending-work")).unwrap();
+            replaced = true;
+        }
+    })
+    .await;
+    assert!(replaced);
+    assert_eq!(fs::read_dir(&redirected).unwrap().count(), 0);
+    assert!(result.is_err(), "{result:?}");
+
+    let restored = restore(RestoreRequest::new(storage, "latest", &target))
+        .await
+        .unwrap();
+    assert_eq!(restored.snapshot_id, previous.snapshot_id);
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"committed");
+}
+
 #[tokio::test]
 async fn canceled_backup_continues_with_current_source_and_reuses_verified_work() {
     let fixture = tempfile::tempdir().unwrap();

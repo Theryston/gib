@@ -786,7 +786,7 @@ fn checked_local_storage(storage: &Storage) -> Result<Storage, SnapshotError> {
         return Ok(storage.clone());
     };
     let resolved = at(path, source::resolve_location(path))?;
-    Ok(storage.with_resolved_local_root(&resolved))
+    at(&resolved, storage.with_resolved_local_root(&resolved))
 }
 
 async fn verify_publication(storage: &Storage) -> Result<(), SnapshotError> {
