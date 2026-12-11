@@ -178,7 +178,7 @@ pub(super) struct Tree {
     pub entries: Vec<TreeEntry>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct TreeEntry {
     pub path: RelativePath,
     pub kind: EntryKind,

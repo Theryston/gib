@@ -478,6 +478,92 @@ pub(super) async fn visit(
     Ok(())
 }
 
+// Positions refer only to sealed objects, so a later process can resume
+// without rereading any of the preceding tree pages.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Walk {
+    positions: Vec<WalkPosition>,
+    #[serde(skip)]
+    loaded: Option<(Digest, StoredTree)>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WalkPosition {
+    digest: Digest,
+    parent: RelativePath,
+    offset: usize,
+}
+
+impl Walk {
+    pub(super) fn new(digest: Digest, parent: RelativePath) -> Self {
+        let mut walk = Self::default();
+        walk.push(digest, parent);
+        walk
+    }
+
+    fn push(&mut self, digest: Digest, parent: RelativePath) {
+        self.positions.push(WalkPosition {
+            digest,
+            parent,
+            offset: 0,
+        });
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        storage: &Storage,
+    ) -> Result<Option<TreeEntry>, SnapshotError> {
+        while let Some(position) = self.positions.last_mut() {
+            let digest = position.digest;
+            if self
+                .loaded
+                .as_ref()
+                .is_none_or(|(loaded, _)| *loaded != digest)
+            {
+                self.loaded = Some((
+                    digest,
+                    format::load_object(storage, format::TREE, digest).await?,
+                ));
+            }
+            let tree = &self.loaded.as_ref().expect("the tree page was loaded").1;
+            let offset = position.offset;
+            position.offset += 1;
+            match tree {
+                StoredTree::Flat(tree) if position.parent.components().is_empty() => {
+                    if let Some(entry) = tree.entries.get(offset) {
+                        return Ok(Some(entry.clone()));
+                    }
+                }
+                StoredTree::Flat(_) => {
+                    return Err(SnapshotError::Integrity(
+                        "flat tree referenced as a directory page".to_owned(),
+                    ));
+                }
+                StoredTree::Paged(Page::Shards { shards, .. }) => {
+                    if let Some((_, child)) = shards.get(offset) {
+                        let parent = position.parent.clone();
+                        let child = *child;
+                        self.push(child, parent);
+                        continue;
+                    }
+                }
+                StoredTree::Paged(Page::Entries { entries }) => {
+                    if let Some(entry) = entries.get(offset).cloned() {
+                        let children = entry.children;
+                        let entry = entry.at(&position.parent);
+                        if let Some(children) = children {
+                            self.push(children, entry.path.clone());
+                        }
+                        return Ok(Some(entry));
+                    }
+                }
+            }
+            self.positions.pop();
+        }
+        Ok(None)
+    }
+}
+
 pub(super) async fn load(storage: &Storage, digest: Digest) -> Result<Tree, SnapshotError> {
     let mut entries = Vec::new();
     visit(storage, digest, RelativePath::default(), |entry| {
@@ -492,6 +578,8 @@ pub(super) async fn directory_entries(
     storage: &Storage,
     root: Digest,
     directory: &RelativePath,
+    after: Option<&NativeString>,
+    limit: usize,
 ) -> Result<Vec<TreeEntry>, SnapshotError> {
     let missing = || directory.to_path().map(SnapshotError::PathNotFound);
     let tree = format::load_object(storage, format::TREE, root).await?;
@@ -509,6 +597,10 @@ pub(super) async fn directory_entries(
                 .entries
                 .into_iter()
                 .filter(|entry| entry.path.has_parent(selected))
+                .filter(|entry| {
+                    after.is_none_or(|after| entry.path.components().last() > Some(after))
+                })
+                .take(limit)
                 .collect())
         }
         StoredTree::Paged(mut page) => {
@@ -518,11 +610,53 @@ pub(super) async fn directory_entries(
                 };
                 page = format::load_object(storage, format::TREE, child).await?;
             }
-            Ok(read_entries(storage, page)
-                .await?
-                .into_iter()
-                .map(|entry| entry.at(directory))
-                .collect())
+            let mut pending = Vec::new();
+            let mut entries = Vec::new();
+            let after_key = after.map(NativeString::ordering_key);
+            loop {
+                match page {
+                    Page::Entries { entries: leaf } => {
+                        entries.extend(
+                            leaf.into_iter()
+                                .filter(|entry| after.is_none_or(|after| entry.name > *after))
+                                .take(limit - entries.len())
+                                .map(|entry| entry.at(directory)),
+                        );
+                        if entries.len() == limit {
+                            break;
+                        }
+                    }
+                    Page::Shards {
+                        depth,
+                        first,
+                        shards,
+                    } => {
+                        let first_bucket = after_key.as_ref().map_or(0, |after| {
+                            let first = first.ordering_key();
+                            match (0..depth).find_map(|index| {
+                                let order = bucket(after, index).cmp(&bucket(&first, index));
+                                order.is_ne().then_some(order)
+                            }) {
+                                Some(std::cmp::Ordering::Less) => 0,
+                                Some(std::cmp::Ordering::Greater) => u8::MAX,
+                                _ => bucket(after, depth),
+                            }
+                        });
+                        pending.extend(
+                            shards
+                                .into_iter()
+                                .rev()
+                                .filter(|(key, _)| *key >= first_bucket)
+                                .map(|(_, digest)| digest),
+                        );
+                    }
+                }
+                let Some(digest) = pending.pop() else {
+                    break;
+                };
+                page = format::load_object(storage, format::TREE, digest).await?;
+            }
+            Ok(entries)
         }
     }
 }

@@ -12,8 +12,9 @@ mod tree;
 mod tuning;
 
 pub use history::{
-    DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision, RestoreReference,
-    SnapshotDirectory, list_directory,
+    CatalogCoverage, CatalogPage, DirectoryEntry, HistoricalCatalog, PathEntryType, PathRevision,
+    RestoreReference, SnapshotDirectory, SnapshotDirectoryPage, list_directory,
+    list_directory_page,
 };
 pub use pending::{
     BackupCancellation, ContinueBackupRequest, PendingBackupEntry, PendingBackupStatus,
@@ -38,7 +39,7 @@ use crate::{
 };
 
 /// The identity of a committed snapshot.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialOrd, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SnapshotId(Uuid);
 
@@ -407,6 +408,7 @@ pub enum SnapshotError {
     UnsupportedSourceEntry(PathBuf),
     InvalidRelativePath(PathBuf),
     Integrity(String),
+    Catalog(String),
     PublicationConflict {
         operation_id: BackupOperationId,
     },
@@ -444,6 +446,7 @@ impl SnapshotError {
             Self::UnsupportedSourceEntry(_) => "unsupported_source_entry",
             Self::InvalidRelativePath(_) => "invalid_snapshot_path",
             Self::Integrity(_) => "snapshot_integrity_error",
+            Self::Catalog(_) => "historical_catalog_error",
             Self::PublicationConflict { .. } => "publication_conflict",
             Self::BackupCanceled { .. } => "backup_canceled",
             Self::BackupBusy(_) => "backup_busy",
@@ -487,6 +490,7 @@ impl fmt::Display for SnapshotError {
                 path.display()
             ),
             Self::Integrity(message) => write!(formatter, "Invalid snapshot data: {message}"),
+            Self::Catalog(message) => write!(formatter, "Historical catalog: {message}"),
             Self::PublicationConflict { operation_id } => write!(
                 formatter,
                 "Another backup published a newer repository generation. Continue with --continue {operation_id}"

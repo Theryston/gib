@@ -1,11 +1,16 @@
-use std::collections::BTreeMap;
+mod index;
+mod replay;
+
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use super::format::{
-    self, ChangeRecord, ChangedEntry, EntryKind, Manifest, RelativePath, TreeChange,
-};
+use super::format::{ChangedEntry, EntryKind, RelativePath, TreeChange};
 use super::{SnapshotError, SnapshotId, check_storage, publication, tree};
-use crate::{Repository, Storage};
+use crate::{Repository, RepositoryId, Storage};
+
+use self::index::Index;
+use self::replay::Cursor;
 
 /// The kind of a restorable path in a snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +75,15 @@ pub struct SnapshotDirectory {
     pub entries: Vec<DirectoryEntry>,
 }
 
+/// A page of immediate children of a directory in one committed snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SnapshotDirectoryPage {
+    pub snapshot_id: SnapshotId,
+    pub entries: Vec<DirectoryEntry>,
+    pub next: Option<PathBuf>,
+}
+
 /// Lists the immediate children of a directory in a committed snapshot.
 ///
 /// An empty directory path selects the snapshot root.
@@ -78,70 +92,289 @@ pub async fn list_directory(
     reference: &str,
     directory: impl AsRef<Path>,
 ) -> Result<SnapshotDirectory, SnapshotError> {
-    let directory = directory.as_ref();
-    let selected = if directory.as_os_str().is_empty() {
-        RelativePath::default()
-    } else {
-        RelativePath::from_path(directory)?
-    };
-    check_storage(&storage)?;
-    let repository = Repository::open(storage.clone()).await?;
-    let manifest = publication::find_snapshot(&storage, repository.id(), reference).await?;
-    let entries = tree::directory_entries(&storage, manifest.tree, &selected)
-        .await?
-        .into_iter()
-        .map(|entry| {
-            Ok(DirectoryEntry {
-                path: entry.path.to_path()?,
-                entry_type: (&entry.kind).into(),
-            })
-        })
-        .collect::<Result<Vec<_>, SnapshotError>>()?;
+    let page = directory_page(storage, reference, directory.as_ref(), None, usize::MAX).await?;
     Ok(SnapshotDirectory {
-        snapshot_id: manifest.id,
-        entries,
+        snapshot_id: page.snapshot_id,
+        entries: page.entries,
     })
 }
 
-/// A read-only projection of the history through one committed repository generation.
-#[derive(Debug, Default)]
-pub struct HistoricalCatalog {
-    snapshots: Vec<SnapshotId>,
-    periods: BTreeMap<RelativePath, Vec<Period>>,
+/// Reads a bounded page of children directly from the committed snapshot tree.
+///
+/// For subsequent pages, pass the returned snapshot ID and `next` as the
+/// reference and `after` path respectively. An empty directory selects the root.
+pub async fn list_directory_page(
+    storage: Storage,
+    reference: &str,
+    directory: impl AsRef<Path>,
+    after: Option<&Path>,
+    limit: NonZeroUsize,
+) -> Result<SnapshotDirectoryPage, SnapshotError> {
+    directory_page(storage, reference, directory.as_ref(), after, limit.get()).await
 }
 
-#[derive(Debug)]
-struct Period {
-    start: usize,
-    end: Option<usize>,
-    entry_type: PathEntryType,
+async fn directory_page(
+    storage: Storage,
+    reference: &str,
+    directory: &Path,
+    after: Option<&Path>,
+    limit: usize,
+) -> Result<SnapshotDirectoryPage, SnapshotError> {
+    let selected = directory_path(directory)?;
+    let after = after
+        .map(|path| {
+            let (parent, name) = RelativePath::from_path(path)?.split_parent()?;
+            if parent != selected {
+                return Err(SnapshotError::InvalidRelativePath(path.to_owned()));
+            }
+            Ok(name)
+        })
+        .transpose()?;
+    check_storage(&storage)?;
+    let repository = Repository::open(storage.clone()).await?;
+    let manifest = publication::find_snapshot(&storage, repository.id(), reference).await?;
+    let mut entries = tree::directory_entries(
+        &storage,
+        manifest.tree,
+        &selected,
+        after.as_ref(),
+        limit.saturating_add(1),
+    )
+    .await?
+    .into_iter()
+    .map(|entry| {
+        Ok(DirectoryEntry {
+            path: entry.path.to_path()?,
+            entry_type: (&entry.kind).into(),
+        })
+    })
+    .collect::<Result<Vec<_>, SnapshotError>>()?;
+    let next = if entries.len() > limit {
+        entries.pop();
+        entries.last().map(|entry| entry.path.clone())
+    } else {
+        None
+    };
+    Ok(SnapshotDirectoryPage {
+        snapshot_id: manifest.id,
+        entries,
+        next,
+    })
+}
+
+/// Coverage of a local historical query relative to the observed repository head.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct CatalogCoverage {
+    pub indexed_generation: u64,
+    pub committed_generation: u64,
+}
+
+impl CatalogCoverage {
+    /// True when one or more committed generations are still being indexed.
+    pub fn is_partial(self) -> bool {
+        self.indexed_generation < self.committed_generation
+    }
+}
+
+/// A page of history as of the indexed and committed generations in `coverage`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct CatalogPage<T, C> {
+    pub entries: Vec<T>,
+    pub next: Option<C>,
+    pub coverage: CatalogCoverage,
+}
+
+/// A disposable local projection of committed path changes.
+///
+/// Opening a catalog observes the committed head without indexing past its last
+/// completed generation. Call `catch_up` to advance coverage. Queries use the
+/// indexed generation and retained inventory from the most recent open or
+/// refresh. Restore independently verifies that its snapshot is still retained.
+pub struct HistoricalCatalog {
+    storage: Storage,
+    repository: RepositoryId,
+    index: Index,
+    coverage: CatalogCoverage,
+    removed: BTreeSet<SnapshotId>,
+    snapshots: Vec<SnapshotId>,
+    active_replay: Option<ReplaySource>,
+}
+
+struct ReplaySource {
+    generation: u64,
+    snapshot: SnapshotId,
+    change: TreeChange,
+}
+
+impl std::fmt::Debug for HistoricalCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HistoricalCatalog")
+            .field("repository", &self.repository)
+            .field("coverage", &self.coverage)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HistoricalCatalog {
-    /// Rebuilds history from committed repository metadata without reading file contents.
-    pub async fn rebuild(storage: Storage) -> Result<Self, SnapshotError> {
+    /// Opens a persistent projection in the given local cache directory.
+    ///
+    /// Repository access is read-only. An absent or invalid index begins with
+    /// zero coverage and can be caught up from the committed metadata.
+    pub async fn open(
+        storage: Storage,
+        directory: impl AsRef<Path>,
+    ) -> Result<Self, SnapshotError> {
         check_storage(&storage)?;
-        let repository = Repository::open(storage.clone()).await?;
-        let repository_id = repository.id();
-        let mut catalog = Self::default();
-        let Some(latest) = publication::current_generation(&storage, repository_id).await? else {
-            return Ok(catalog);
+        let repository = Repository::open(storage.clone()).await?.id();
+        let index = Index::open(directory.as_ref(), repository)?;
+        Self::new(storage, repository, index).await
+    }
+
+    /// Opens a transient projection without persisting paths or replay state.
+    pub async fn transient(storage: Storage) -> Result<Self, SnapshotError> {
+        check_storage(&storage)?;
+        let repository = Repository::open(storage.clone()).await?.id();
+        Self::new(storage, repository, Index::transient()?).await
+    }
+
+    async fn new(
+        storage: Storage,
+        repository: RepositoryId,
+        index: Index,
+    ) -> Result<Self, SnapshotError> {
+        let mut catalog = Self {
+            storage,
+            repository,
+            index,
+            coverage: CatalogCoverage::default(),
+            removed: BTreeSet::new(),
+            snapshots: Vec::new(),
+            active_replay: None,
         };
-        let mut previous = None;
-        for sequence in 1..=latest.sequence {
-            let generation =
-                publication::load_generation(&storage, repository_id, sequence).await?;
-            let snapshot = publication::load_snapshot(&storage, &generation).await?;
-            catalog
-                .replay(&storage, previous.as_ref(), &snapshot)
-                .await?;
-            catalog.snapshots.push(snapshot.id);
-            previous = Some(snapshot);
-        }
+        catalog.refresh().await?;
         Ok(catalog)
     }
 
-    /// The committed snapshot timeline, ordered by publication.
+    /// Rebuilds a transient projection from committed metadata without reading file contents.
+    pub async fn rebuild(storage: Storage) -> Result<Self, SnapshotError> {
+        let mut catalog = Self::transient(storage).await?;
+        while catalog
+            .catch_up(NonZeroUsize::new(128).unwrap())
+            .await?
+            .is_partial()
+        {}
+        Ok(catalog)
+    }
+
+    /// The local indexed generation and the committed generation last observed.
+    pub fn coverage(&self) -> CatalogCoverage {
+        self.coverage
+    }
+
+    /// Observes newer commits and retention without indexing additional paths.
+    pub async fn refresh(&mut self) -> Result<CatalogCoverage, SnapshotError> {
+        let head = publication::current_generation(&self.storage, self.repository).await?;
+        let committed = head.as_ref().map_or(0, |head| head.sequence);
+        let removed = head.map(|head| head.removed_snapshots).unwrap_or_default();
+        let indexed = self.index.state()?.indexed.min(committed);
+        let inventory_changed = removed != self.removed;
+        if inventory_changed {
+            self.index.retain(&removed)?;
+        }
+        let rebuild_timeline = inventory_changed || indexed < self.coverage.indexed_generation;
+        let after = if rebuild_timeline {
+            0
+        } else {
+            self.coverage.indexed_generation
+        };
+        let appended = self.index.snapshots(after, indexed)?;
+        if rebuild_timeline {
+            self.snapshots.clear();
+        }
+        self.snapshots.extend(appended);
+        self.removed = removed;
+        self.coverage = CatalogCoverage {
+            indexed_generation: indexed,
+            committed_generation: committed,
+        };
+        Ok(self.coverage)
+    }
+
+    /// Applies at most `batches` bounded local transactions.
+    ///
+    /// A batch may stop in the middle of a generation. Reopening resumes from
+    /// the last saved cursor. Queries continue serving the previous indexed
+    /// generation until every path in the new generation is ready.
+    pub async fn catch_up(
+        &mut self,
+        batches: NonZeroUsize,
+    ) -> Result<CatalogCoverage, SnapshotError> {
+        self.refresh().await?;
+        let committed = self.coverage.committed_generation;
+        for _ in 0..batches.get() {
+            let state = self.index.state()?;
+            if state.indexed >= committed {
+                break;
+            }
+            let sequence = state.indexed + 1;
+            if self
+                .active_replay
+                .as_ref()
+                .is_none_or(|source| source.generation != sequence)
+            {
+                let generation =
+                    publication::load_generation(&self.storage, self.repository, sequence).await?;
+                let snapshot = publication::load_snapshot(&self.storage, &generation).await?;
+                let previous = if state.indexed == 0 {
+                    None
+                } else {
+                    let previous =
+                        publication::load_generation(&self.storage, self.repository, state.indexed)
+                            .await?;
+                    Some(publication::load_snapshot(&self.storage, &previous).await?)
+                };
+                let change =
+                    replay::committed_change(&self.storage, previous.as_ref(), &snapshot).await?;
+                self.active_replay = Some(ReplaySource {
+                    generation: sequence,
+                    snapshot: snapshot.id,
+                    change,
+                });
+            }
+            let source = self
+                .active_replay
+                .as_ref()
+                .expect("loaded the replay source");
+            let mut cursor = state.cursor()?;
+            let discard_pending = !cursor.matches(&source.change);
+            if discard_pending {
+                cursor = Cursor::default();
+            }
+            let (mutations, complete) = cursor.batch(&self.storage, &source.change).await?;
+            if self.index.apply(
+                &state,
+                source.snapshot,
+                mutations,
+                (!complete).then_some(&cursor),
+                discard_pending,
+            )? && complete
+            {
+                self.active_replay = None;
+            }
+        }
+        let indexed = self.index.state()?.indexed.min(committed);
+        self.snapshots.extend(
+            self.index
+                .snapshots(self.coverage.indexed_generation, indexed)?,
+        );
+        self.coverage.indexed_generation = indexed;
+        Ok(self.coverage)
+    }
+
+    /// The retained snapshot timeline through the indexed generation, in publication order.
     pub fn snapshots(&self) -> &[SnapshotId] {
         &self.snapshots
     }
@@ -149,131 +382,85 @@ impl HistoricalCatalog {
     /// Returns the restorable revisions of an exact relative path, oldest first.
     pub fn revisions(&self, path: impl AsRef<Path>) -> Result<Vec<PathRevision>, SnapshotError> {
         let path = RelativePath::from_path(path.as_ref())?;
-        let Some(periods) = self.periods.get(&path) else {
-            return Ok(Vec::new());
-        };
-        let path = path.to_path()?;
-        Ok(periods
-            .iter()
-            .map(|period| {
-                let last = period.end.unwrap_or(self.snapshots.len()) - 1;
-                PathRevision {
-                    first_snapshot: self.snapshots[period.start],
-                    last_snapshot: self.snapshots[last],
-                    entry_type: period.entry_type,
-                    restore: RestoreReference {
-                        snapshot_id: self.snapshots[last],
-                        path: path.clone(),
-                    },
-                }
-            })
+        Ok(self
+            .index
+            .revisions(&path, 0, self.coverage.indexed_generation, i64::MAX)?
+            .into_iter()
+            .map(|(_, revision)| revision)
             .collect())
     }
 
-    async fn replay(
-        &mut self,
-        storage: &Storage,
-        previous: Option<&Manifest>,
-        snapshot: &Manifest,
-    ) -> Result<(), SnapshotError> {
-        let record: ChangeRecord =
-            format::load_object(storage, format::CHANGES, snapshot.changes).await?;
-        let invalid = || {
-            SnapshotError::Integrity(format!(
-                "path changes do not match snapshot {}",
-                snapshot.id
-            ))
+    /// Returns one page of restorable revisions for an exact relative path.
+    /// Pass a previous page's `next` to continue from its last revision.
+    pub fn revisions_page(
+        &self,
+        path: impl AsRef<Path>,
+        after: Option<u64>,
+        limit: NonZeroUsize,
+    ) -> Result<CatalogPage<PathRevision, u64>, SnapshotError> {
+        let path = RelativePath::from_path(path.as_ref())?;
+        let mut entries = self.index.revisions(
+            &path,
+            after.unwrap_or(0),
+            self.coverage.indexed_generation,
+            query_limit(limit),
+        )?;
+        let next = if entries.len() > limit.get() {
+            entries.pop();
+            entries.last().map(|(sequence, _)| *sequence)
+        } else {
+            None
         };
-        if record.snapshot != snapshot.id || record.predecessor != previous.map(|item| item.id) {
-            return Err(invalid());
-        }
-        match record.change {
-            TreeChange::Initial { tree } if previous.is_none() && tree == snapshot.tree => {
-                tree::visit(storage, tree, RelativePath::default(), |entry| {
-                    self.add(entry.path, (&entry.kind).into())
-                })
-                .await?;
-            }
-            TreeChange::Unchanged if previous.is_some_and(|item| item.tree == snapshot.tree) => {}
-            TreeChange::Delta {
-                before,
-                after,
-                paths,
-            } if previous.is_some_and(|item| item.tree == before) && after == snapshot.tree => {
-                for change in paths {
-                    if let Some(before) = change.before {
-                        self.remove(&change.path)?;
-                        if let Some(tree) = before.children() {
-                            tree::visit(storage, tree, change.path.clone(), |entry| {
-                                self.remove(&entry.path)
-                            })
-                            .await?;
-                        }
-                    }
-                    if let Some(after) = change.after {
-                        if let Some(tree) = after.children() {
-                            tree::visit(storage, tree, change.path.clone(), |entry| {
-                                self.add(entry.path, (&entry.kind).into())
-                            })
-                            .await?;
-                        }
-                        self.add(change.path, (&after).into())?;
-                    }
-                }
-            }
-            TreeChange::Compare { before, after }
-                if previous.is_some_and(|item| item.tree == before) && after == snapshot.tree =>
-            {
-                let before = tree::load(storage, before).await?;
-                let after = tree::load(storage, after).await?;
-                let mut previous: BTreeMap<_, _> = before
-                    .entries
-                    .into_iter()
-                    .map(|entry| (entry.path, (entry.kind, entry.metadata)))
-                    .collect();
-                for entry in after.entries {
-                    if let Some((kind, metadata)) = previous.remove(&entry.path) {
-                        if entry.metadata == metadata && entry.kind.same_revision(&kind) {
-                            continue;
-                        }
-                        self.remove(&entry.path)?;
-                    }
-                    self.add(entry.path, (&entry.kind).into())?;
-                }
-                for path in previous.into_keys() {
-                    self.remove(&path)?;
-                }
-            }
-            _ => return Err(invalid()),
-        }
-        Ok(())
+        Ok(CatalogPage {
+            entries: entries.into_iter().map(|(_, revision)| revision).collect(),
+            next,
+            coverage: self.coverage,
+        })
     }
 
-    fn add(&mut self, path: RelativePath, entry_type: PathEntryType) -> Result<(), SnapshotError> {
-        let periods = self.periods.entry(path).or_default();
-        if periods.last().is_some_and(|period| period.end.is_none()) {
-            return Err(SnapshotError::Integrity(
-                "path change adds an active revision".to_owned(),
-            ));
+    /// Returns a page of paths with a restorable revision below a subtree.
+    /// Use an empty subtree to browse all historical paths, including deleted paths.
+    pub fn paths_page(
+        &self,
+        subtree: impl AsRef<Path>,
+        after: Option<&Path>,
+        limit: NonZeroUsize,
+    ) -> Result<CatalogPage<PathBuf, PathBuf>, SnapshotError> {
+        let prefix = directory_path(subtree.as_ref())?;
+        let after = after.map(RelativePath::from_path).transpose()?;
+        if let Some(after) = &after
+            && !after.starts_with(&prefix)
+        {
+            return Err(SnapshotError::InvalidRelativePath(after.to_path()?));
         }
-        periods.push(Period {
-            start: self.snapshots.len(),
-            end: None,
-            entry_type,
-        });
-        Ok(())
+        let mut entries = self.index.paths(
+            &prefix,
+            after.as_ref(),
+            self.coverage.indexed_generation,
+            query_limit(limit),
+        )?;
+        let next = if entries.len() > limit.get() {
+            entries.pop();
+            entries.last().cloned()
+        } else {
+            None
+        };
+        Ok(CatalogPage {
+            entries,
+            next,
+            coverage: self.coverage,
+        })
     }
+}
 
-    fn remove(&mut self, path: &RelativePath) -> Result<(), SnapshotError> {
-        let period = self
-            .periods
-            .get_mut(path)
-            .and_then(|periods| periods.last_mut())
-            .filter(|period| period.end.is_none())
-            .ok_or_else(|| {
-                SnapshotError::Integrity("path change has no prior revision".to_owned())
-            })?;
-        period.end = Some(self.snapshots.len());
-        Ok(())
+fn query_limit(limit: NonZeroUsize) -> i64 {
+    i64::try_from(limit.get().saturating_add(1)).unwrap_or(i64::MAX)
+}
+
+fn directory_path(path: &Path) -> Result<RelativePath, SnapshotError> {
+    if path.as_os_str().is_empty() {
+        Ok(RelativePath::default())
+    } else {
+        RelativePath::from_path(path)
     }
 }
