@@ -7,11 +7,13 @@ from contextlib import ExitStack, contextmanager
 import http.client
 import http.server
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
 import signal
 import socket
+from statistics import median
 import subprocess
 import tempfile
 from threading import Lock, Thread
@@ -196,11 +198,14 @@ def summarize_trace(requests):
     ]
     committed = [
         row["started"] + row["seconds"] for row in requests
-        if row["status"] in (200, 201)
+        if row["status"] in (200, 201) and not row["ack_dropped"]
         and (object_class(row["destination"]) if row["destination"] else row["class"]) == "generation"
         and row["method"] in ("PUT", "MOVE")
     ]
+    latencies = sorted(row["seconds"] for row in requests)
     return {
+        "request_p50_seconds": median(latencies) if latencies else None,
+        "request_p95_seconds": latencies[ceil(len(latencies) * 0.95) - 1] if latencies else None,
         "index_first_write_to_commit_ack_seconds": max(committed) - min(index_start) if index_start and committed else None,
         "by_class": by_class,
         "requests": len(requests),

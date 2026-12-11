@@ -80,3 +80,5 @@ python3 local_benchmark.py "${tuning[@]}" --candidate "$out/fixed-chunks-gib" --
 ```
 
 Alternative values are `pack-4`, `pack-16` and `locator-16`. Each build records its binary SHA-256. Compare compilation variants only within these freshly initialized fixture repositories.
+
+See the [measured results](RESULTS.md) for release defaults, regression limits and the collected samples.

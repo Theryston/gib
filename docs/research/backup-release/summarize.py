@@ -27,6 +27,8 @@ METRIC_UNITS = {
     "peak_reserved_bytes": "B",
     "peak_processing_workers": "workers",
     "requests": "requests",
+    "request_p50_seconds": "s",
+    "request_p95_seconds": "s",
 }
 
 

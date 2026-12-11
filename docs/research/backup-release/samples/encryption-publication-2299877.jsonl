@@ -1,0 +1,1 @@
+{"provider": "Versity Gateway 1.11.0 POSIX", "generation_statuses": [200, 200, 412, 200, 200, 200, 200, 412], "commits": 6, "protected_ownership_objects": 18, "protected_intents": 6, "busy_status": 1, "conflict_status": 1, "uncertain_status": 1, "late_put_status": 412, "pending": [], "sigkill_exit": -9}
