@@ -104,7 +104,7 @@ impl Directory {
             // The canonical pathname can still race before we get a handle.
             // Open each component without following a newly substituted link.
             Self {
-                handle: std::fs::File::open("/")?,
+                handle: open_directory(rustix::fs::CWD, "/")?,
             }
             .open_relative(path.strip_prefix("/").map_err(io::Error::other)?)
         }
@@ -132,6 +132,26 @@ impl Directory {
 }
 
 #[cfg(unix)]
+fn open_directory(
+    parent: impl std::os::fd::AsFd,
+    name: impl rustix::path::Arg,
+) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    Ok(openat(
+        parent,
+        name,
+        access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(unix)]
 impl Directory {
     fn clone_handle(&self) -> io::Result<Self> {
         Ok(Self {
@@ -140,15 +160,8 @@ impl Directory {
     }
 
     fn open_child(&self, name: &OsStr) -> io::Result<Self> {
-        use rustix::fs::{Mode, OFlags, openat};
-        let handle = openat(
-            &self.handle,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
         Ok(Self {
-            handle: handle.into(),
+            handle: open_directory(&self.handle, name)?,
         })
     }
 
@@ -166,16 +179,28 @@ impl Directory {
     }
 
     pub(super) fn names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>> + use<>> {
+        use rustix::fs::Dir;
         use std::os::unix::ffi::OsStringExt;
-        Ok(
-            rustix::fs::Dir::read_from(&self.handle)?.filter_map(|result| match result {
-                Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
-                Ok(entry) => Some(Ok(OsString::from_vec(
-                    entry.file_name().to_bytes().to_vec(),
-                ))),
-                Err(error) => Some(Err(error.into())),
-            }),
-        )
+        #[cfg(target_os = "linux")]
+        let entries = {
+            use rustix::fs::{Mode, OFlags, openat};
+            // A directory in the scan needs read access only when enumerated.
+            Dir::new(openat(
+                &self.handle,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let entries = Dir::read_from(&self.handle)?;
+        Ok(entries.filter_map(|result| match result {
+            Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
+            Ok(entry) => Some(Ok(OsString::from_vec(
+                entry.file_name().to_bytes().to_vec(),
+            ))),
+            Err(error) => Some(Err(error.into())),
+        }))
     }
 
     pub(super) fn open_file(&self, name: &OsStr) -> io::Result<std::fs::File> {

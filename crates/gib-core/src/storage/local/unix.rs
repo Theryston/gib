@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, mkdirat, openat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, mkdirat, open, openat, unlinkat};
 
 use super::CreateOutcome;
 
@@ -20,7 +20,7 @@ pub(super) struct BoundRoot {
 impl BoundRoot {
     pub(super) fn new(path: &Path) -> io::Result<Self> {
         let mut base_path = PathBuf::from("/");
-        let mut base = File::open(&base_path)?;
+        let mut base = File::from(open(&base_path, traversal_flags(), Mode::empty())?);
         for component in path
             .strip_prefix("/")
             .map_err(io::Error::other)?
@@ -112,13 +112,37 @@ fn descend(root: &File, path: &Path, create: bool) -> io::Result<File> {
     Ok(directory)
 }
 
+fn traversal_flags() -> OFlags {
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(target_os = "linux")]
+fn open_for_io(directory: &File) -> io::Result<std::os::fd::OwnedFd> {
+    Ok(openat(
+        directory,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+fn sync_directory(directory: &File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return File::from(open_for_io(directory)?).sync_all();
+    #[cfg(not(target_os = "linux"))]
+    directory.sync_all()
+}
+
 fn open_directory(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let open = || openat(parent, name, flags, Mode::empty());
+    let open = || openat(parent, name, traversal_flags(), Mode::empty());
     let directory = match open() {
         Err(rustix::io::Errno::NOENT) if create => {
             match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
-                Ok(()) => parent.sync_all()?,
+                Ok(()) => sync_directory(parent)?,
                 Err(rustix::io::Errno::EXIST) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -130,7 +154,11 @@ fn open_directory(parent: &File, name: &OsStr, create: bool) -> io::Result<File>
 }
 
 pub(super) fn names(directory: &File) -> io::Result<Vec<OsString>> {
-    Dir::read_from(directory)?
+    #[cfg(target_os = "linux")]
+    let entries = Dir::new(open_for_io(directory)?)?;
+    #[cfg(not(target_os = "linux"))]
+    let entries = Dir::read_from(directory)?;
+    entries
         .filter_map(|entry| match entry {
             Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => None,
             Ok(entry) => Some(Ok(OsString::from_vec(
@@ -155,7 +183,7 @@ pub(super) fn open_file(parent: &File, name: &OsStr, flags: OFlags) -> io::Resul
 
 pub(super) fn remove_file(parent: &File, name: &OsStr) -> io::Result<()> {
     unlinkat(parent, name, AtFlags::empty())?;
-    parent.sync_all()
+    sync_directory(parent)
 }
 
 pub(super) fn create_file(
@@ -183,8 +211,8 @@ pub(super) fn create_file(
     })();
     let _ = unlinkat(parent, temporary.as_str(), AtFlags::empty());
     if matches!(result, Ok(CreateOutcome::Created)) {
-        parent.sync_all()?;
-        open_directory(parent, OsStr::new(".."), false)?.sync_all()?;
+        sync_directory(parent)?;
+        sync_directory(&open_directory(parent, OsStr::new(".."), false)?)?;
     }
     result
 }

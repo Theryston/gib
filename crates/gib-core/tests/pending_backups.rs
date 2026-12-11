@@ -6,6 +6,55 @@ use gib_core::{
     restore,
 };
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn backup_traverses_a_searchable_ancestor_without_requiring_directory_listing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ancestor = fixture.path().join("traverse");
+    let source = ancestor.join("source-parent/source");
+    let repository = ancestor.join("storage-parent/repository");
+    let target = fixture.path().join("restored");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file"), b"first contents").unwrap();
+    let storage = Storage::local(&repository).unwrap();
+    let first = gib_core::backup(BackupRequest::new(storage.clone(), &source))
+        .await
+        .unwrap();
+    fs::write(source.join("file"), b"replacement contents").unwrap();
+
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+    // A privileged test process can list even when the fixture denies listing.
+    if fs::read_dir(&ancestor).is_ok() {
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    assert!(repository.is_dir());
+    let result = gib_core::backup(BackupRequest::new(storage.clone(), &source)).await;
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+    let updated = result.unwrap();
+
+    let restored = restore(RestoreRequest::new(storage.clone(), "latest", &target))
+        .await
+        .unwrap();
+    assert_eq!(restored.snapshot_id, updated.snapshot_id);
+    assert_eq!(
+        fs::read(target.join("file")).unwrap(),
+        b"replacement contents"
+    );
+
+    let retained = fixture.path().join("retained");
+    restore(RestoreRequest::new(
+        storage,
+        first.snapshot_id.to_string(),
+        &retained,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(fs::read(retained.join("file")).unwrap(), b"first contents");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn backup_refuses_repository_replacement_after_scanning_and_preserves_the_snapshot() {
