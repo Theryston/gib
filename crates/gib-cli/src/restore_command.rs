@@ -1,10 +1,14 @@
+use std::cell::Cell;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use gib_core::storage::{StorageRegistrationError, canonical_storage_name};
-use gib_core::{Repository, RepositoryKey, RestorePlan, RestoreSnapshot, SnapshotError};
+use gib_core::{
+    Repository, RepositoryKey, RestoreOutcome, RestorePlan, RestoreSnapshot, SnapshotError,
+};
 use inquire::{Confirm, InquireError};
 
 use crate::command::{CommandError, CommandOutput};
@@ -69,6 +73,12 @@ pub(crate) fn command() -> Command {
             path("config")
                 .conflicts_with("no-config")
                 .help("Use this project configuration file"),
+        )
+        .arg(
+            Arg::new("progress")
+                .long("progress")
+                .action(ArgAction::SetTrue)
+                .help("Report progress before applying each selected entry"),
         )
         .arg(skip_project_config())
 }
@@ -177,7 +187,41 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
     } else if args.get_flag("overwrite") {
         plan = plan.with_overwrite();
     }
-    Ok(CommandOutput::SnapshotRestored(run(plan.execute())?))
+    Ok(CommandOutput::SnapshotRestored(run(execute(
+        mode,
+        plan,
+        args.get_flag("progress"),
+    ))?))
+}
+
+async fn execute(
+    mode: Mode,
+    plan: RestorePlan,
+    report: bool,
+) -> Result<RestoreOutcome, SnapshotError> {
+    let canceled = Cell::new(false);
+    let restore = plan.execute_with_progress(|progress| {
+        if canceled.get() {
+            return ControlFlow::Break(());
+        }
+        if report {
+            mode.present_restore_progress(progress);
+        }
+        ControlFlow::Continue(())
+    });
+    tokio::pin!(restore);
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(|source| SnapshotError::Io {
+                path: PathBuf::from("Restore interrupt handler"),
+                source,
+            })?;
+            canceled.set(true);
+            restore.await
+        }
+        result = &mut restore => result,
+    }
 }
 
 fn selection(mode: Mode, args: &ArgMatches) -> Result<Selection, CommandError> {

@@ -22,7 +22,10 @@ pub use pending::{
     PendingBackups, continue_backup, continue_backup_with_progress, pending_backups,
     pending_backups_with_access,
 };
-pub use restore::{RestorePlan, RestoreSnapshot, committed_snapshots, plan_restore, restore};
+pub use restore::{
+    RestorePhase, RestorePlan, RestoreProgress, RestoreSnapshot, committed_snapshots, plan_restore,
+    restore,
+};
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
 use std::collections::BTreeSet;
@@ -352,6 +355,8 @@ pub struct RestoreOutcome {
     pub file_count: u64,
     pub logical_bytes: u64,
     pub elapsed: Duration,
+    /// Whether execution stopped before applying all selected entries.
+    pub canceled: bool,
     /// Snapshot-relative paths installed or updated.
     pub restored_paths: Vec<PathBuf>,
     /// Snapshot-relative paths that already matched their applicable metadata and content.

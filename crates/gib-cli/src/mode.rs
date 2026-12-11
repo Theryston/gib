@@ -8,7 +8,7 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
-use gib_core::{BackupPhase, BackupProgress, PendingBackupStatus, SnapshotError};
+use gib_core::{BackupPhase, BackupProgress, PendingBackupStatus, RestoreProgress, SnapshotError};
 use inquire::validator::Validation;
 use inquire::{InquireError, Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Value, json};
@@ -199,6 +199,10 @@ impl Mode {
         result: Result<CommandOutput, CommandError>,
     ) -> ExitCode {
         match result {
+            Ok(CommandOutput::SnapshotRestored(outcome)) if outcome.canceled => {
+                self.present_restore_failure(&outcome);
+                ExitCode::from(130)
+            }
             Ok(CommandOutput::SnapshotRestored(outcome)) if !outcome.failures.is_empty() => {
                 self.present_restore_failure(&outcome);
                 ExitCode::FAILURE
@@ -258,6 +262,29 @@ impl Mode {
                 write_json(io::stdout().lock(), "progress", json!(progress))
             }
             Self::Json => {}
+        }
+    }
+
+    pub(crate) fn present_restore_progress(self, progress: RestoreProgress<'_>) {
+        let mut stdout = io::stdout().lock();
+        match self {
+            Self::Interactive => {
+                if let Some(path) = progress.path {
+                    let _ = writeln!(stdout, "Restoring {}", path.display());
+                } else {
+                    let _ = writeln!(stdout, "Preparing restore");
+                }
+            }
+            Self::Json => write_json(
+                stdout,
+                "progress",
+                json!({
+                    "phase": progress.phase,
+                    "path": progress.path.map(|path| path.to_string_lossy()),
+                    "file_count": progress.file_count,
+                    "logical_bytes": progress.logical_bytes,
+                }),
+            ),
         }
     }
 
@@ -466,6 +493,9 @@ impl Mode {
         let mut stderr = io::stderr().lock();
         match self {
             Self::Interactive => {
+                if outcome.canceled {
+                    let _ = writeln!(stderr, "Restore canceled");
+                }
                 for failure in &outcome.failures {
                     let _ = writeln!(
                         stderr,
@@ -487,14 +517,18 @@ impl Mode {
                 }
             }
             Self::Json => {
-                let first = &outcome.failures[0];
-                let (code, message) = if outcome.failures.len() == 1 {
-                    (first.error.code(), first.error.to_string())
+                let status = if outcome.canceled {
+                    "restore_canceled"
                 } else {
-                    (
+                    "restore_failed"
+                };
+                let (code, message) = match outcome.failures.as_slice() {
+                    _ if outcome.canceled => ("restore_canceled", "Restore canceled".to_owned()),
+                    [failure] => (failure.error.code(), failure.error.to_string()),
+                    failures => (
                         "restore_entries_failed",
-                        format!("{} restore entries failed", outcome.failures.len()),
-                    )
+                        format!("{} restore entries failed", failures.len()),
+                    ),
                 };
                 let failures: Vec<_> = outcome
                     .failures
@@ -514,7 +548,7 @@ impl Mode {
                     json!({
                         "code": code,
                         "message": message,
-                        "status": "restore_failed",
+                        "status": status,
                         "repository_id": outcome.repository_id,
                         "snapshot_id": outcome.snapshot_id,
                         "restored_paths": display_paths(&outcome.restored_paths),

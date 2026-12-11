@@ -101,3 +101,58 @@ async fn restores_each_reviewed_hardlink_name_without_updating_unselected_names(
         0o644
     );
 }
+
+#[tokio::test]
+async fn canceling_restore_preserves_unstarted_entries_and_reports_installed_files() {
+    use std::ops::ControlFlow;
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    let untouched = temp.path().join("untouched");
+    let storage = Storage::local(temp.path().join("repository")).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("a"), b"saved first").unwrap();
+    fs::write(source.join("b"), b"saved second").unwrap();
+    fs::write(target.join("a"), b"original first").unwrap();
+    fs::write(target.join("b"), b"original second").unwrap();
+    let snapshot = backup(BackupRequest::new(storage.clone(), &source))
+        .await
+        .unwrap();
+
+    let plan = plan_restore(RestoreRequest::new(storage.clone(), "latest", &untouched))
+        .await
+        .unwrap();
+    let canceled = plan
+        .execute_with_progress(|_| ControlFlow::Break(()))
+        .await
+        .unwrap();
+    assert!(canceled.canceled);
+    assert!(canceled.restored_paths.is_empty());
+    assert!(!untouched.exists());
+
+    let plan = plan_restore(RestoreRequest::new(storage, "latest", &target))
+        .await
+        .unwrap();
+    let canceled = plan
+        .with_overwrite()
+        .execute_with_progress(|event| {
+            if event.path == Some(Path::new("b")) {
+                assert_eq!(event.file_count, 1);
+                assert_eq!(fs::read(target.join("a")).unwrap(), b"saved first");
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await
+        .unwrap();
+    assert!(canceled.canceled);
+    assert_eq!(canceled.snapshot_id, snapshot.snapshot_id);
+    assert_eq!(canceled.restored_paths, &[Path::new("a")]);
+    assert_eq!(canceled.file_count, 1);
+    assert!(canceled.failures.is_empty());
+    assert_eq!(fs::read(target.join("b")).unwrap(), b"original second");
+}

@@ -1382,6 +1382,59 @@ fn excludes_its_exact_temporary_file_when_the_source_contains_temp_storage() {
 
 #[cfg(unix)]
 #[test]
+fn an_interrupted_cli_restore_finishes_the_current_file_and_preserves_the_next_one() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    let target = fixture.root().join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let length = 64 * 1024 * 1024;
+    fs::File::create(source.join("a"))
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    fs::write(source.join("b"), b"saved second").unwrap();
+    fs::write(target.join("a"), b"original first").unwrap();
+    fs::write(target.join("b"), b"original second").unwrap();
+    let saved = fixture.backup();
+
+    let mut child = fixture
+        .restore("latest", &target)
+        .args(["--overwrite", "--progress"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let progress = BufReader::new(child.stdout.take().unwrap());
+    let restoring_first = progress
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .any(|event| event["type"] == "progress" && event["data"]["path"] == "a");
+    assert!(restoring_first);
+    kill_process(
+        Pid::from_raw(child.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["data"]["code"], "restore_canceled");
+    assert_eq!(error["data"]["snapshot_id"], saved["snapshot_id"]);
+    assert_eq!(error["data"]["restored_paths"], serde_json::json!(["a"]));
+    assert_eq!(error["data"]["failures"], serde_json::json!([]));
+    assert_eq!(fs::metadata(target.join("a")).unwrap().len(), length);
+    assert_eq!(fs::read(target.join("b")).unwrap(), b"original second");
+}
+
+#[cfg(unix)]
+#[test]
 fn continues_an_interrupted_cli_backup_with_current_source() {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;

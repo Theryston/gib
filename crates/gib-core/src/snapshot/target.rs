@@ -6,6 +6,7 @@ mod metadata;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
@@ -14,12 +15,16 @@ use self::fs::{Anchor, Directory, EntryState, Fingerprint, Temporary, fingerprin
 use self::metadata::Projection;
 use super::format::{Digest, EntryKind, Tree, native_component};
 use super::native::EntryMetadata;
-use super::{RestoreFailure, RestoreWarning, RestoreWarningKind, SnapshotError, at, locator, pack};
+use super::{
+    RestoreFailure, RestorePhase, RestoreProgress, RestoreWarning, RestoreWarningKind,
+    SnapshotError, at, locator, pack,
+};
 use crate::Storage;
 use crate::storage::PackCache;
 
 #[derive(Default)]
 pub(super) struct Applied {
+    pub canceled: bool,
     pub file_count: u64,
     pub logical_bytes: u64,
     pub restored_paths: Vec<PathBuf>,
@@ -29,6 +34,32 @@ pub(super) struct Applied {
 }
 
 impl Applied {
+    async fn proceed(
+        &self,
+        report: &mut impl FnMut(RestoreProgress<'_>) -> ControlFlow<()>,
+        phase: RestorePhase,
+        path: Option<&Path>,
+    ) -> bool {
+        tokio::task::consume_budget().await;
+        report(RestoreProgress {
+            phase,
+            path,
+            file_count: self.file_count,
+            logical_bytes: self.logical_bytes,
+        })
+        .is_continue()
+    }
+
+    fn stop(mut self, directories: Vec<(PathBuf, EntryMetadata, bool)>) -> Self {
+        self.canceled = true;
+        self.restored_paths.extend(
+            directories
+                .into_iter()
+                .filter_map(|(path, _, created)| created.then_some(path)),
+        );
+        self
+    }
+
     fn failure(&mut self, path: PathBuf, error: SnapshotError) {
         self.failures.push(RestoreFailure { path, error });
     }
@@ -163,6 +194,7 @@ impl RestorePlan {
         storage: &Storage,
         locator: &mut locator::Reader<'_>,
         overwrite: bool,
+        report: &mut impl FnMut(RestoreProgress<'_>) -> ControlFlow<()>,
     ) -> Result<Applied, SnapshotError> {
         if !overwrite && let Some(path) = self.collisions.first() {
             return Err(SnapshotError::io(self.target.join(path), collision()));
@@ -181,11 +213,14 @@ impl RestorePlan {
                 return Err(SnapshotError::io(self.target.join(path), fs::changed()));
             }
         }
+        let mut outcome = self.outcome;
+        if !outcome.proceed(report, RestorePhase::Preparing, None).await {
+            return Ok(outcome.stop(Vec::new()));
+        }
         let root = match existing {
             Some(root) => root,
             None => at(&self.target, self.anchor.create_target(&self.target))?,
         };
-        let mut outcome = self.outcome;
         let mut directories = Vec::new();
         let mut destination = Destination {
             path: &self.target,
@@ -193,6 +228,12 @@ impl RestorePlan {
             root,
         };
         for (path, metadata) in self.directories {
+            if !outcome
+                .proceed(report, RestorePhase::Directory, Some(&path))
+                .await
+            {
+                return Ok(outcome.stop(directories));
+            }
             let (parent, name) = location(&path);
             let absolute = self.target.join(&path);
             let result = destination
@@ -214,6 +255,12 @@ impl RestorePlan {
         // count. Reviewed siblings may use exactly that observed transition.
         let mut unlinked: BTreeMap<_, (Fingerprint, Fingerprint)> = BTreeMap::new();
         for file in self.files {
+            if !outcome
+                .proceed(report, RestorePhase::File, Some(&file.path))
+                .await
+            {
+                return Ok(outcome.stop(directories));
+            }
             if !matches!(
                 self.observed[&file.path],
                 Some(EntryState::File(_) | EntryState::Missing)
@@ -257,6 +304,12 @@ impl RestorePlan {
             .map(|link| (link.path.as_path(), link.target.as_path()))
             .collect();
         for link in &self.links {
+            if !outcome
+                .proceed(report, RestorePhase::SymbolicLink, Some(&link.path))
+                .await
+            {
+                return Ok(outcome.stop(directories));
+            }
             match install_link(
                 &destination,
                 link,
@@ -268,7 +321,14 @@ impl RestorePlan {
             }
         }
 
-        for (path, metadata, created) in directories.into_iter().rev() {
+        while let Some((path, ..)) = directories.last() {
+            if !outcome
+                .proceed(report, RestorePhase::DirectoryMetadata, Some(path))
+                .await
+            {
+                return Ok(outcome.stop(directories));
+            }
+            let (path, metadata, created) = directories.pop().expect("pending directory metadata");
             let absolute = self.target.join(&path);
             let result = (|| {
                 let directory = at(&absolute, destination.open(&path))?;
