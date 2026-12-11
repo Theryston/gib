@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use gib_core::{Repository, RepositoryAccess, RepositoryProtection, Storage};
@@ -13,7 +13,7 @@ use crate::snapshot_command::run;
 use crate::terminal::prompt_render;
 
 pub(crate) const PASSWORD_FILE: &str = "password-file";
-const MAX_PASSWORD_SIZE: usize = 4096;
+const MAX_PASSWORD_SIZE: usize = RepositoryAccess::MAX_PASSWORD_BYTES;
 
 pub(crate) fn repository_access(
     mode: Mode,
@@ -61,7 +61,7 @@ pub(crate) fn repository_access(
     Ok(access.with_password(password.into_bytes()))
 }
 
-fn read_password_file(path: &PathBuf) -> Result<Vec<u8>, CommandError> {
+fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
     let mut bytes = Zeroizing::new(Vec::new());
     let unreadable = |_| CommandError::Usage("Could not read --password-file".into());
     let limit = (MAX_PASSWORD_SIZE + 3) as u64;

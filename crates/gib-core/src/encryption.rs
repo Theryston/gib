@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::{fmt, io};
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::AeadInPlace};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -14,7 +14,6 @@ const TAG_SIZE: usize = 16;
 pub(crate) const FRAME_SIZE: usize = NONCE_SIZE + TAG_SIZE;
 const KDF_V1: u8 = 1;
 pub(crate) const ENVELOPE_SIZE: usize = 1 + SALT_SIZE + KEY_SIZE + FRAME_SIZE;
-pub(crate) const MAX_PASSWORD_SIZE: usize = 4096;
 pub(crate) const METADATA_MAGIC: &[u8] = b"GIBAEAD\x01";
 
 /// Password and initialization intent supplied by the application.
@@ -25,6 +24,9 @@ pub struct RepositoryAccess {
 }
 
 impl RepositoryAccess {
+    /// Largest password accepted by the versioned repository unlock.
+    pub const MAX_PASSWORD_BYTES: usize = 4096;
+
     /// Requires encrypted protection if this operation initializes a repository.
     pub fn encrypt_on_creation(mut self) -> Self {
         self.create_encrypted = true;
@@ -140,9 +142,13 @@ fn wrapping_cipher(password: &[u8], salt: &[u8]) -> io::Result<XChaCha20Poly1305
     // Version 1 fixes the Argon2id v1.3 profile to RFC 9106's second option.
     // The repository cannot choose memory, time or parallelism at unlock.
     let params = Params::new(64 * 1024, 3, 4, Some(KEY_SIZE)).expect("valid Argon2id profile");
+    let count = params.block_count();
+    let mut blocks = Zeroizing::new(Vec::<Block>::new());
+    blocks.try_reserve_exact(count).map_err(io::Error::other)?;
+    blocks.resize(count, Block::default());
     let mut key = Zeroizing::new([0; KEY_SIZE]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password, salt, &mut key[..])
+        .hash_password_into_with_memory(password, salt, &mut key[..], &mut blocks[..])
         .map_err(|_| io::Error::other("repository key derivation failed"))?;
     Ok(XChaCha20Poly1305::new((&*key).into()))
 }

@@ -277,7 +277,7 @@ fn checked_password(
     let location = || storage.location().to_owned();
     match access.passphrase() {
         Some(password)
-            if !password.is_empty() && password.len() <= encryption::MAX_PASSWORD_SIZE =>
+            if !password.is_empty() && password.len() <= RepositoryAccess::MAX_PASSWORD_BYTES =>
         {
             Ok(Arc::clone(
                 access.password.as_ref().expect("password is present"),
@@ -352,10 +352,12 @@ async fn has_legacy_data(storage: &Storage) -> Result<bool, RepositoryError> {
     if !storage.backend.supports_snapshot_publication() {
         return Ok(false);
     }
-    let mut keys = vec!["generation-00000000000000000001".to_owned()];
     if let Some(bytes) = storage
         .backend
-        .read_prefix(&keys[0], encryption::METADATA_MAGIC.len())
+        .read_prefix(
+            "generation-00000000000000000001",
+            encryption::METADATA_MAGIC.len(),
+        )
         .await
         .map_err(|source| RepositoryError::io(storage, source))?
     {
@@ -364,7 +366,7 @@ async fn has_legacy_data(storage: &Storage) -> Result<bool, RepositoryError> {
         }
         return Ok(true);
     }
-    keys = storage
+    let keys = storage
         .backend
         .list_keys("pending/")
         .await
@@ -471,7 +473,7 @@ impl fmt::Display for RepositoryError {
             Self::InvalidPassword { location } => write!(
                 formatter,
                 "Repository passwords must contain 1 to {} bytes at {location}",
-                encryption::MAX_PASSWORD_SIZE
+                RepositoryAccess::MAX_PASSWORD_BYTES
             ),
             Self::AuthenticationFailed { location } => write!(
                 formatter,

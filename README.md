@@ -62,7 +62,17 @@ The WebDAV CLI integration suite can start a pinned rclone server on loopback, m
 cargo test -p gib-cli --test webdav_registration backs_up_and_restores_retained_webdav_snapshots_after_provider_restart -- --ignored
 ```
 
-Repository initialization belongs to the core. The backup flow will call `Repository::init` with the selected destination storage to open or create a repository. The metadata format is versioned independently of the Cargo packages.
+A new backup repository is clear by default. Start the first backup with
+`gib backup --storage local --key work --encrypt --password-file ./repository-password`
+to create an encrypted repository. Interactive mode prompts for a hidden password and
+its confirmation when no file is supplied. Use `--password-file -` to read from stdin.
+Supply the password when opening the repository for later backups, pending operations,
+continuation and restore. Existing clear repositories reject a password or an encryption
+request.
+
+Encrypted repositories keep their snapshot contents and metadata protected in storage.
+Their historical catalog runs in memory, and their backup skips the persistent source
+cache. Repository passwords are independent of credentials used to reach S3 or WebDAV.
 
 `Repository` uses the storage adapter for bounded reads and conditional object creation. The Local adapter is always available. Rust consumers can enable the `s3` and `webdav` features independently. The CLI enables both.
 
