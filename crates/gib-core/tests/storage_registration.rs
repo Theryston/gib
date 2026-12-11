@@ -42,6 +42,9 @@ async fn selects_distinct_repositories_under_a_destination_separate_from_the_sou
 fn stages_a_validated_candidate_and_warns_using_its_canonical_name() {
     let destination = tempfile::tempdir().unwrap();
     let mut registry = StorageRegistry::new(["Casa"]).unwrap();
+    let missing = destination.path().join("missing");
+    assert!(ValidatedStorage::local(missing.to_str().unwrap()).is_err());
+    assert!(!missing.exists());
     let candidate = ValidatedStorage::local(destination.path().to_str().unwrap()).unwrap();
     let mut warned = false;
     let (registration, previous_key) = registry

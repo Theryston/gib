@@ -3,12 +3,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
-use gib_core::storage::{StorageRegistration, StorageSettings, WebDavSettings};
+use gib_core::storage::{StorageRegistration, StorageSettings, ValidatedStorage, WebDavSettings};
 use gib_core::{Repository, RepositoryError};
 
 #[path = "support/webdav.rs"]
 mod webdav;
 use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
+
+#[tokio::test]
+async fn read_only_validation_leaves_a_missing_collection_untouched() {
+    let server = Server::start(|request| {
+        assert_eq!(request.method, "PROPFIND");
+        Reply::new("404 Not Found", [])
+    });
+    let settings = WebDavSettings::new(&server.url("/missing/"), USERNAME, PASSWORD).unwrap();
+    assert!(ValidatedStorage::webdav(settings).await.is_err());
+    assert_eq!(server.stop().len(), 1);
+}
 
 #[tokio::test]
 async fn initializes_and_reopens_independent_repositories_under_a_webdav_collection() {

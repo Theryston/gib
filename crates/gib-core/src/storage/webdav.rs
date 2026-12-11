@@ -27,13 +27,31 @@ pub struct WebDavSettings {
 }
 
 impl ValidatedStorage {
-    /// Verifies read access to the collection without modifying it.
+    /// Checks read access to an existing collection without modifying it.
     pub async fn webdav(settings: WebDavSettings) -> Result<Self, StorageRegistrationError> {
-        settings
-            .validate_access()
-            .await
-            .map_err(StorageRegistrationError::WebDavAccess)?;
-        Ok(Self(StorageSettings::WebDav(settings)))
+        Self::webdav_collection(settings, false).await
+    }
+
+    /// Creates any missing collections and verifies read access to the destination.
+    pub async fn prepare_webdav(
+        settings: WebDavSettings,
+    ) -> Result<Self, StorageRegistrationError> {
+        Self::webdav_collection(settings, true).await
+    }
+
+    async fn webdav_collection(
+        settings: WebDavSettings,
+        create_missing: bool,
+    ) -> Result<Self, StorageRegistrationError> {
+        let server =
+            WebDavStorage::new(settings).map_err(StorageRegistrationError::WebDavAccess)?;
+        if create_missing {
+            server.ensure_collection().await
+        } else {
+            server.verify_collection(&server.settings.root).await
+        }
+        .map_err(StorageRegistrationError::WebDavAccess)?;
+        Ok(Self(StorageSettings::WebDav(server.settings)))
     }
 }
 
@@ -108,13 +126,46 @@ impl WebDavSettings {
             WebDavStorage::new(settings).map_err(StorageRegistrationError::WebDavAccess)?,
         ))
     }
+}
 
-    async fn validate_access(&self) -> io::Result<()> {
-        let server = WebDavStorage::new(self.clone())?;
+impl WebDavStorage {
+    async fn ensure_collection(&self) -> io::Result<()> {
+        let mut location = self.settings.root.clone();
+        let mut missing = Vec::new();
+        loop {
+            match self.verify_collection(&location).await {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound && location.path() != "/" => {
+                    missing.push(location.clone());
+                    location
+                        .path_segments_mut()
+                        .expect("HTTP URL is hierarchical")
+                        .pop_if_empty()
+                        .pop()
+                        .push("");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        for location in missing.into_iter().rev() {
+            match self.create_collection(location.clone()).await? {
+                StatusCode::CREATED => {}
+                // A concurrent request can create the collection after the probe.
+                StatusCode::METHOD_NOT_ALLOWED => self.verify_collection(&location).await?,
+                status => return Err(status_error("collection creation", status)),
+            }
+        }
+        self.verify_collection(&self.settings.root).await
+    }
+
+    async fn verify_collection(&self, location: &Url) -> io::Result<()> {
         let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
         let response = send(
-            server
-                .request(method, self.root.clone())
+            self.request(method, location.clone())
                 .header("Depth", "0")
                 .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
                 .body(PROPFIND_BODY),
@@ -141,13 +192,40 @@ impl WebDavSettings {
                 )
             })?;
         let root = xml.root_element();
-        if root.has_tag_name((DAV, "multistatus"))
-            && root
+        let mut found_file = false;
+        let mut resource_status = None;
+        if root.has_tag_name((DAV, "multistatus")) {
+            let responses = root
                 .children()
                 .filter(|node| node.has_tag_name((DAV, "response")))
-                .any(|node| self.confirms_collection(node))
-        {
-            return Ok(());
+                .filter(|node| {
+                    child_text(*node, "href")
+                        .is_some_and(|href| is_collection_href(location, href.trim()))
+                });
+            for response in responses {
+                for resource in response
+                    .children()
+                    .filter(|node| node.has_tag_name((DAV, "propstat")))
+                    .filter_map(successful_resource_type)
+                {
+                    if child(resource, "collection").is_some() {
+                        return Ok(());
+                    }
+                    found_file = true;
+                }
+                if let Some(status) = dav_status(response).filter(|status| !status.is_success()) {
+                    resource_status = Some(status);
+                }
+            }
+        }
+        if found_file {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "the WebDAV destination is not a collection",
+            ));
+        }
+        if let Some(status) = resource_status {
+            return Err(status_error("collection verification", status));
         }
 
         Err(io::Error::new(
@@ -156,12 +234,10 @@ impl WebDavSettings {
         ))
     }
 
-    fn confirms_collection(&self, response: Node<'_, '_>) -> bool {
-        child_text(response, "href").is_some_and(|href| is_collection_href(&self.root, href.trim()))
-            && response
-                .children()
-                .filter(|node| node.has_tag_name((DAV, "propstat")))
-                .any(is_collection_property)
+    async fn create_collection(&self, location: Url) -> io::Result<StatusCode> {
+        let method = Method::from_bytes(b"MKCOL").expect("valid WebDAV method");
+        let response = send(self.request(method, location)).await?;
+        Ok(response.status())
     }
 }
 
@@ -243,22 +319,20 @@ fn child_text(node: Node<'_, '_>, name: &str) -> Option<String> {
     )
 }
 
-fn is_collection_property(propstat: Node<'_, '_>) -> bool {
-    let successful = child_text(propstat, "status").is_some_and(|status| {
-        let mut fields = status.split_ascii_whitespace();
-        fields
-            .next()
-            .is_some_and(|version| version.starts_with("HTTP/"))
-            && fields
-                .next()
-                .and_then(|code| StatusCode::from_bytes(code.as_bytes()).ok())
-                .is_some_and(|code| code.is_success())
-    });
-    successful
-        && child(propstat, "prop")
-            .and_then(|prop| child(prop, "resourcetype"))
-            .and_then(|resource| child(resource, "collection"))
-            .is_some()
+fn successful_resource_type<'a, 'input>(propstat: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    if !dav_status(propstat).is_some_and(|status| status.is_success()) {
+        return None;
+    }
+    child(propstat, "prop").and_then(|prop| child(prop, "resourcetype"))
+}
+
+fn dav_status(node: Node<'_, '_>) -> Option<StatusCode> {
+    let status = child_text(node, "status")?;
+    let mut fields = status.split_ascii_whitespace();
+    if !fields.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    StatusCode::from_bytes(fields.next()?.as_bytes()).ok()
 }
 
 struct WebDavStorage {
@@ -329,9 +403,7 @@ impl StorageBackend for WebDavStorage {
         if status == StatusCode::CONFLICT {
             // A PUT with a missing parent returns 409. Concurrent initializers
             // can both discover this before one of them creates the collection.
-            let mkcol = Method::from_bytes(b"MKCOL").expect("valid WebDAV method");
-            let response = send(self.request(mkcol, self.settings.root.clone())).await?;
-            match response.status() {
+            match self.create_collection(self.settings.root.clone()).await? {
                 StatusCode::CREATED | StatusCode::METHOD_NOT_ALLOWED => {}
                 status => return Err(status_error("collection creation", status)),
             }

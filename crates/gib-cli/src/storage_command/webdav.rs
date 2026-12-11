@@ -10,7 +10,7 @@ pub(super) fn arguments() -> [Arg; 3] {
         SensitiveOption::Url
             .argument()
             .value_name("URL")
-            .help("WebDAV collection URL"),
+            .help("WebDAV collection URL (created if missing)"),
         SensitiveOption::Username
             .argument()
             .value_name("USERNAME")
@@ -57,5 +57,5 @@ fn probe(mode: Mode, matches: &ArgMatches) -> Result<ValidatedStorage, CommandEr
     )?;
 
     let settings = WebDavSettings::new(&url, &username, &password)?;
-    validate(ValidatedStorage::webdav(settings))
+    validate(ValidatedStorage::prepare_webdav(settings))
 }

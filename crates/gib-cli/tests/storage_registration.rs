@@ -38,6 +38,16 @@ fn registers_a_relative_local_path_without_touching_the_destination() {
     );
 }
 
+#[test]
+fn creates_a_nested_local_path_from_home_for_a_flag_invocation() {
+    let home = tempfile::tempdir().unwrap();
+    let destination = home.path().join("Missing folder").join("révisions");
+    let output = add(home.path(), "Casa", "~/Missing folder/révisions");
+    assert_eq!(success(output)["path"], json!(destination));
+    assert!(destination.is_dir());
+    assert!(fs::read_dir(destination).unwrap().next().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn local_registration_requires_directory_search_access_and_can_run_without_write_access() {
@@ -54,7 +64,7 @@ fn local_registration_requires_directory_search_access_and_can_run_without_write
             errors(&output)[0]["data"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("could not read the Local directory")
+                .contains("could not prepare the Local directory")
         );
         assert!(!home.path().join(".gib").exists());
     }
@@ -128,6 +138,13 @@ fn lists_manual_and_added_registrations_in_order_and_removes_offline() {
         success(remove("ZEBRA")),
         json!({"name": "zebra", "removed": true})
     );
+    let diagnostic = errors(&remove("zebra"));
+    assert!(
+        diagnostic[0]["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not registered")
+    );
     assert_eq!(
         success(remove("a_ROOT-3")),
         json!({"name": "a_root-3", "removed": true})
@@ -140,7 +157,7 @@ fn lists_manual_and_added_registrations_in_order_and_removes_offline() {
         diagnostic[0]["data"]["message"]
             .as_str()
             .unwrap()
-            .contains("not registered")
+            .contains("No storage destinations are registered")
     );
 
     let saved = fs::read_to_string(config).unwrap();
@@ -191,8 +208,8 @@ fn rejects_invalid_inputs_and_preserves_an_existing_registration() {
         ("cásá", "backups", "--name"),
         ("bad/name", "backups", "--name"),
         ("casa", "", "--path"),
-        ("casa", "missing", "--path"),
         ("casa", "file", "--path"),
+        ("casa", "file/child", "--path"),
     ] {
         let output = add(home.path(), name, path);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -207,7 +224,6 @@ fn rejects_invalid_inputs_and_preserves_an_existing_registration() {
         );
         assert_eq!(fs::read_to_string(&config).unwrap(), contents);
     }
-    assert!(!home.path().join("missing").exists());
     assert_eq!(
         fs::read_to_string(home.path().join("file")).unwrap(),
         "ordinary file"

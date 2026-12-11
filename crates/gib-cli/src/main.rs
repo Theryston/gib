@@ -3,6 +3,7 @@ mod mode;
 mod preferences;
 mod storage_command;
 mod storage_preferences;
+mod terminal;
 
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;

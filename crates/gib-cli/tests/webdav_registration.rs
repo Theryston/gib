@@ -83,6 +83,81 @@ fn registers_a_webdav_collection_read_only_then_lists_and_removes_it_offline() {
     assert_eq!(fs::read_to_string(existing).unwrap(), "existing content");
 }
 
+#[test]
+fn creates_missing_webdav_collections_from_the_existing_parent() {
+    use std::collections::BTreeSet;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut collections = BTreeSet::from(["/vault/".to_owned()]);
+    let server = Server::start(move |request| {
+        assert_eq!(request.header("Authorization"), Some(BASIC_AUTH));
+        match request.method.as_str() {
+            "PROPFIND" if collections.contains(&request.path) => {
+                Reply::new("207 Multi-Status", collection_xml(&request.path))
+            }
+            "PROPFIND" if request.path.ends_with("/r%C3%A9visions/") => Reply::new(
+                "207 Multi-Status",
+                format!(
+                    r#"<multistatus xmlns="DAV:"><response><href>{}</href><status>HTTP/1.1 404 Not Found</status></response></multistatus>"#,
+                    request.path
+                ),
+            ),
+            "PROPFIND" => Reply::new("404 Not Found", []),
+            "MKCOL" => {
+                let (parent, _) = request.path.trim_end_matches('/').rsplit_once('/').unwrap();
+                assert!(collections.contains(&format!("{parent}/")));
+                assert!(collections.insert(request.path.clone()));
+                Reply::new("201 Created", [])
+            }
+            method => panic!("unexpected registration request: {method}"),
+        }
+    });
+    let collection = "/vault/night%20backups/r%C3%A9visions/";
+    let url = server.url(collection);
+    assert_eq!(success(add_webdav(home.path(), &url, PASSWORD))["url"], url);
+    let replacement = add_webdav(home.path(), &url, PASSWORD);
+    assert!(replacement.status.success(), "{replacement:?}");
+    let result: Value = serde_json::from_slice(&replacement.stdout).unwrap();
+    assert_eq!(result["data"]["url"], url);
+    let warning: Value = serde_json::from_slice(&replacement.stderr).unwrap();
+    assert_eq!(warning["data"]["code"], "storage_replaced");
+    let requests = server.stop();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("PROPFIND", collection),
+            ("PROPFIND", "/vault/night%20backups/"),
+            ("PROPFIND", "/vault/"),
+            ("MKCOL", "/vault/night%20backups/"),
+            ("MKCOL", collection),
+            ("PROPFIND", collection),
+            ("PROPFIND", collection),
+        ]
+    );
+}
+
+#[test]
+fn refuses_a_webdav_file_without_trying_to_replace_it() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::start(|request| {
+        assert_eq!(request.method, "PROPFIND");
+        let file = collection_xml(&request.path).replace("<collection/>", "");
+        Reply::new("207 Multi-Status", file)
+    });
+    let output = add_webdav(home.path(), &server.url("/vault/file"), PASSWORD);
+    assert!(
+        diagnostic(&output)["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a collection")
+    );
+    assert!(!home.path().join(".gib").exists());
+    assert_eq!(server.stop().len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn removing_an_offline_registration_updates_a_symlinked_preferences_file() {

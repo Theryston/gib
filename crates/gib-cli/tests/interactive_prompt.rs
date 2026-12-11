@@ -119,23 +119,103 @@ fn nonterminal_stdin_disables_color_when_output_is_a_terminal() {
 }
 
 #[test]
-fn corrects_a_missing_local_storage_path_in_the_prompt() {
+fn selects_local_and_corrects_a_file_path_to_create_nested_directories() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir(home.path().join("backups")).unwrap();
+    std::fs::write(home.path().join("backup"), "existing file").unwrap();
     let mut terminal = Terminal::spawn_with(home.path(), &["storage", "add"], |command| {
         command.current_dir(home.path());
     });
 
     terminal.wait_for("Storage name");
     terminal.send("Casa\r");
-    terminal.wait_for("Storage type");
-    terminal.send("local\r");
+    terminal.wait_for_after("Storage type", "WebDAV");
+    terminal.send("\r");
     terminal.wait_for("Local directory");
     terminal.send("backup\r");
-    terminal.wait_for("could not read the Local directory");
-    terminal.send("s\r");
+    terminal.wait_for("the destination is not a directory");
+    terminal.send("s/révisions de nuit\r");
     terminal.wait_for("Registered storage casa");
     assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(home.path().join("backups/révisions de nuit").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("backup")).unwrap(),
+        "existing file"
+    );
+}
+
+#[test]
+fn selects_a_registered_destination_to_remove_and_errors_on_an_empty_list() {
+    let home = tempfile::tempdir().unwrap();
+    let mut empty = Terminal::spawn(home.path(), &["storage", "remove"]);
+    assert_eq!(empty.finish().code(), Some(1), "{}", empty.output());
+    assert!(
+        empty
+            .output()
+            .contains("No storage destinations are registered")
+    );
+    assert!(!empty.output().contains("Storage to remove"));
+
+    let config = home.path().join(".gib/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let alpha = home.path().join("alpha");
+    let bravo = home.path().join("bravo");
+    std::fs::create_dir(&bravo).unwrap();
+    std::fs::write(bravo.join("keep"), "repository data").unwrap();
+    std::fs::write(&config, format!(
+        "[storage.alpha]\ntype = 'local'\npath = {alpha:?}\n[storage.bravo]\ntype = 'local'\npath = {bravo:?}\n"
+    )).unwrap();
+
+    let mut terminal = Terminal::spawn(home.path(), &["storage", "remove"]);
+    terminal.wait_for_after("Storage to remove", "bravo");
+    terminal.send("\x1b[B\r");
+    terminal.wait_for("Removed storage registration bravo");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    let saved = std::fs::read_to_string(config).unwrap();
+    assert!(saved.contains("storage.alpha"));
+    assert!(!saved.contains("storage.bravo"));
+    assert_eq!(
+        std::fs::read_to_string(bravo.join("keep")).unwrap(),
+        "repository data"
+    );
+}
+
+#[test]
+fn renders_the_storage_list_with_brand_color_and_reflows_long_destinations() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".gib/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let destination = home
+        .path()
+        .join("révisions-de-nuit")
+        .join("projeto-com-um-caminho-longo");
+    std::fs::write(
+        config,
+        format!("[storage.backups]\ntype = 'local'\npath = {destination:?}\n"),
+    )
+    .unwrap();
+
+    let mut wide = Terminal::spawn_with(home.path(), &["storage", "list"], |command| {
+        command
+            .env_remove("NO_COLOR")
+            .env("COLORTERM", "truecolor")
+            .env("COLORFGBG", "15;0");
+    });
+    assert!(wide.finish().success(), "{}", wide.output());
+    let output = wide.output();
+    assert!(output.contains("\x1b[38;2;178;167;255m"));
+    assert!(output.contains("Storage destinations"));
+    assert!(output.contains("1 registered"));
+    assert!(output.contains("DESTINATION"));
+
+    let mut narrow = Terminal::spawn_with_width(home.path(), &["storage", "list"], 34, |_| {});
+    assert!(narrow.finish().success(), "{}", narrow.output());
+    let output = narrow.output();
+    let (_, path_lines) = output.split_once("backups  Local\r\n").unwrap();
+    assert_eq!(
+        path_lines.lines().map(str::trim_start).collect::<String>(),
+        destination.to_str().unwrap()
+    );
+    assert!(!output.contains('\x1b'));
 }
 
 #[test]
@@ -253,7 +333,7 @@ fn retries_a_prompted_webdav_password_after_the_server_rejects_it() {
 }
 
 #[test]
-fn retries_a_prompted_webdav_url_after_collection_probe_failure() {
+fn selects_webdav_and_retries_a_prompted_url_after_probe_failure() {
     use webdav::{BASIC_AUTH, PASSWORD, Reply, Server, USERNAME, collection_xml};
 
     let home = tempfile::tempdir().unwrap();
@@ -262,7 +342,7 @@ fn retries_a_prompted_webdav_url_after_collection_probe_failure() {
         if request.path == "/vault/" {
             Reply::new("207 Multi-Status", collection_xml(&request.path))
         } else {
-            Reply::new("404 Not Found", PASSWORD)
+            Reply::new("403 Forbidden", PASSWORD)
         }
     });
     let mut terminal = Terminal::spawn(
@@ -272,17 +352,17 @@ fn retries_a_prompted_webdav_url_after_collection_probe_failure() {
             "add",
             "-n",
             "casa",
-            "-t",
-            "webdav",
             "--username",
             USERNAME,
             "--password",
             PASSWORD,
         ],
     );
+    terminal.wait_for_after("Storage type", "WebDAV");
+    terminal.send("\x1b[B\x1b[B\r");
     terminal.wait_for("WebDAV collection URL");
     terminal.send(&format!("{}\r", server.url("/missing/")));
-    terminal.wait_for_after("404", "WebDAV collection URL");
+    terminal.wait_for_after("403", "WebDAV collection URL");
     terminal.send(&format!("{}\r", server.url("/vault/")));
 
     terminal.wait_for("Registered storage casa");
@@ -307,6 +387,15 @@ impl Terminal {
     }
 
     fn spawn_with(home: &Path, arguments: &[&str], configure: impl FnOnce(&mut Command)) -> Self {
+        Self::spawn_with_width(home, arguments, 80, configure)
+    }
+
+    fn spawn_with_width(
+        home: &Path,
+        arguments: &[&str],
+        columns: u16,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
@@ -324,7 +413,7 @@ impl Terminal {
             &slave,
             Winsize {
                 ws_row: 24,
-                ws_col: 80,
+                ws_col: columns,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             },

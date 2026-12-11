@@ -5,12 +5,15 @@ use std::ffi::OsString;
 use std::future::Future;
 
 use clap::{Arg, ArgMatches, Command};
-use gib_core::storage::{StorageRegistrationError, ValidatedStorage, canonical_storage_name};
+use gib_core::storage::{
+    StorageRegistration, StorageRegistrationError, ValidatedStorage, canonical_storage_name,
+};
 
 use crate::command::{CommandError, CommandOutput};
 use crate::mode::Mode;
 use crate::preferences::Preferences;
 use crate::storage_preferences;
+use crate::terminal::{Backend, StorageChoice};
 
 #[derive(Clone, Copy)]
 enum SensitiveOption {
@@ -100,7 +103,7 @@ pub(crate) fn command() -> Command {
                         .long("path")
                         .short('p')
                         .value_name("PATH")
-                        .help("Local directory"),
+                        .help("Local directory (created if missing)"),
                 )
                 .args(s3::arguments())
                 .args(webdav::arguments()),
@@ -124,29 +127,45 @@ fn name_argument() -> Arg {
 pub(crate) fn run(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> {
     match matches.subcommand() {
         Some(("add", arguments)) => add(mode, arguments),
-        Some(("list", _)) => {
-            let document = Preferences::discover()?
-                .read_document()?
-                .unwrap_or_default();
-            Ok(CommandOutput::StorageList(storage_preferences::list(
-                &document,
-            )?))
-        }
-        Some(("remove", arguments)) => {
-            let name = mode.resolve_text(
-                argument(arguments, "name"),
-                "storage remove",
-                "--name <NAME>",
-                "Storage name",
-                canonical_storage_name,
-            )?;
-            Preferences::discover()?.edit_document(false, |document| {
-                storage_preferences::remove(document, &name)?;
-                Ok(CommandOutput::StorageRemoved { name })
-            })
-        }
+        Some(("list", _)) => Ok(CommandOutput::StorageList(registrations(
+            &Preferences::discover()?,
+        )?)),
+        Some(("remove", arguments)) => remove(mode, arguments),
         _ => unreachable!("storage requires a subcommand"),
     }
+}
+
+fn registrations(preferences: &Preferences) -> Result<Vec<StorageRegistration>, CommandError> {
+    let document = preferences.read_document()?.unwrap_or_default();
+    Ok(storage_preferences::list(&document)?)
+}
+
+fn remove(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> {
+    let preferences = Preferences::discover()?;
+    let name = if let Some(name) = argument(matches, "name") {
+        canonical_storage_name(name).map_err(|error| {
+            CommandError::Usage(format!("invalid value for --name <NAME>: {error}"))
+        })?
+    } else {
+        let storages = registrations(&preferences)?;
+        if storages.is_empty() {
+            return Err(StorageRegistrationError::NoRegistrations.into());
+        }
+        let choices = storages.iter().map(StorageChoice).collect();
+        mode.select(
+            "Storage to remove",
+            "storage remove",
+            "--name <NAME>",
+            choices,
+        )?
+        .0
+        .name()
+        .to_owned()
+    };
+    preferences.edit_document(false, |document| {
+        storage_preferences::remove(document, &name)?;
+        Ok(CommandOutput::StorageRemoved { name })
+    })
 }
 
 fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> {
@@ -157,29 +176,32 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
         "Storage name",
         canonical_storage_name,
     )?;
-    let backend = mode.resolve_text(
-        argument(matches, "type"),
-        "storage add",
-        "--type <TYPE>",
-        "Storage type (local, s3, webdav)",
-        |input| match input {
-            "local" => Ok("local"),
-            "s3" => Ok("s3"),
-            "webdav" => Ok("webdav"),
-            _ => Err("expected local, s3 or webdav"),
-        },
-    )?;
+    let backend = match argument(matches, "type") {
+        Some("local") => Backend::Local,
+        Some("s3") => Backend::S3,
+        Some("webdav") => Backend::WebDav,
+        Some(_) => {
+            return Err(CommandError::Usage(
+                "invalid value for --type <TYPE>: expected local, s3 or webdav".to_owned(),
+            ));
+        }
+        None => mode.select(
+            "Storage type",
+            "storage add",
+            "--type <TYPE>",
+            Backend::ALL.to_vec(),
+        )?,
+    };
     let settings = match backend {
-        "local" => mode.resolve_text(
+        Backend::Local => mode.resolve_text(
             argument(matches, "path"),
             "storage add",
             "--path <PATH>",
             "Local directory",
-            ValidatedStorage::local,
+            local_directory,
         )?,
-        "s3" => s3::settings(mode, matches)?,
-        "webdav" => webdav::settings(mode, matches)?,
-        _ => unreachable!("storage backend already checked"),
+        Backend::S3 => s3::settings(mode, matches)?,
+        Backend::WebDav => webdav::settings(mode, matches)?,
     };
 
     Preferences::discover()?.edit_document(true, |document| {
@@ -188,6 +210,21 @@ fn add(mode: Mode, matches: &ArgMatches) -> Result<CommandOutput, CommandError> 
         })?;
         Ok(CommandOutput::StorageAdded(registration))
     })
+}
+
+fn local_directory(path: &str) -> Result<ValidatedStorage, CommandError> {
+    let expanded = std::path::Path::new(path).strip_prefix("~").ok();
+    if let Some(relative) = expanded {
+        let home = std::env::home_dir()
+            .filter(|path| path.is_absolute())
+            .ok_or(crate::preferences::PreferencesError::HomeUnavailable)?;
+        let destination = home.join(relative);
+        let destination = destination
+            .to_str()
+            .ok_or(StorageRegistrationError::InvalidLocalPath)?;
+        return Ok(ValidatedStorage::prepare_local(destination)?);
+    }
+    Ok(ValidatedStorage::prepare_local(path)?)
 }
 
 fn probe_with_retry<T>(

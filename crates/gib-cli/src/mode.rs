@@ -8,12 +8,12 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Error};
 use gib_core::storage::{StorageRegistration, StorageRegistrationError, StorageSettings};
-use inquire::ui::RenderConfig;
 use inquire::validator::Validation;
-use inquire::{InquireError, Password, PasswordDisplayMode, Text};
+use inquire::{InquireError, Password, PasswordDisplayMode, Select, Text};
 use serde_json::{Value, json};
 
 use crate::command::{CommandError, CommandOutput};
+use crate::terminal;
 
 const INTERACTIVE: &str = "interactive";
 const JSON: &str = "json";
@@ -116,7 +116,28 @@ impl Mode {
         self == Self::Interactive
             && io::stdin().is_terminal()
             && io::stderr().is_terminal()
-            && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+            && terminal::supports_ui()
+    }
+
+    pub(crate) fn select<T: fmt::Display>(
+        self,
+        prompt: &str,
+        command: &str,
+        argument: &str,
+        choices: Vec<T>,
+    ) -> Result<T, CommandError> {
+        if !self.can_prompt() {
+            return Err(missing_argument(command, argument));
+        }
+        match Select::new(prompt, choices)
+            .with_help_message("↑/↓ to move · Type to filter · Enter to select · Esc to cancel")
+            .with_render_config(terminal::prompt_render())
+            .prompt()
+        {
+            Ok(choice) => Ok(choice),
+            Err(InquireError::NotTTY) => Err(missing_argument(command, argument)),
+            Err(error) => Err(CommandError::Prompt(error)),
+        }
     }
 
     fn resolve_input<T, E: fmt::Display>(
@@ -137,20 +158,11 @@ impl Mode {
             return validate_value(value);
         }
 
-        let missing_argument = || {
-            CommandError::Usage(format!(
-                "the required argument {argument} was not provided\n\nUsage: gib {command} {argument}"
-            ))
-        };
         if !self.can_prompt() {
-            return Err(missing_argument());
+            return Err(missing_argument(command, argument));
         }
 
-        let render = if no_color() {
-            RenderConfig::empty()
-        } else {
-            RenderConfig::default_colored()
-        };
+        let render = terminal::prompt_render();
         let help = "Enter to submit, Esc or Ctrl+C to cancel";
         let prompt_validate = validate.clone();
         let validator = move |input: &str| {
@@ -176,7 +188,7 @@ impl Mode {
         };
         match edited {
             Ok(value) => validate_value(&value),
-            Err(InquireError::NotTTY) => Err(missing_argument()),
+            Err(InquireError::NotTTY) => Err(missing_argument(command, argument)),
             Err(error) => Err(CommandError::Prompt(error)),
         }
     }
@@ -221,39 +233,21 @@ impl Mode {
                 write_json(stdout, "output", json!({ "author": author }));
             }
             (Self::Interactive, CommandOutput::StorageAdded(storage)) => {
-                let _ = writeln!(stdout, "Registered storage {}", storage.name());
+                let _ = terminal::storage_result(
+                    stdout,
+                    format_args!("Registered storage {}", storage.name()),
+                    Some(&storage),
+                );
             }
             (Self::Interactive, CommandOutput::StorageList(storages)) => {
-                if storages.is_empty() {
-                    let _ = writeln!(stdout, "No storage destinations are registered.");
-                }
-                for storage in storages {
-                    match storage.settings() {
-                        StorageSettings::Local { path } => {
-                            let _ = writeln!(stdout, "{}\tlocal\t{path}", storage.name());
-                        }
-                        StorageSettings::S3(settings) => {
-                            let _ = write!(
-                                stdout,
-                                "{}\ts3\ts3://{} ({})",
-                                storage.name(),
-                                settings.bucket(),
-                                settings.region(),
-                            );
-                            if let Some(endpoint) = settings.endpoint() {
-                                let _ = write!(stdout, " {endpoint}");
-                            }
-                            let _ = writeln!(stdout);
-                        }
-                        StorageSettings::WebDav(settings) => {
-                            let _ =
-                                writeln!(stdout, "{}\twebdav\t{}", storage.name(), settings.url());
-                        }
-                    }
-                }
+                let _ = terminal::storage_list(stdout, &storages);
             }
             (Self::Interactive, CommandOutput::StorageRemoved { name }) => {
-                let _ = writeln!(stdout, "Removed storage registration {name}");
+                let _ = terminal::storage_result(
+                    stdout,
+                    format_args!("Removed storage registration {name}"),
+                    None,
+                );
             }
             (Self::Json, CommandOutput::StorageAdded(storage)) => {
                 write_json(stdout, "output", storage_json(&storage));
@@ -317,6 +311,12 @@ impl Mode {
             Self::Json => write_json(stdout, kind, json!({ "text": text })),
         }
     }
+}
+
+fn missing_argument(command: &str, argument: &str) -> CommandError {
+    CommandError::Usage(format!(
+        "the required argument {argument} was not provided\n\nUsage: gib {command} {argument}"
+    ))
 }
 
 fn storage_json(storage: &StorageRegistration) -> Value {

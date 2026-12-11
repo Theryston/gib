@@ -22,12 +22,21 @@ pub enum StorageSettings {
     WebDav(WebDavSettings),
 }
 
-/// Destination settings verified by a read-only access check.
+/// Destination settings checked and ready for registration.
 pub struct ValidatedStorage(pub(super) StorageSettings);
 
 impl ValidatedStorage {
-    /// Resolves and reads a directory without creating or opening a Repository.
+    /// Resolves and checks an existing directory without modifying it.
     pub fn local(path: &str) -> Result<Self, StorageRegistrationError> {
+        Self::local_directory(path, false)
+    }
+
+    /// Resolves and, if necessary, creates the directory without initializing a Repository.
+    pub fn prepare_local(path: &str) -> Result<Self, StorageRegistrationError> {
+        Self::local_directory(path, true)
+    }
+
+    fn local_directory(path: &str, create_missing: bool) -> Result<Self, StorageRegistrationError> {
         use StorageRegistrationError::{InvalidLocalPath, LocalAccess};
 
         if path.is_empty() {
@@ -35,6 +44,19 @@ impl ValidatedStorage {
         }
         let absolute = path::absolute(path).map_err(LocalAccess)?;
         let path = absolute.to_str().ok_or(InvalidLocalPath)?;
+        match fs::metadata(&absolute) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(LocalAccess(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "the destination is not a directory",
+                )));
+            }
+            Err(error) if create_missing && error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&absolute).map_err(LocalAccess)?;
+            }
+            Err(error) => return Err(LocalAccess(error)),
+        }
         // Resolving "." checks search access even when the directory is empty.
         #[cfg(unix)]
         fs::metadata(absolute.join(".")).map_err(LocalAccess)?;
@@ -181,6 +203,9 @@ impl StorageRegistry {
 
     /// Stages removal and returns the original configuration key for the host to delete.
     pub fn remove(&mut self, name: &str) -> Result<String, StorageRegistrationError> {
+        if self.names.is_empty() {
+            return Err(StorageRegistrationError::NoRegistrations);
+        }
         let name = canonical_storage_name(name)?;
         self.names
             .remove(&name)
@@ -217,6 +242,7 @@ pub enum StorageRegistrationError {
     #[cfg(feature = "webdav")]
     WebDavAccess(io::Error),
     InvalidConfig(&'static str),
+    NoRegistrations,
     UnknownName(String),
 }
 
@@ -228,12 +254,13 @@ impl fmt::Display for StorageRegistrationError {
             ),
             Self::InvalidRepositoryName => formatter.write_str("expected a Repository child name"),
             Self::InvalidLocalPath => formatter.write_str("expected a nonempty UTF-8 directory path"),
-            Self::LocalAccess(error) => write!(formatter, "could not read the Local directory: {error}"),
+            Self::LocalAccess(error) => write!(formatter, "could not prepare the Local directory: {error}"),
             #[cfg(feature = "s3")]
             Self::S3Access(error) => write!(formatter, "could not read the S3 bucket: {error}"),
             #[cfg(feature = "webdav")]
             Self::WebDavAccess(error) => write!(formatter, "{error}"),
             Self::InvalidConfig(message) => formatter.write_str(message),
+            Self::NoRegistrations => formatter.write_str("No storage destinations are registered. Add one with `gib storage add`."),
             #[cfg(feature = "s3")]
             Self::InvalidS3Settings(message) => formatter.write_str(message),
             #[cfg(feature = "webdav")]

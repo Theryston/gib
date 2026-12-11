@@ -567,6 +567,7 @@ name = "gib-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "crossterm",
  "gib-core",
  "hmac",
  "inquire",
@@ -578,6 +579,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit",
+ "unicode-width",
 ]
 
 [[package]]
