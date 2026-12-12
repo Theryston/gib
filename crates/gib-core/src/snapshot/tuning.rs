@@ -115,13 +115,17 @@ impl BackupTuning {
                 self.memory_budget, self.chunk_size, self.compress,
             )));
         }
+        let staging =
+            super::pack::MemoryStaging::for_budget(max_chunk, frame, self.memory_budget, minimum);
+        let available = self.memory_budget - staging.map_or(0, |staging| staging.reservation);
         Ok(Limits {
             min_chunk: effective_target / 2,
             max_chunk,
             chunk_mask: (effective_target.next_power_of_two() - 1) as u64,
             encoder,
-            workers: self.concurrency.min(self.memory_budget / transform).min(64),
+            workers: self.concurrency.min(available / transform).min(64),
             transform,
+            staging,
         })
     }
 }
@@ -137,6 +141,7 @@ pub(super) struct Limits {
     pub encoder: Option<Encoder>,
     pub workers: usize,
     pub transform: usize,
+    pub staging: Option<super::pack::MemoryStaging>,
 }
 
 /// Optional invocation or project values before applying backup defaults.

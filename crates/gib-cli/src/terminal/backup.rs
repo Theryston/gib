@@ -147,6 +147,9 @@ fn live_line(
                 if event.source_bytes_read > 0 {
                     metrics.push(format!("{} read", size(event.source_bytes_read)));
                 }
+                if event.uploaded_bytes > 0 {
+                    metrics.push(format!("{} written", size(event.uploaded_bytes)));
+                }
             }
             BackupPhase::Storing if event.total_work_bytes > 0 => {
                 let ratio =

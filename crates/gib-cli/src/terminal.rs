@@ -57,7 +57,7 @@ pub(crate) struct StorageRow<'a> {
 impl<'a> From<&'a StorageRegistration> for StorageRow<'a> {
     fn from(storage: &'a StorageRegistration) -> Self {
         let (backend, destination, details) = match storage.settings() {
-            StorageSettings::Local { path } => (Backend::Local, visible_path(path), None),
+            StorageSettings::Local { path } => (Backend::Local, visible_text(path), None),
             StorageSettings::S3(settings) => {
                 let details = match settings.endpoint() {
                     Some(endpoint) => format!("{}  ·  {endpoint}", settings.region()),
@@ -295,12 +295,12 @@ fn muted(text: &str, color: bool) -> String {
 
 pub(crate) fn display_path(path: &Path) -> String {
     path.to_str()
-        .map_or_else(|| format!("{:?}", path.as_os_str()), visible_path)
+        .map_or_else(|| format!("{:?}", path.as_os_str()), visible_text)
 }
 
-fn visible_path(path: &str) -> String {
-    let mut visible = String::with_capacity(path.len());
-    for character in path.chars() {
+pub(crate) fn visible_text(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    for character in text.chars() {
         if character.is_control() {
             visible.extend(character.escape_default());
         } else {

@@ -361,6 +361,7 @@ impl Mode {
                     "restored_paths": display_paths(&outcome.restored_paths),
                     "unchanged_paths": display_paths(&outcome.unchanged_paths),
                     "author": outcome.author,
+                    "comment": outcome.message,
                     "message": outcome.message,
                     "repository_id": outcome.repository_id,
                     "snapshot_id": outcome.snapshot_id,

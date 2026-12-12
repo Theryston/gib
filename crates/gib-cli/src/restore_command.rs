@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::fmt;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use gib_core::storage::{StorageRegistrationError, canonical_storage_name};
 use gib_core::{
     Repository, RepositoryKey, RestoreOutcome, RestorePlan, RestoreSnapshot, SnapshotError,
+    SnapshotSummary,
 };
 use inquire::{Confirm, InquireError};
 
@@ -32,6 +34,26 @@ enum Selection {
     Full,
     Paths(Vec<PathBuf>),
     Selector,
+}
+
+struct SnapshotChoice(SnapshotSummary);
+
+impl fmt::Display for SnapshotChoice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = self.0.id.to_string();
+        let comment = self
+            .0
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|comment| !comment.is_empty());
+        write!(
+            formatter,
+            "{}  ·  {}",
+            &id[..8],
+            terminal::visible_text(comment.unwrap_or("No comment"))
+        )
+    }
 }
 
 pub(crate) fn command() -> Command {
@@ -139,16 +161,18 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
     let reference = match reference {
         Some(reference) => reference.clone(),
         None => {
-            let ids = run(repository.committed_snapshots())?;
-            if ids.is_empty() {
+            let snapshots = run(repository.snapshot_summaries())?;
+            if snapshots.is_empty() {
                 return Err(SnapshotError::SnapshotNotFound("latest".to_owned()).into());
             }
             mode.select(
                 "Select snapshot (newest first)",
                 "restore",
                 "--backup <ID|PREFIX|latest>",
-                ids,
+                snapshots.into_iter().map(SnapshotChoice).collect(),
             )?
+            .0
+            .id
             .to_string()
         }
     };

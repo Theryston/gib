@@ -23,8 +23,8 @@ pub use pending::{
     pending_backups_with_access,
 };
 pub use restore::{
-    RestorePhase, RestorePlan, RestoreProgress, RestoreSnapshot, committed_snapshots, plan_restore,
-    restore,
+    RestorePhase, RestorePlan, RestoreProgress, RestoreSnapshot, SnapshotSummary,
+    committed_snapshots, plan_restore, restore,
 };
 pub use tuning::{BackupSize, BackupTuning, BackupTuningError, BackupTuningOverrides};
 
@@ -805,7 +805,7 @@ fn resume_limits(
     pending::require_match(
         request.message.as_ref(),
         checkpoint.message.as_ref(),
-        "--message",
+        "--comment",
     )?;
     if let Some(exclusions) = &request.exclusions
         && !exclusions.is_subset(&checkpoint.exclusions()?)
@@ -904,10 +904,22 @@ async fn run_backup(
     } else {
         pending::Reusable::default()
     };
+    let mut writer = pack::PackWriter::new(
+        storage,
+        previous_snapshot.as_ref().map(|manifest| manifest.locator),
+        reusable.records,
+        !reusable.damaged_packs.is_empty(),
+        limits,
+        &cancellation,
+        operation_id,
+        &mut work,
+    )
+    .await?;
     let scan_cancellation = cancellation.clone();
     let encryption = storage.encryption.clone();
     progress.phase(BackupPhase::Scanning);
     let (scan_updates, mut reports) = tokio::sync::watch::channel(source::ScanActivity::default());
+    let (windows, mut pending_window) = tokio::sync::mpsc::channel(1);
     let mut scan = tokio::task::spawn_blocking(move || {
         source::capture(
             &source,
@@ -925,11 +937,33 @@ async fn run_backup(
                 pending_files: reusable.files,
                 report: Some(source::ScanReport::new(scan_updates)),
             },
+            |window| {
+                let (release, staged) = tokio::sync::oneshot::channel();
+                let stopped =
+                    || SnapshotError::io("Backup pack writer", io::Error::other("staging stopped"));
+                windows
+                    .blocking_send((window, release))
+                    .map_err(|_| stopped())?;
+                staged.blocking_recv().map_err(|_| stopped())
+            },
         )
     });
-    let captured = loop {
+    let mut captured = loop {
         tokio::select! {
             result = &mut scan => break result,
+            Some((window, release)) = pending_window.recv() => {
+                let result = writer.store(window, false, |bytes, written| {
+                    progress.event.stored_work_bytes += bytes;
+                    progress.event.uploaded_bytes = written;
+                }).await;
+                if let Err(error) = result {
+                    drop(release);
+                    let _ = scan.await;
+                    return Err(error);
+                }
+                progress.activity();
+                let _ = release.send(());
+            }
             report = reports.changed() => {
                 if report.is_err() {
                     break scan.await;
@@ -947,8 +981,16 @@ async fn run_backup(
     progress.event.file_count = captured.file_count;
     progress.event.logical_bytes = captured.logical_bytes;
     progress.event.source_bytes_read = captured.source_bytes_read;
-    progress.event.total_work_bytes = captured.pack.work_bytes();
+    progress.event.total_work_bytes =
+        progress.event.stored_work_bytes + writer.pending_bytes() + captured.pack.work_bytes();
     progress.phase(BackupPhase::Storing);
+    captured
+        .pack
+        .seal(&mut writer, |bytes, written| {
+            progress.stored(bytes, written)
+        })
+        .await?;
+    let (records, transfer, index) = writer.finish();
     let outcome = publication::publish(
         storage,
         repository_id,
@@ -962,8 +1004,9 @@ async fn run_backup(
         },
         &mut progress,
         &mut work,
-        reusable.records,
-        reusable.damaged_packs,
+        index,
+        records,
+        transfer,
         &cancellation,
         journal,
     )

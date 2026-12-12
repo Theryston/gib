@@ -11,7 +11,7 @@ use crate::mode::{Mode, no_color};
 use super::operation::{
     ActivityRate, columns, drive, duration, emphasized, field, files, metrics, progress_row, size,
 };
-use super::{display_path, interactive_output, visible_path};
+use super::{display_path, interactive_output, visible_text};
 
 const REVIEW_PREVIEW_LIMIT: usize = 5;
 
@@ -111,6 +111,13 @@ pub(crate) fn review(mut output: impl Write, plan: &RestorePlan) -> io::Result<(
         width,
         color,
     )?;
+    if let Some(comment) = plan
+        .comment()
+        .map(str::trim)
+        .filter(|comment| !comment.is_empty())
+    {
+        field(&mut output, "Comment", &visible_text(comment), width, color)?;
+    }
     field(
         &mut output,
         "Target",
@@ -218,7 +225,7 @@ pub(crate) fn summary(mut output: impl Write, outcome: &RestoreOutcome) -> io::R
             &format!(
                 "{} · {}",
                 display_path(&failure.path),
-                visible_path(&failure.error.to_string())
+                visible_text(&failure.error.to_string())
             ),
             width,
             color,

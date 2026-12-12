@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use super::format::{self, ChangeRecord, Digest, EntryKind, Locator, Manifest};
 use super::source::Captured;
 use super::{
-    BackupOperationId, BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId, locator,
-    tree,
+    BackupOperationId, BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId,
+    SnapshotSummary, locator, tree,
 };
 use crate::storage::CreateOutcome;
 use crate::{RepositoryId, Storage};
@@ -173,8 +173,9 @@ pub(super) async fn publish(
     provenance: super::Provenance,
     progress: &mut Progress<impl FnMut(super::BackupProgress)>,
     work: &mut super::pending::Work<'_>,
+    mut index: locator::Reader<'_>,
     mut staged_records: Locator,
-    damaged_packs: BTreeSet<Digest>,
+    mut transfer: super::pack::TransferStats,
     cancellation: &super::BackupCancellation,
     journal: Journal,
 ) -> Result<Published, SnapshotError> {
@@ -184,8 +185,6 @@ pub(super) async fn publish(
         .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
     let id = SnapshotId(uuid::Builder::from_random_bytes(random).into_uuid());
 
-    let mut index =
-        locator::Reader::open(storage, before.as_ref().map(|manifest| manifest.locator)).await?;
     let mut additions = Locator::new();
     if !staged_records.is_empty() {
         for entry in &captured.tree.entries {
@@ -200,31 +199,15 @@ pub(super) async fn publish(
             }
         }
     }
-    let mut metadata_bytes = 0;
     work.save_files(
         &captured.tree,
         &captured.checkpoint_fingerprints,
-        &mut metadata_bytes,
+        &mut transfer.uploaded_bytes,
     )
     .await?;
-    let (sealed_packs, mut transfer) = captured
-        .pack
-        .seal(
-            storage,
-            &index,
-            &additions,
-            !damaged_packs.is_empty(),
-            cancellation,
-            provenance.operation,
-            work,
-            |work, written| progress.stored(work, written),
-        )
-        .await?;
-    transfer.uploaded_bytes += metadata_bytes;
     cancellation.check(Some(provenance.operation))?;
     progress.phase(BackupPhase::Publishing);
     cancellation.check(Some(provenance.operation))?;
-    additions.extend(sealed_packs);
     let (tree, change) = tree::stage(
         storage,
         captured.tree,
@@ -346,22 +329,51 @@ pub(super) async fn snapshot_ids(
     storage: &Storage,
     repository_id: RepositoryId,
 ) -> Result<Vec<SnapshotId>, SnapshotError> {
+    retained_snapshots(storage, repository_id, |generation| generation.snapshot_id).await
+}
+
+pub(super) async fn snapshot_summaries(
+    storage: &Storage,
+    repository_id: RepositoryId,
+) -> Result<Vec<SnapshotSummary>, SnapshotError> {
+    let snapshots = retained_snapshots(storage, repository_id, |generation| {
+        (
+            generation.snapshot_id,
+            generation.snapshot,
+            generation.sequence,
+        )
+    })
+    .await?;
+    let mut summaries = Vec::with_capacity(snapshots.len());
+    for (id, digest, sequence) in snapshots {
+        let manifest = load_snapshot_manifest(storage, id, digest, sequence).await?;
+        summaries.push(SnapshotSummary {
+            id,
+            comment: manifest.message,
+        });
+    }
+    Ok(summaries)
+}
+
+async fn retained_snapshots<T>(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    project: impl Fn(&Generation) -> T,
+) -> Result<Vec<T>, SnapshotError> {
     let Some(head) = current_generation(storage, repository_id).await? else {
         return Ok(Vec::new());
     };
-    let mut ids = Vec::new();
+    let mut entries = Vec::new();
     if !head.removed_snapshots.contains(&head.snapshot_id) {
-        ids.push(head.snapshot_id);
+        entries.push(project(&head));
     }
     for sequence in (1..head.sequence).rev() {
-        let id = load_generation(storage, repository_id, sequence)
-            .await?
-            .snapshot_id;
-        if !head.removed_snapshots.contains(&id) {
-            ids.push(id);
+        let generation = load_generation(storage, repository_id, sequence).await?;
+        if !head.removed_snapshots.contains(&generation.snapshot_id) {
+            entries.push(project(&generation));
         }
     }
-    Ok(ids)
+    Ok(entries)
 }
 
 pub(super) async fn find_snapshot(
@@ -476,12 +488,25 @@ pub(super) async fn load_snapshot(
     storage: &Storage,
     generation: &Generation,
 ) -> Result<Manifest, SnapshotError> {
-    let snapshot: Manifest =
-        format::load_object(storage, format::SNAPSHOT, generation.snapshot).await?;
-    if snapshot.id != generation.snapshot_id {
+    load_snapshot_manifest(
+        storage,
+        generation.snapshot_id,
+        generation.snapshot,
+        generation.sequence,
+    )
+    .await
+}
+
+async fn load_snapshot_manifest(
+    storage: &Storage,
+    id: SnapshotId,
+    digest: Digest,
+    sequence: u64,
+) -> Result<Manifest, SnapshotError> {
+    let snapshot: Manifest = format::load_object(storage, format::SNAPSHOT, digest).await?;
+    if snapshot.id != id {
         return Err(SnapshotError::Integrity(format!(
-            "snapshot ID mismatch for generation {}",
-            generation.sequence
+            "snapshot ID mismatch for generation {sequence}"
         )));
     }
     Ok(snapshot)

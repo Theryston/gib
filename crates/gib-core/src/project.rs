@@ -94,10 +94,15 @@ impl ProjectConfig {
                                 .ok_or_else(|| invalid("expected a non-empty path string"))?,
                         );
                     }
-                    ("backup", "message") => {
+                    ("backup", "comment" | "message") => {
+                        if project.message.is_some() {
+                            return Err(invalid(
+                                "set only one of backup.comment and backup.message",
+                            ));
+                        }
                         project.message = Some(
                             item.as_str()
-                                .ok_or_else(|| invalid("expected a message string"))?
+                                .ok_or_else(|| invalid("expected a comment string"))?
                                 .to_owned(),
                         );
                     }

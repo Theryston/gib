@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest as _, Sha256};
 
 use super::format::{self, Codec, Digest, Locator, Record};
-use super::locator::{self, Reader};
+use super::locator::Reader;
 use super::tuning::{BackupTuning, Limits};
 use super::{BackupCancellation, BackupOperationId, SnapshotError, at};
 use crate::Storage;
@@ -30,13 +30,84 @@ pub(super) const MAX_PACK_LENGTH: u64 = {
 };
 const SCRATCH: &str = "Backup scratch file";
 
+/// Reserves room for both staging phases and the backend's request buffers.
+#[derive(Clone, Copy)]
+pub(super) struct MemoryStaging {
+    raw: usize,
+    pack: usize,
+    pub(super) reservation: usize,
+}
+
+impl MemoryStaging {
+    pub(super) fn for_budget(
+        max_chunk: usize,
+        frame: usize,
+        budget: usize,
+        minimum: usize,
+    ) -> Option<Self> {
+        let target = PACK_TARGET as usize;
+        let raw = target + max_chunk + frame;
+        let pack = target.max(max_chunk + frame + MAGIC.len() + REPAIR_SALT_SIZE);
+        // Adjacent packs only split when their combined records exceed the target.
+        // Include a partial pack from the previous window and two backend copies.
+        let packs = 2 * raw.div_ceil(target) + 1;
+        let reservation = raw + (packs + 2) * pack;
+        (reservation + minimum <= budget).then_some(Self {
+            raw,
+            pack,
+            reservation,
+        })
+    }
+}
+
+enum Scratch {
+    Memory(Vec<u8>),
+    File(tempfile::NamedTempFile),
+}
+
 pub(super) struct PackBuilder {
     limits: Limits,
     encryption: Option<Arc<Encryption>>,
-    scratch: tempfile::NamedTempFile,
+    scratch: Scratch,
     length: u64,
     ranges: BTreeMap<Digest, RawRange>,
     peak_reserved_bytes: usize,
+    seen: BTreeSet<Digest>,
+}
+
+pub(super) struct Window {
+    scratch: WindowData,
+    ranges: BTreeMap<Digest, RawRange>,
+}
+
+#[derive(Clone)]
+enum WindowData {
+    Memory(Arc<Vec<u8>>),
+    File(Arc<Mutex<File>>),
+}
+
+impl WindowData {
+    fn read_at(&self, offset: u64, raw: &mut [u8], frame: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Memory(bytes) => {
+                let start = usize::try_from(offset).map_err(io::Error::other)?;
+                let end = start + raw.len();
+                let mut bytes = bytes
+                    .get(start..end + frame.len())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                bytes.read_exact(raw)?;
+                bytes.read_exact(frame)
+            }
+            Self::File(file) => {
+                let mut file = file
+                    .lock()
+                    .map_err(|_| io::Error::other("backup scratch lock failed"))?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(raw)?;
+                file.read_exact(frame)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,8 +120,6 @@ pub(super) struct StagedFile {
     pub content: Digest,
     pub length: u64,
     pub chunks: Vec<Digest>,
-    start: u64,
-    ranges: BTreeMap<Digest, RawRange>,
 }
 
 #[derive(Default)]
@@ -66,7 +135,10 @@ impl PackBuilder {
         limits: Limits,
         encryption: Option<Arc<Encryption>>,
     ) -> Result<Self, SnapshotError> {
-        let scratch = at(Path::new(SCRATCH), tempfile::NamedTempFile::new())?;
+        let scratch = match limits.staging {
+            Some(_) => Scratch::Memory(Vec::new()),
+            None => Scratch::File(at(Path::new(SCRATCH), tempfile::NamedTempFile::new())?),
+        };
         Ok(Self {
             limits,
             encryption,
@@ -74,11 +146,15 @@ impl PackBuilder {
             length: 0,
             ranges: BTreeMap::new(),
             peak_reserved_bytes: 0,
+            seen: BTreeSet::new(),
         })
     }
 
-    pub(super) fn scratch_path(&self) -> &Path {
-        self.scratch.path()
+    pub(super) fn scratch_path(&self) -> Option<&Path> {
+        match &self.scratch {
+            Scratch::Memory(_) => None,
+            Scratch::File(file) => Some(file.path()),
+        }
     }
 
     pub(super) fn work_bytes(&self) -> u64 {
@@ -88,26 +164,11 @@ impl PackBuilder {
     pub(super) fn stage_file(
         &mut self,
         path: &Path,
-        source: impl Read,
+        mut source: impl Read + Seek,
         limit: u64,
+        mut flush: impl FnMut(Window) -> Result<(), SnapshotError>,
     ) -> Result<StagedFile, SnapshotError> {
-        let start = self.length;
-        let result = self.read_file(path, source, limit);
-        if result.is_err() {
-            self.rewind(start)?;
-        }
-        result
-    }
-
-    fn read_file(
-        &mut self,
-        path: &Path,
-        source: impl Read,
-        limit: u64,
-    ) -> Result<StagedFile, SnapshotError> {
-        // Only one scan buffer and one chunk coexist while reading a file.
-        // The scanner excludes our exact scratch path.
-        let mut reader = BufReader::with_capacity(TRANSFER_BUFFER, source.take(limit));
+        let mut reader = BufReader::with_capacity(TRANSFER_BUFFER, &mut source);
         let mut chunk = Vec::with_capacity(self.limits.max_chunk);
         self.peak_reserved_bytes = self.peak_reserved_bytes.max(
             chunk.capacity() + TRANSFER_BUFFER + self.encryption.as_ref().map_or(0, |_| FRAME_SIZE),
@@ -115,40 +176,63 @@ impl PackBuilder {
         let mut hash = Sha256::new();
         let mut rolling = 0u64;
         let mut length = 0u64;
-        let start = self.length;
         let mut chunks = Vec::new();
-        let mut ranges = BTreeMap::new();
-        loop {
+        while length < limit {
             let bytes = at(path, reader.fill_buf())?;
+            let remaining = usize::try_from(limit - length).unwrap_or(usize::MAX);
+            let bytes = &bytes[..bytes.len().min(remaining)];
             if bytes.is_empty() {
                 break;
             }
-            hash.update(bytes);
+            let mut consumed = 0;
             for &byte in bytes {
+                consumed += 1;
                 chunk.push(byte);
                 rolling = rolling.wrapping_shl(1).wrapping_add(GEAR[byte as usize]);
                 if chunk.len() == self.limits.max_chunk
                     || (chunk.len() >= self.limits.min_chunk
                         && rolling & self.limits.chunk_mask == 0)
                 {
-                    self.stage_chunk(&mut chunk, &mut chunks, &mut ranges)?;
+                    self.stage_chunk(&mut chunk, &mut chunks)?;
                     chunk.clear();
                     rolling = 0;
+                    if self.length >= PACK_TARGET {
+                        break;
+                    }
                 }
             }
-            let read = bytes.len();
-            length += read as u64;
-            reader.consume(read);
+            hash.update(&bytes[..consumed]);
+            length += consumed as u64;
+            reader.consume(consumed);
+            if self.length >= PACK_TARGET {
+                // Drop the source buffers before transforming or sending a window.
+                // Rewind any prefetched bytes so chunk boundaries remain unchanged.
+                at(
+                    path,
+                    reader
+                        .stream_position()
+                        .and_then(|position| reader.seek(SeekFrom::Start(position))),
+                )?;
+                drop(reader);
+                drop(chunk);
+                self.flush_window(&mut flush)?;
+                reader = BufReader::with_capacity(TRANSFER_BUFFER, &mut source);
+                chunk = Vec::with_capacity(self.limits.max_chunk);
+            }
         }
         if !chunk.is_empty() {
-            self.stage_chunk(&mut chunk, &mut chunks, &mut ranges)?;
+            self.stage_chunk(&mut chunk, &mut chunks)?;
+        }
+        // Also flush when the final chunk of a file crossed the limit.
+        if self.length >= PACK_TARGET {
+            drop(reader);
+            drop(chunk);
+            self.flush_window(&mut flush)?;
         }
         Ok(StagedFile {
             content: Digest::from_sha256(hash),
             length,
             chunks,
-            start,
-            ranges,
         })
     }
 
@@ -156,11 +240,10 @@ impl PackBuilder {
         &mut self,
         bytes: &mut [u8],
         chunks: &mut Vec<Digest>,
-        ranges: &mut BTreeMap<Digest, RawRange>,
     ) -> Result<(), SnapshotError> {
         let digest = Digest::of(bytes);
         chunks.push(digest);
-        if self.ranges.contains_key(&digest) || ranges.contains_key(&digest) {
+        if self.seen.contains(&digest) {
             return Ok(());
         }
         let frame = self
@@ -169,123 +252,206 @@ impl PackBuilder {
             .map(|key| key.seal(&record_aad(digest, bytes.len(), Codec::Raw, true), bytes))
             .transpose()
             .map_err(|error| SnapshotError::io(SCRATCH, error))?;
-        at(Path::new(SCRATCH), self.scratch.write_all(bytes))?;
-        if let Some(frame) = frame {
-            at(Path::new(SCRATCH), self.scratch.write_all(&frame))?;
+        let tag = frame.as_ref().map_or(&[][..], |frame| &frame[..]);
+        match &mut self.scratch {
+            Scratch::Memory(scratch) => {
+                if scratch.capacity() == 0 {
+                    *scratch = Vec::with_capacity(self.limits.staging.expect("memory staging").raw);
+                }
+                scratch.extend_from_slice(bytes);
+                scratch.extend_from_slice(tag);
+            }
+            Scratch::File(scratch) => {
+                let scratch_path = scratch.path().to_owned();
+                at(
+                    &scratch_path,
+                    scratch
+                        .write_all(bytes)
+                        .and_then(|()| scratch.write_all(tag)),
+                )?;
+            }
         }
-        ranges.insert(
+        self.ranges.insert(
             digest,
             RawRange {
                 offset: self.length,
                 length: bytes.len(),
             },
         );
+        self.seen.insert(digest);
         self.length += (bytes.len() + frame.map_or(0, |frame| frame.len())) as u64;
         Ok(())
     }
 
-    pub(super) fn accept(&mut self, staged: StagedFile) -> (Digest, u64, Vec<Digest>) {
-        self.ranges.extend(staged.ranges);
-        (staged.content, staged.length, staged.chunks)
+    fn flush_window(
+        &mut self,
+        flush: &mut impl FnMut(Window) -> Result<(), SnapshotError>,
+    ) -> Result<(), SnapshotError> {
+        flush(self.take_window()?)?;
+        self.reset_scratch()
     }
 
-    pub(super) fn discard(&mut self, staged: StagedFile) -> Result<(), SnapshotError> {
-        self.rewind(staged.start)
+    fn take_window(&mut self) -> Result<Window, SnapshotError> {
+        Ok(Window {
+            scratch: match &mut self.scratch {
+                Scratch::Memory(bytes) => WindowData::Memory(Arc::new(std::mem::take(bytes))),
+                Scratch::File(file) => WindowData::File(Arc::new(Mutex::new(at(
+                    file.path(),
+                    file.as_file().try_clone(),
+                )?))),
+            },
+            ranges: std::mem::take(&mut self.ranges),
+        })
     }
 
-    fn rewind(&mut self, start: u64) -> Result<(), SnapshotError> {
-        at(Path::new(SCRATCH), self.scratch.as_file().set_len(start))?;
-        at(
-            Path::new(SCRATCH),
-            self.scratch.seek(SeekFrom::Start(start)),
-        )?;
-        self.length = start;
+    fn reset_scratch(&mut self) -> Result<(), SnapshotError> {
+        match &mut self.scratch {
+            Scratch::Memory(_) => {}
+            Scratch::File(file) => {
+                at(file.path(), file.as_file().set_len(0))?;
+                let path = file.path().to_owned();
+                at(&path, file.seek(SeekFrom::Start(0)))?;
+            }
+        }
+        self.length = 0;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn seal(
-        self,
-        storage: &Storage,
-        index: &Reader<'_>,
-        staged: &Locator,
+        &mut self,
+        writer: &mut PackWriter<'_, '_>,
+        report: impl FnMut(u64, u64),
+    ) -> Result<(), SnapshotError> {
+        writer.stats.peak_reserved_bytes = writer
+            .stats
+            .peak_reserved_bytes
+            .max(self.peak_reserved_bytes);
+        writer.store(self.take_window()?, true, report).await?;
+        self.reset_scratch()
+    }
+}
+
+pub(super) struct PackWriter<'a, 'work> {
+    storage: &'a Storage,
+    index: Reader<'a>,
+    limits: Limits,
+    current: Option<OpenPack>,
+    pub(super) entries: Locator,
+    pub(super) stats: TransferStats,
+    work: &'work mut super::pending::Work<'a>,
+    cancellation: &'a BackupCancellation,
+    operation_id: BackupOperationId,
+    salt: Option<[u8; REPAIR_SALT_SIZE]>,
+    staged_window: bool,
+}
+
+impl<'a, 'work> PackWriter<'a, 'work> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn new(
+        storage: &'a Storage,
+        locator: Option<Digest>,
+        entries: Locator,
         repair: bool,
-        cancellation: &BackupCancellation,
+        limits: Limits,
+        cancellation: &'a BackupCancellation,
         operation_id: BackupOperationId,
-        work: &mut super::pending::Work<'_>,
-        report_work: impl FnMut(u64, u64),
-    ) -> Result<(Locator, TransferStats), SnapshotError> {
-        cancellation.check(Some(operation_id))?;
+        work: &'work mut super::pending::Work<'a>,
+    ) -> Result<Self, SnapshotError> {
+        let index = Reader::open(storage, locator).await?;
         let mut salt = [0; REPAIR_SALT_SIZE];
         if repair {
             getrandom::fill(&mut salt)
                 .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
         }
-        let stats = TransferStats {
-            peak_reserved_bytes: self.peak_reserved_bytes,
-            ..TransferStats::default()
-        };
-        if self.ranges.is_empty() {
-            return Ok((Locator::new(), stats));
-        }
-        let scratch = self.scratch.into_file();
-        let mut output = Assembler {
+        Ok(Self {
             storage,
-            scratch: Arc::new(Mutex::new(scratch)),
-            limits: self.limits,
+            index,
+            limits,
             current: None,
-            entries: Locator::new(),
-            stats,
-            report_work,
+            entries,
+            stats: TransferStats::default(),
             work,
             cancellation,
             operation_id,
             salt: repair.then_some(salt),
+            staged_window: false,
+        })
+    }
+
+    pub(super) async fn store(
+        &mut self,
+        window: Window,
+        final_window: bool,
+        report_work: impl FnMut(u64, u64),
+    ) -> Result<(), SnapshotError> {
+        self.cancellation.check(Some(self.operation_id))?;
+        if window.ranges.is_empty() && self.current.is_none() {
+            return Ok(());
+        }
+        self.staged_window |= !window.ranges.is_empty();
+        let mut output = Assembler {
+            storage: self.storage,
+            scratch: window.scratch,
+            limits: self.limits,
+            current: self.current.take(),
+            entries: &mut self.entries,
+            stats: &mut self.stats,
+            report_upload: report_work,
+            work: self.work,
+            cancellation: self.cancellation,
+            operation_id: self.operation_id,
+            salt: self.salt,
         };
-        let mut candidates = self.ranges.into_iter().peekable();
         let mut jobs = Vec::with_capacity(self.limits.workers);
-        while let Some(&(digest, _)) = candidates.peek() {
-            output.cancellation.check(Some(operation_id))?;
-            let group = locator::partition(digest);
-            let existing = index.load(group).await?;
-            while let Some((digest, range)) =
-                candidates.next_if(|(digest, _)| locator::partition(*digest) == group)
-            {
-                if staged.contains_key(&digest) {
-                    output.report_completed(range.length as u64);
-                    continue;
+        for (digest, range) in window.ranges {
+            if output.entries.contains_key(&digest) {
+                output.report_completed(range.length as u64);
+                continue;
+            }
+            if let Some(record) = self.index.get(digest).await? {
+                if !valid_reference(self.storage, &record) {
+                    return Err(SnapshotError::Integrity(format!(
+                        "invalid pack range for chunk {digest}"
+                    )));
                 }
-                if let Some(record) = existing.get(&digest) {
-                    if !valid_reference(storage, record) {
-                        return Err(SnapshotError::Integrity(format!(
-                            "invalid pack range for chunk {digest}"
-                        )));
-                    }
-                    output.report_completed(range.length as u64);
-                    continue;
-                }
-                jobs.push((digest, range));
-                if jobs.len() == output.limits.workers {
-                    output.transform(&mut jobs).await?;
-                }
+                output.report_completed(range.length as u64);
+                continue;
+            }
+            jobs.push((digest, range));
+            if jobs.len() == self.limits.workers {
+                output.transform(&mut jobs).await?;
             }
         }
         output.transform(&mut jobs).await?;
-        if let Some(pack) = output.current.take() {
+        if final_window && let Some(pack) = output.current.take() {
             output.upload(pack).await?;
         }
-        Ok((output.entries, output.stats))
+        self.current = output.current.take();
+        Ok(())
+    }
+
+    pub(super) fn pending_bytes(&self) -> u64 {
+        self.current.as_ref().map_or(0, |pack| pack.raw_bytes)
+    }
+
+    pub(super) fn finish(mut self) -> (Locator, TransferStats, Reader<'a>) {
+        if self.staged_window
+            && let Some(staging) = self.limits.staging
+        {
+            self.stats.peak_reserved_bytes += staging.reservation;
+        }
+        (self.entries, self.stats, self.index)
     }
 }
 
 struct Assembler<'a, 'work, 'storage, F> {
     storage: &'a Storage,
-    scratch: Arc<Mutex<File>>,
+    scratch: WindowData,
     limits: Limits,
     current: Option<OpenPack>,
-    entries: Locator,
-    stats: TransferStats,
-    report_work: F,
+    entries: &'work mut Locator,
+    stats: &'work mut TransferStats,
+    report_upload: F,
     work: &'work mut super::pending::Work<'storage>,
     cancellation: &'a BackupCancellation,
     operation_id: BackupOperationId,
@@ -294,7 +460,7 @@ struct Assembler<'a, 'work, 'storage, F> {
 
 impl<F: FnMut(u64, u64)> Assembler<'_, '_, '_, F> {
     fn report_completed(&mut self, bytes: u64) {
-        (self.report_work)(bytes, self.stats.data_pack_bytes_uploaded);
+        (self.report_upload)(bytes, self.stats.data_pack_bytes_uploaded);
     }
 
     async fn transform(&mut self, jobs: &mut Vec<(Digest, RawRange)>) -> Result<(), SnapshotError> {
@@ -308,27 +474,21 @@ impl<F: FnMut(u64, u64)> Assembler<'_, '_, '_, F> {
         let handles: Vec<_> = jobs
             .drain(..)
             .map(|(digest, range)| {
-                let scratch = Arc::clone(&self.scratch);
+                let scratch = self.scratch.clone();
                 let encoder = self.limits.encoder;
                 let encryption = self.storage.encryption.clone();
                 tokio::task::spawn_blocking(move || -> io::Result<_> {
                     let mut raw = vec![0; range.length];
-                    {
-                        let mut file = scratch
-                            .lock()
-                            .map_err(|_| io::Error::other("backup scratch lock failed"))?;
-                        file.seek(SeekFrom::Start(range.offset))?;
-                        file.read_exact(&mut raw)?;
-                        if let Some(key) = &encryption {
-                            let mut frame = [0; FRAME_SIZE];
-                            file.read_exact(&mut frame)?;
-                            drop(file);
-                            key.open(
-                                &record_aad(digest, range.length, Codec::Raw, true),
-                                &mut raw,
-                                &frame,
-                            )?;
-                        }
+                    if let Some(key) = &encryption {
+                        let mut frame = [0; FRAME_SIZE];
+                        scratch.read_at(range.offset, &mut raw, &mut frame)?;
+                        key.open(
+                            &record_aad(digest, range.length, Codec::Raw, true),
+                            &mut raw,
+                            &frame,
+                        )?;
+                    } else {
+                        scratch.read_at(range.offset, &mut raw, &mut [])?;
                     }
                     let (codec, mut bytes) = match encoder {
                         Some(encoder) => encoder.encode(raw)?,
@@ -359,7 +519,7 @@ impl<F: FnMut(u64, u64)> Assembler<'_, '_, '_, F> {
                 ready.extend(self.current.take());
             }
             if self.current.is_none() {
-                self.current = Some(OpenPack::new(self.salt.as_ref())?);
+                self.current = Some(OpenPack::new(self.salt.as_ref(), self.limits.staging)?);
             }
             self.current.as_mut().expect("pack is available").add(
                 digest,
@@ -381,12 +541,16 @@ impl<F: FnMut(u64, u64)> Assembler<'_, '_, '_, F> {
         self.stats.peak_reserved_bytes = self.stats.peak_reserved_bytes.max(TRANSFER_RESERVATION);
         let digest = Digest::from_sha256(pack.hash);
         let key = format::object_key(format::PACK, digest);
-        let outcome = self
-            .storage
-            .backend
-            .create_file_if_absent(&key, &pack.file, pack.length, &digest.to_string())
-            .await
-            .map_err(|error| format::storage_error(self.storage, &key, error))?;
+        let backend = &self.storage.backend;
+        let outcome = match &pack.data {
+            PackData::Memory(bytes) => backend.create_if_absent(&key, bytes).await,
+            PackData::File(file) => {
+                backend
+                    .create_file_if_absent(&key, file, pack.length, &digest.to_string())
+                    .await
+            }
+        }
+        .map_err(|error| format::storage_error(self.storage, &key, error))?;
         match outcome {
             CreateOutcome::Created => {
                 self.stats.uploaded_bytes += pack.length;
@@ -426,8 +590,25 @@ impl<F: FnMut(u64, u64)> Assembler<'_, '_, '_, F> {
     }
 }
 
+enum PackData {
+    Memory(Vec<u8>),
+    File(File),
+}
+
+impl PackData {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
+        match self {
+            Self::Memory(pack) => {
+                pack.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::File(file) => at(Path::new(SCRATCH), file.write_all(bytes)),
+        }
+    }
+}
+
 struct OpenPack {
-    file: File,
+    data: PackData,
     hash: Sha256,
     length: u64,
     raw_bytes: u64,
@@ -435,21 +616,27 @@ struct OpenPack {
 }
 
 impl OpenPack {
-    fn new(salt: Option<&[u8; REPAIR_SALT_SIZE]>) -> Result<Self, SnapshotError> {
-        let mut file = at(Path::new(SCRATCH), tempfile::tempfile())?;
-        at(Path::new(SCRATCH), file.write_all(MAGIC))?;
+    fn new(
+        salt: Option<&[u8; REPAIR_SALT_SIZE]>,
+        staging: Option<MemoryStaging>,
+    ) -> Result<Self, SnapshotError> {
+        let mut data = match staging {
+            Some(staging) => PackData::Memory(Vec::with_capacity(staging.pack)),
+            None => PackData::File(at(Path::new(SCRATCH), tempfile::tempfile())?),
+        };
+        data.append(MAGIC)?;
         let mut hash = Sha256::new();
         hash.update(MAGIC);
         let mut length = MAGIC.len() as u64;
         if let Some(salt) = salt {
             // A repaired staged pack must have a new immutable object key
             // even if it contains exactly the same sequence of records.
-            at(Path::new(SCRATCH), file.write_all(salt))?;
+            data.append(salt)?;
             hash.update(salt);
             length += salt.len() as u64;
         }
         Ok(Self {
-            file,
+            data,
             hash,
             length,
             raw_bytes: 0,
@@ -465,11 +652,11 @@ impl OpenPack {
         bytes: &[u8],
         frame: Option<&[u8; FRAME_SIZE]>,
     ) -> Result<(), SnapshotError> {
-        at(Path::new(SCRATCH), self.file.write_all(bytes))?;
+        self.data.append(bytes)?;
         self.hash.update(bytes);
         let mut stored_length = bytes.len() as u64;
         if let Some(frame) = frame {
-            at(Path::new(SCRATCH), self.file.write_all(frame))?;
+            self.data.append(frame)?;
             self.hash.update(frame);
             stored_length += FRAME_SIZE as u64;
         }

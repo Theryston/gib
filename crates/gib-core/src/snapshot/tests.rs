@@ -180,6 +180,9 @@ async fn a_warm_scan_publishes_without_writing_data_packs_or_the_same_tree() {
             if key.starts_with("tree-") {
                 self.1.trees.fetch_add(1, Ordering::Relaxed);
             }
+            if key.starts_with("pack-") {
+                self.1.packs.fetch_add(1, Ordering::Relaxed);
+            }
             self.0.backend.create_if_absent(key, bytes).await
         }
         async fn create_file_if_absent(
@@ -345,6 +348,12 @@ mod pipeline {
         }
 
         async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
+            if key.starts_with("pack-") {
+                self.traffic.packs.fetch_add(1, Relaxed);
+                self.traffic
+                    .largest_pack
+                    .fetch_max(bytes.len() as u64, Relaxed);
+            }
             if key.starts_with("locator-partition-") {
                 self.traffic.partition_writes.fetch_add(1, Relaxed);
             }
@@ -452,6 +461,66 @@ mod pipeline {
                 seed as u8
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn reuses_packs_staged_during_an_interrupted_scan_without_publishing() {
+        use crate::{
+            BackupCancellation, BackupPhase, ContinueBackupRequest, backup_with_progress,
+            continue_backup,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("existing"), b"previous version").unwrap();
+        let storage = Storage::local(fixture.path().join("repository")).unwrap();
+        let previous = backup(BackupRequest::new(storage.clone(), &source))
+            .await
+            .unwrap();
+
+        let data = content(20 * 1024 * 1024);
+        fs::write(source.join("payload"), &data).unwrap();
+        let cancellation = BackupCancellation::default();
+        let interrupted = backup_with_progress(
+            BackupRequest::new(storage.clone(), &source)
+                .with_tuning(BackupTuning {
+                    compress: 0,
+                    ..BackupTuning::default()
+                })
+                .with_cancellation(cancellation.clone()),
+            |event| {
+                if event.phase == BackupPhase::Scanning && event.uploaded_bytes > 0 {
+                    cancellation.cancel();
+                }
+            },
+        )
+        .await;
+        let Err(SnapshotError::BackupCanceled {
+            operation_id: Some(operation),
+        }) = interrupted
+        else {
+            panic!("{interrupted:?}");
+        };
+        let old = fixture.path().join("old");
+        let restored = restore(RestoreRequest::new(storage.clone(), "latest", &old))
+            .await
+            .unwrap();
+        assert_eq!(restored.snapshot_id, previous.snapshot_id);
+        assert!(!old.join("payload").exists());
+
+        let resumed = continue_backup(ContinueBackupRequest::new(
+            storage.clone(),
+            operation.to_string(),
+        ))
+        .await
+        .unwrap();
+        assert!(resumed.data_pack_bytes_uploaded < data.len() as u64);
+        let target = fixture.path().join("restored");
+        restore(RestoreRequest::new(storage, "latest", &target))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(target.join("payload")).unwrap(), data);
     }
 
     #[tokio::test]

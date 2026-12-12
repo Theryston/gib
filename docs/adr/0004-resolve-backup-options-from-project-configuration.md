@@ -16,7 +16,7 @@ Treat a missing `version` as version `1`. Every table and option is optional. Ve
 | Table | Recognized fields |
 | --- | --- |
 | `[repository]` | `storage`, `key` |
-| `[backup]` | `root_path`, `message`, `compress`, `chunk_size`, `concurrency`, `memory_budget`, `ignore` |
+| `[backup]` | `root_path`, `comment` (legacy alias `message`), `compress`, `chunk_size`, `concurrency`, `memory_budget`, `ignore` |
 | `[live]` | `message`, `debounce_ms`, `poll_ms` |
 | `[restore]` | `target_path` |
 

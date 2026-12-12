@@ -49,6 +49,87 @@ fn backs_up_and_restores_a_local_snapshot_across_cli_processes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn backs_up_large_files_with_a_bounded_spool_or_without_a_temp_directory() {
+    use std::os::unix::process::CommandExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let mut seed = 0x3fu64;
+    let bytes: Vec<_> = (0..20 * 1024 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        })
+        .collect();
+    fs::write(source.join("large"), &bytes).unwrap();
+
+    for (key, budget) in [("spool", "4MiB"), ("memory", "128MiB")] {
+        let mut command = fixture.command();
+        command.args([
+            "backup",
+            "--no-config",
+            "-s",
+            "local",
+            "-k",
+            key,
+            "-r",
+            "source",
+            "--compress",
+            "0",
+            "--memory-budget",
+            budget,
+        ]);
+        if key == "spool" {
+            // SAFETY: The child only lowers its file size limit and configures a signal.
+            unsafe {
+                command.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 9 * 1024 * 1024,
+                        rlim_max: 9 * 1024 * 1024,
+                    };
+                    if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                        || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        } else {
+            command.env("TMPDIR", root.join("does-not-exist"));
+        }
+        let backup = success(command.output().unwrap());
+        assert_eq!(backup["logical_bytes"], bytes.len() as u64);
+        assert!(backup["data_pack_bytes_uploaded"].as_u64().unwrap() >= bytes.len() as u64);
+        let target = root.join(format!("restore-{key}"));
+        success(
+            fixture
+                .command()
+                .args([
+                    "restore",
+                    "--no-config",
+                    "-s",
+                    "local",
+                    "-k",
+                    key,
+                    "--backup",
+                    "latest",
+                    "--target-path",
+                ])
+                .arg(&target)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(fs::read(target.join("large")).unwrap(), bytes);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn restores_verified_files_when_explicit_sync_is_unavailable() {
     use std::io;
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
@@ -567,7 +648,7 @@ fn literal_exclusions_and_registered_roots_are_pruned_from_new_snapshots() {
 }
 
 #[test]
-fn records_saved_author_and_the_resolved_optional_message() {
+fn records_saved_author_and_the_resolved_optional_comment() {
     let fixture = Fixture::new();
     let root = fixture.root();
     let source = root.join("source");
@@ -575,7 +656,7 @@ fn records_saved_author_and_the_resolved_optional_message() {
     fs::write(source.join("report"), "content").unwrap();
     fs::write(
         root.join("gib.toml"),
-        "[repository]\nstorage = 'local'\nkey = 'work'\n[backup]\nroot_path = 'source'\nmessage = 'project description'\n",
+        "[repository]\nstorage = 'local'\nkey = 'work'\n[backup]\nroot_path = 'source'\ncomment = 'project description'\n",
     )
     .unwrap();
     success(
@@ -589,7 +670,7 @@ fn records_saved_author_and_the_resolved_optional_message() {
     success(
         fixture
             .command()
-            .args(["backup", "-m", "overridden description"])
+            .args(["backup", "--comment", "overridden description"])
             .output()
             .unwrap(),
     );
@@ -604,6 +685,7 @@ fn records_saved_author_and_the_resolved_optional_message() {
             .unwrap(),
     );
     assert_eq!(configured["author"], "Test Author <test@example.com>");
+    assert_eq!(configured["comment"], "project description");
     assert_eq!(configured["message"], "project description");
     let overridden = success(
         fixture
@@ -612,6 +694,7 @@ fn records_saved_author_and_the_resolved_optional_message() {
             .unwrap(),
     );
     assert_eq!(overridden["author"], "Test Author <test@example.com>");
+    assert_eq!(overridden["comment"], "overridden description");
     assert_eq!(overridden["message"], "overridden description");
 }
 

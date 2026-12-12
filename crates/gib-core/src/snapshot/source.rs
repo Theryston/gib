@@ -1,13 +1,13 @@
 mod cache;
 mod fs;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs as std_fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use self::fs::{Directory, Info, Kind};
 use self::queue::{DirectoryJob, DirectoryQueue};
 use super::format::{EntryKind, RelativePath, Tree, TreeEntry};
 use super::native::{EntryMetadata, NativeString, Permissions};
-use super::pack::{PackBuilder, StagedFile};
+use super::pack::{PackBuilder, StagedFile, Window};
 use super::pending::{BackupCancellation, StagedFile as CheckpointFile};
 use super::tuning::Limits;
 use super::{BackupWarning, SnapshotError, SnapshotId, at};
@@ -203,6 +203,7 @@ impl ScanReport {
 pub(super) fn capture(
     root: &SourceRoot,
     options: ScanOptions<'_>,
+    mut send_window: impl FnMut(Window) -> Result<(), SnapshotError>,
 ) -> Result<Captured, SnapshotError> {
     let mut storage_roots = BTreeMap::new();
     for registered in options.local_storage_roots {
@@ -260,7 +261,10 @@ pub(super) fn capture(
             })
         });
     let pack = PackBuilder::new(options.limits, options.encryption.clone())?;
-    let scratch_path = at(pack.scratch_path(), pack.scratch_path().canonicalize())?;
+    let scratch_path = pack
+        .scratch_path()
+        .map(|path| at(path, path.canonicalize()))
+        .transpose()?;
     let policy = ScanPolicy {
         scratch_path,
         exclusions: options.exclusions,
@@ -271,6 +275,7 @@ pub(super) fn capture(
         operation_id: options.operation_id,
         pending_files: options.pending_files,
         report: options.report,
+        send_window: RefCell::new(&mut send_window),
     };
     let mut captured = Captured {
         tree: Tree {
@@ -330,7 +335,7 @@ struct ReusedFile {
 }
 
 struct ScanPolicy<'a> {
-    scratch_path: PathBuf,
+    scratch_path: Option<PathBuf>,
     exclusions: &'a BTreeSet<BackupExclusion>,
     storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
     cache_directory: Option<PathBuf>,
@@ -339,6 +344,7 @@ struct ScanPolicy<'a> {
     operation_id: super::BackupOperationId,
     pending_files: BTreeMap<RelativePath, CheckpointFile>,
     report: Option<ScanReport>,
+    send_window: RefCell<&'a mut dyn FnMut(Window) -> Result<(), SnapshotError>>,
 }
 
 impl ScanPolicy<'_> {
@@ -414,7 +420,9 @@ fn walk_directory(
         }
         let relative = parent.join(&name);
         let absolute = path.join(&name);
-        if absolute == policy.scratch_path || queue.scratch_path() == Some(&absolute) {
+        if policy.scratch_path.as_deref() == Some(&absolute)
+            || queue.scratch_path() == Some(&absolute)
+        {
             continue;
         }
         let path_in_tree = RelativePath::from_path(&relative)?;
@@ -531,12 +539,11 @@ fn capture_entry(
                         else {
                             continue;
                         };
-                        let (content, length, chunks) = captured.pack.accept(staged);
                         (
                             EntryKind::File {
-                                content,
-                                length,
-                                chunks,
+                                content: staged.content,
+                                length: staged.length,
+                                chunks: staged.chunks,
                             },
                             actual,
                             true,
@@ -642,17 +649,19 @@ fn read_stable_file(
             report: policy.report.as_ref(),
         },
         before.fingerprint.length.saturating_add(1),
+        |window| (policy.send_window.borrow_mut())(window),
     );
     policy.cancellation.check(Some(policy.operation_id))?;
     if at(path, fs::file_info(&file))? != before || entry_changed(parent, name, path, before)? {
-        if let Ok(staged) = read {
-            pack.discard(staged)?;
+        if let Err(error) = read
+            && !matches!(&error, SnapshotError::Io { path: failed, .. } if failed == path)
+        {
+            return Err(error);
         }
         return Ok(None);
     }
     let staged = read?;
     if staged.length != before.fingerprint.length {
-        pack.discard(staged)?;
         return Ok(None);
     }
     Ok(Some((staged, actual.fingerprint)))
@@ -674,5 +683,11 @@ impl Read for CountedReader<'_> {
             report.update(|activity| activity.source_bytes_read = *self.bytes_read);
         }
         Ok(bytes)
+    }
+}
+
+impl Seek for CountedReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
     }
 }

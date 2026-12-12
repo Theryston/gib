@@ -79,6 +79,8 @@ fn confirms_a_hidden_new_repository_password_but_unlocks_with_one_prompt() {
     first.wait_for("Confirm repository password");
     assert!(!home.path().join("storage/work/.gib-repository").exists());
     first.send(&format!("{password}\r"));
+    first.wait_for("Comment (optional");
+    first.send("\r");
     assert!(first.finish().success(), "{}", first.output());
     assert!(!first.output().contains(password));
 
@@ -87,6 +89,8 @@ fn confirms_a_hidden_new_repository_password_but_unlocks_with_one_prompt() {
     });
     next.wait_for("Repository password");
     next.send(&format!("{password}\r"));
+    next.wait_for("Comment (optional");
+    next.send("\r");
     assert!(next.finish().success(), "{}", next.output());
     assert!(!next.output().contains(password));
     assert!(!next.output().contains("Confirm repository password"));
@@ -961,6 +965,8 @@ fn backup_and_restore_update_a_single_terminal_line_then_keep_the_summary() {
                 key,
                 "-r",
                 "source",
+                "--comment",
+                "",
             ],
             width,
             |command| {
@@ -1059,9 +1065,63 @@ fn backup_prompts_to_select_the_only_storage_and_to_replace_an_invalid_directory
     terminal.send("\r");
     terminal.wait_for("Repository key");
     terminal.send("chosen-key\r");
+    terminal.wait_for("Comment (optional");
+    terminal.send("Before moving my files\r");
     terminal.wait_for("Committed snapshot");
     assert!(terminal.finish().success(), "{}", terminal.output());
     assert!(destination.join("chosen-key").is_dir());
+
+    let output = terminal.output();
+    let id = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Snapshot").map(str::trim))
+        .unwrap();
+    std::fs::write(source.join("test.txt"), "newer content").unwrap();
+    let mut newer = Terminal::spawn_with(
+        home.path(),
+        &[
+            "backup",
+            "--no-config",
+            "-s",
+            "only-storage",
+            "-k",
+            "chosen-key",
+        ],
+        |command| {
+            command.current_dir(&source);
+        },
+    );
+    newer.wait_for("Comment (optional");
+    newer.send("\r");
+    assert!(newer.finish().success(), "{}", newer.output());
+
+    let mut restore = Terminal::spawn_with(
+        home.path(),
+        &[
+            "restore",
+            "--no-config",
+            "-s",
+            "only-storage",
+            "-k",
+            "chosen-key",
+            "--target-path",
+            "restored",
+        ],
+        |command| {
+            command.current_dir(home.path());
+        },
+    );
+    restore.wait_for_screen("No comment");
+    restore.wait_for_screen(&format!("{}  ·  Before moving my files", &id[..8]));
+    assert!(!restore.output().contains(id));
+    restore.send("Before moving\r");
+    restore.wait_for("Restore this selection?");
+    restore.send("y\r");
+    assert!(restore.finish().success(), "{}", restore.output());
+    assert_eq!(
+        std::fs::read(home.path().join("restored/test.txt")).unwrap(),
+        b"source"
+    );
 }
 
 #[test]

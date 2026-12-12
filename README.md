@@ -28,7 +28,19 @@ WebDAV backup supports rclone v1.76.1 running as a single WebDAV server over a l
 
 WebDAV restore verifies ranged responses and can fall back to streaming whole packs into the system temporary directory. A restore downloads each fallback pack at most once, then verifies the requested records before installing files.
 
-## Restore a snapshot
+## Backup and restore
+
+Backup seals and sends packs in bounded windows while reading the source. With
+the default memory budget and chunk size, file data is staged in memory. Tighter
+memory budgets use bounded scratch files, which are recycled between windows.
+Local repositories still need free space for the packs they store. Wide directory
+scans may spill the pending directory queue to temporary storage.
+
+When creating a backup, enter an optional comment at the terminal prompt or
+use `gib backup --comment "Before reorganizing Downloads"`. Press Enter on an
+empty prompt to skip it. Set `[backup].comment` in `gib.toml` for a default.
+The restore snapshot picker is searchable by comment and shows the first
+eight characters of each snapshot ID.
 
 `gib restore --storage local --backup latest` restores a whole snapshot into the
 working directory. Choose another destination with `--target-path <PATH>`. The

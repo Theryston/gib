@@ -27,6 +27,13 @@ When implementing `--continue`, retain the saved chunking strategy and parameter
 
 Reserve bytes for buffers that coexist during reading, transformation, pack assembly and upload. Count each allocation while the operation owns it and release the reservation when ownership ends. Apply backpressure to reduce effective concurrency when the next work item would exceed the budget. Track total process memory separately in benchmarks.
 
+Hand off a window when its staged data reaches the pack target, with at most one
+extra chunk in that window. Pause source reads until the writer consumes it.
+Reserve memory for both the raw window and pack assembly when the budget permits.
+Under a smaller budget, recycle a bounded file-backed window. Sealed packs are
+stored and checkpointed as they become ready. Only the generation commit makes
+the new snapshot visible.
+
 If the engine cannot fit even one supported work unit for the selected chunking and compression settings, fail before repository writes. Report the conflicting settings and the minimum budget needed for that configuration. Keep the requested chunk target, compression level and budget fixed throughout the operation. Pack size and memory budget are independent because packs can be assembled and transferred in bounded pieces.
 
 ## Choose release defaults from benchmarks

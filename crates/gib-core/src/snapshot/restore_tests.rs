@@ -15,6 +15,7 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
     let repository = Repository::init(storage.clone()).await.unwrap();
     let operation = BackupOperationId(uuid::Uuid::nil());
     let cancellation = BackupCancellation::default();
+    let limits = BackupTuning::default().limits(false).unwrap();
     let mut captured = source::capture(
         &root,
         source::ScanOptions {
@@ -25,12 +26,13 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             repository_id: repository.id(),
             predecessor: None,
             encryption: None,
-            limits: BackupTuning::default().limits(false).unwrap(),
+            limits,
             cancellation: &cancellation,
             operation_id: operation,
             pending_files: Default::default(),
             report: None,
         },
+        |_| panic!("fixture exceeds one backup window"),
     )
     .unwrap();
     configure(&mut captured.tree);
@@ -50,6 +52,21 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             activity_only: false,
         },
     };
+    let mut work = pending::Work::new(storage, operation);
+    let mut writer = super::pack::PackWriter::new(
+        storage,
+        None,
+        Default::default(),
+        false,
+        limits,
+        &cancellation,
+        operation,
+        &mut work,
+    )
+    .await
+    .unwrap();
+    captured.pack.seal(&mut writer, |_, _| {}).await.unwrap();
+    let (records, transfer, index) = writer.finish();
     publication::publish(
         storage,
         repository.id(),
@@ -62,9 +79,10 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             message: None,
         },
         &mut progress,
-        &mut pending::Work::new(storage, operation),
-        Default::default(),
-        Default::default(),
+        &mut work,
+        index,
+        records,
+        transfer,
         &cancellation,
         Default::default(),
     )

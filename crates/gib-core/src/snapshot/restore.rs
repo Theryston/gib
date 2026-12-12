@@ -12,6 +12,14 @@ use super::{
 };
 use crate::{Repository, RepositoryId, Storage};
 
+/// Identifies a committed snapshot and its optional user comment.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SnapshotSummary {
+    pub id: SnapshotId,
+    pub comment: Option<String>,
+}
+
 /// A committed snapshot pinned for browsing and restore.
 pub struct RestoreSnapshot {
     storage: Storage,
@@ -152,6 +160,11 @@ impl RestorePlan {
         self.snapshot.id()
     }
 
+    /// Returns the comment recorded in the reviewed snapshot.
+    pub fn comment(&self) -> Option<&str> {
+        self.snapshot.manifest.message.as_deref()
+    }
+
     /// The absolute restore destination.
     pub fn target(&self) -> &Path {
         self.destination.target()
@@ -257,5 +270,11 @@ impl Repository {
     pub async fn committed_snapshots(&self) -> Result<Vec<SnapshotId>, SnapshotError> {
         check_storage(&self.storage)?;
         publication::snapshot_ids(&self.storage, self.id()).await
+    }
+
+    /// Lists committed snapshot IDs and comments in newest-first commit order.
+    pub async fn snapshot_summaries(&self) -> Result<Vec<SnapshotSummary>, SnapshotError> {
+        check_storage(&self.storage)?;
+        publication::snapshot_summaries(&self.storage, self.id()).await
     }
 }

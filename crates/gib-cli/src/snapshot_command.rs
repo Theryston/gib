@@ -74,11 +74,12 @@ pub(crate) fn backup_command() -> Command {
                 .help("Exclude this literal entry name at every depth"),
         )
         .arg(
-            Arg::new("message")
-                .long("message")
+            Arg::new("comment")
+                .long("comment")
+                .alias("message")
                 .short('m')
-                .value_name("MESSAGE")
-                .help("Optional snapshot message"),
+                .value_name("COMMENT")
+                .help("Optional comment for finding this snapshot later"),
         )
         .arg(
             path("config")
@@ -182,7 +183,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
             .or_else(|| args.get_one("key"))
             .cloned(),
         source: args.get_one::<PathBuf>("root-path").cloned(),
-        message: args.get_one::<String>("message").cloned(),
+        message: args.get_one::<String>("comment").cloned(),
         tuning: BackupTuningOverrides {
             compress: args.get_one::<i32>("compress").copied(),
             chunk_size: args
@@ -328,8 +329,19 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         Ok(None) | Err(PreferencesError::Missing(_)) => {}
         Err(error) => return Err(error.into()),
     }
-    if let Some(message) = selection.message {
-        request = request.with_message(message);
+    let comment = match selection.message {
+        Some(comment) => Some(comment),
+        None if mode.can_prompt() => Some(mode.resolve_text(
+            None,
+            "backup",
+            "--comment <COMMENT>",
+            "Comment (optional, Enter to skip)",
+            |input| Ok::<_, std::convert::Infallible>(input.trim().to_owned()),
+        )?),
+        None => None,
+    };
+    if let Some(comment) = comment.filter(|comment| !comment.trim().is_empty()) {
+        request = request.with_message(comment);
     }
     let outcome = run(display.drive(
         &latest,
