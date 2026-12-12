@@ -32,7 +32,10 @@ async fn backup_traverses_a_searchable_ancestor_without_requiring_directory_list
     }
     assert!(repository.is_dir());
     let result = gib_core::backup(BackupRequest::new(storage.clone(), &source)).await;
+    let fresh_storage = Storage::local(ancestor.join("storage-parent/new-repository")).unwrap();
+    let fresh = gib_core::backup(BackupRequest::new(fresh_storage, &source)).await;
     fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+    fresh.unwrap();
     let updated = result.unwrap();
 
     let restored = restore(RestoreRequest::new(storage.clone(), "latest", &target))

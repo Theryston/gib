@@ -38,7 +38,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::storage::{StorageRegistration, StorageSettings};
+use crate::repository::RepositoryInit;
+use crate::storage::{OperationLock, StorageRegistration, StorageSettings};
 use crate::{
     AuthorError, BackupExclusion, Repository, RepositoryAccess, RepositoryError, RepositoryId,
     Storage, validate_author,
@@ -681,9 +682,21 @@ pub async fn backup_with_progress(
             io::Error::other("Local repository path changed"),
         ));
     }
-    verify_publication(&storage).await?;
+    let (verified, opened) = tokio::join!(verify_publication(&storage), async {
+        let prepared = Repository::prepare_init(&storage, &request.access).await?;
+        let previous = match &prepared {
+            RepositoryInit::Open(repository) => {
+                Some(backup_predecessor(&repository.storage, repository.id()).await)
+            }
+            RepositoryInit::Create { .. } => None,
+        };
+        Ok::<_, RepositoryError>((prepared, previous))
+    },);
+    verified?;
     request.cancellation.check(None)?;
-    let repository = Repository::init_with_access(storage, &request.access).await?;
+    let (prepared, previous) = opened?;
+    let previous = previous.transpose()?;
+    let repository = Repository::finish_init(storage, &request.access, prepared).await?;
     let storage = &repository.storage;
     let limits = if repository.is_encrypted() && !request.access.create_encrypted {
         request
@@ -695,20 +708,55 @@ pub async fn backup_with_progress(
     };
     request.cancellation.check(None)?;
     let checkpoint = pending::Checkpoint::new(repository.id(), id, &source, &request)?;
-    let ownership = pending::lock(storage, id).await?;
-    let result = run_backup(
-        storage,
-        repository.id(),
-        checkpoint,
-        source,
-        request.cancellation,
-        request.reuse_cache,
-        limits,
-        false,
-        publication::Journal::default(),
-        progress,
-        start,
-    )
+    let (started, previous) = tokio::join!(
+        async {
+            let ownership = pending::lock(storage, id).await?;
+            let saved = match request.cancellation.check(Some(id)) {
+                Ok(()) => checkpoint.save(storage).await,
+                Err(error) => Err(error),
+            };
+            Ok::<_, SnapshotError>((ownership, saved))
+        },
+        async {
+            match previous {
+                Some(previous) => Ok(previous),
+                // A concurrent initializer may already have published while this
+                // operation waited for capability verification and initialization.
+                None => backup_predecessor(storage, repository.id()).await,
+            }
+        },
+    );
+    let (ownership, saved) = started?;
+    let mut ownership = Some(ownership);
+    let result = async {
+        let previous = match (previous, saved) {
+            (Ok(previous), Ok(())) => previous,
+            (_, Err(error @ SnapshotError::BackupCanceled { .. })) => return Err(error),
+            (Err(error), Ok(())) => {
+                // Nothing was scanned. Avoid leaving a checkpoint just because
+                // this read-only prerequisite finished after the header write.
+                let _ = pending::Work::new(storage, id).finish(id).await;
+                return Err(error);
+            }
+            (Err(error), Err(_)) | (Ok(_), Err(error)) => return Err(error),
+        };
+        run_backup(
+            storage,
+            repository.id(),
+            checkpoint,
+            source,
+            request.cancellation,
+            request.reuse_cache,
+            limits,
+            false,
+            previous,
+            publication::Journal::default(),
+            &mut ownership,
+            progress,
+            start,
+        )
+        .await
+    }
     .await;
     pending::unlock(storage, id, ownership, result).await
 }
@@ -746,11 +794,13 @@ async fn resume(
     // Reject invalid invocation settings while the repository is still read-only.
     resume_limits(&checkpoint, &request, repository.is_encrypted())?;
     verify_publication(storage).await?;
-    let ownership = pending::lock(storage, id).await?;
+    let mut ownership = Some(pending::lock(storage, id).await?);
     let result = async {
         let recovery = inspect().await?;
         if let publication::Recovery::Committed(outcome) = recovery {
-            let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
+            let cleanup = pending::Work::new(storage, id)
+                .finish_published(id, ownership.take().expect("claimed operation"), true)
+                .await;
             return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
         }
         let checkpoint = pending::Checkpoint::load(storage, repository_id, id).await?;
@@ -764,7 +814,9 @@ async fn resume(
                     .check(Some(id))
                     .map_err(|source| proposal.uncertain(source))?;
                 let outcome = proposal.recovered(proposal.commit(storage).await?);
-                let cleanup = pending::Work::new(storage, id).finish_recovered(id).await;
+                let cleanup = pending::Work::new(storage, id)
+                    .finish_published(id, ownership.take().expect("claimed operation"), true)
+                    .await;
                 return Ok(backup_outcome(repository_id, id, outcome, cleanup, start));
             }
             publication::Recovery::Ready(journal) => journal,
@@ -773,6 +825,7 @@ async fn resume(
         let path = checkpoint.source_path()?;
         let source = source::resolve_root(storage, request.source.as_deref().unwrap_or(&path))?;
         checkpoint.verify_source(&source)?;
+        let previous = backup_predecessor(storage, repository.id()).await?;
         run_backup(
             storage,
             repository.id(),
@@ -782,7 +835,9 @@ async fn resume(
             request.reuse_cache,
             limits,
             true,
+            previous,
             journal,
+            &mut ownership,
             progress,
             start,
         )
@@ -862,6 +917,17 @@ fn preparing<F: FnMut(BackupProgress)>(
     progress
 }
 
+async fn backup_predecessor(
+    storage: &Storage,
+    repository_id: RepositoryId,
+) -> Result<Option<(publication::Generation, format::Manifest)>, SnapshotError> {
+    let Some(generation) = publication::current_generation(storage, repository_id).await? else {
+        return Ok(None);
+    };
+    let snapshot = publication::load_snapshot(storage, &generation).await?;
+    Ok(Some((generation, snapshot)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_backup(
     storage: &Storage,
@@ -872,31 +938,26 @@ async fn run_backup(
     reuse_cache: bool,
     limits: tuning::Limits,
     continuing: bool,
+    previous: Option<(publication::Generation, format::Manifest)>,
     journal: publication::Journal,
+    ownership: &mut Option<OperationLock>,
     mut progress: Progress<impl FnMut(BackupProgress)>,
     start: Instant,
 ) -> Result<BackupOutcome, SnapshotError> {
     let operation_id = checkpoint.operation_id;
     cancellation.check(Some(operation_id))?;
-    let previous = publication::current_generation(storage, repository_id).await?;
-    let previous_snapshot = match &previous {
-        Some(generation) => Some(publication::load_snapshot(storage, generation).await?),
-        None => None,
+    let (previous, previous_snapshot) = previous.unzip();
+    let limits = if !continuing && previous.is_none() && storage.backend.local_root().is_some() {
+        limits.for_initial_local_backup()
+    } else {
+        limits
     };
-    if !continuing {
-        checkpoint.save(storage).await?;
-    }
     let exclusions = checkpoint.exclusions()?;
     let local_storage_roots = checkpoint.storage_roots()?;
     let cache_directory = checkpoint.cache_directory()?;
-    let predecessor = match &previous_snapshot {
-        Some(manifest)
-            if reuse_cache && cache_directory.is_some() && storage.encryption.is_none() =>
-        {
-            Some((manifest.id, tree::load(storage, manifest.tree).await?))
-        }
-        _ => None,
-    };
+    let predecessor = previous_snapshot
+        .as_ref()
+        .and_then(|manifest| manifest.source_inventory);
     let mut work = pending::Work::new(storage, operation_id);
     let reusable = if continuing {
         let root = previous_snapshot.as_ref().map(|manifest| manifest.locator);
@@ -913,15 +974,59 @@ async fn run_backup(
         &cancellation,
         operation_id,
         &mut work,
-    )
-    .await?;
+    )?;
     let scan_cancellation = cancellation.clone();
     let encryption = storage.encryption.clone();
     progress.phase(BackupPhase::Scanning);
+    let previous_tree = previous_snapshot
+        .as_ref()
+        .filter(|manifest| manifest.source_inventory.is_none())
+        .map(|manifest| manifest.tree);
+    let (source, fallback_reuse) = if let (true, Some(directory), Some(tree)) =
+        (reuse_cache, cache_directory.as_ref(), previous_tree)
+    {
+        let directory = directory.clone();
+        let encryption = encryption.clone();
+        let exclusions = exclusions.clone();
+        let storage_roots = local_storage_roots.clone();
+        let (source, cached) = tokio::task::spawn_blocking(move || {
+            let cached = source::load_fingerprint_cache(
+                &source,
+                &directory,
+                repository_id,
+                encryption,
+                &exclusions,
+                &storage_roots,
+                tree,
+            );
+            (source, cached)
+        })
+        .await
+        .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
+        let reuse = if let Some((scope, fingerprints)) = cached {
+            tree::load(storage, tree).await.ok().map(|mut tree| {
+                tree.entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                source::Reuse {
+                    scope,
+                    fingerprints,
+                    tree,
+                }
+            })
+        } else {
+            None
+        };
+        (source, reuse)
+    } else {
+        (source, None)
+    };
+    cancellation.check(Some(operation_id))?;
     let (scan_updates, mut reports) = tokio::sync::watch::channel(source::ScanActivity::default());
     let (windows, mut pending_window) = tokio::sync::mpsc::channel(1);
     let mut scan = tokio::task::spawn_blocking(move || {
-        source::capture(
+        let mut in_flight: Option<tokio::sync::oneshot::Receiver<()>> = None;
+        let stopped =
+            || SnapshotError::io("Backup pack writer", io::Error::other("staging stopped"));
+        let captured = source::capture(
             &source,
             source::ScanOptions {
                 encryption,
@@ -931,6 +1036,7 @@ async fn run_backup(
                 reuse_cache,
                 repository_id,
                 predecessor,
+                fallback_reuse,
                 limits,
                 cancellation: &scan_cancellation,
                 operation_id,
@@ -938,17 +1044,28 @@ async fn run_backup(
                 report: Some(source::ScanReport::new(scan_updates)),
             },
             |window| {
+                if let Some(previous) = in_flight.take() {
+                    previous.blocking_recv().map_err(|_| stopped())?;
+                }
                 let (release, staged) = tokio::sync::oneshot::channel();
-                let stopped =
-                    || SnapshotError::io("Backup pack writer", io::Error::other("staging stopped"));
                 windows
                     .blocking_send((window, release))
                     .map_err(|_| stopped())?;
-                staged.blocking_recv().map_err(|_| stopped())
+                if limits.overlap {
+                    in_flight = Some(staged);
+                } else {
+                    staged.blocking_recv().map_err(|_| stopped())?;
+                }
+                Ok(())
             },
-        )
+        )?;
+        if let Some(staged) = in_flight {
+            staged.blocking_recv().map_err(|_| stopped())?;
+        }
+        Ok(captured)
     });
-    let mut captured = loop {
+    let mut reports_open = true;
+    let scanned = loop {
         tokio::select! {
             result = &mut scan => break result,
             Some((window, release)) = pending_window.recv() => {
@@ -959,14 +1076,18 @@ async fn run_backup(
                 if let Err(error) = result {
                     drop(release);
                     let _ = scan.await;
+                    if matches!(error, SnapshotError::BackupCanceled { .. }) {
+                        writer.flush_pack_checkpoints().await?;
+                    }
                     return Err(error);
                 }
                 progress.activity();
                 let _ = release.send(());
             }
-            report = reports.changed() => {
+            report = reports.changed(), if reports_open => {
                 if report.is_err() {
-                    break scan.await;
+                    reports_open = false;
+                    continue;
                 }
                 let activity = *reports.borrow_and_update();
                 progress.event.file_count = activity.file_count;
@@ -976,20 +1097,33 @@ async fn run_backup(
             }
         }
     }
-    .map_err(|error| SnapshotError::io(storage.location(), error.into()))??;
-    cancellation.check(Some(operation_id))?;
+    .map_err(|error| SnapshotError::io(storage.location(), error.into()))?;
+    let mut captured = match scanned.and_then(|captured| {
+        cancellation.check(Some(operation_id))?;
+        Ok(captured)
+    }) {
+        Err(error @ SnapshotError::BackupCanceled { .. }) => {
+            writer.flush_pack_checkpoints().await?;
+            return Err(error);
+        }
+        scanned => scanned?,
+    };
     progress.event.file_count = captured.file_count;
     progress.event.logical_bytes = captured.logical_bytes;
     progress.event.source_bytes_read = captured.source_bytes_read;
     progress.event.total_work_bytes =
         progress.event.stored_work_bytes + writer.pending_bytes() + captured.pack.work_bytes();
     progress.phase(BackupPhase::Storing);
-    captured
+    let stored = captured
         .pack
         .seal(&mut writer, |bytes, written| {
             progress.stored(bytes, written)
         })
-        .await?;
+        .await;
+    if matches!(stored, Err(SnapshotError::BackupCanceled { .. })) {
+        writer.flush_pack_checkpoints().await?;
+    }
+    stored?;
     let (records, transfer, index) = writer.finish();
     let outcome = publication::publish(
         storage,
@@ -1011,7 +1145,13 @@ async fn run_backup(
         journal,
     )
     .await?;
-    let cleanup = work.finish(operation_id).await;
+    let cleanup = work
+        .finish_published(
+            operation_id,
+            ownership.take().expect("claimed operation"),
+            false,
+        )
+        .await;
     Ok(backup_outcome(
         repository_id,
         operation_id,

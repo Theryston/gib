@@ -8,11 +8,10 @@ use aws_sigv4::http_request::{
     UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
+use bytes::Bytes;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderValue, IF_NONE_MATCH, RANGE};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
 
 use super::http::{matches_content_range, read_prefix};
 use super::{
@@ -366,18 +365,19 @@ impl S3Client {
             (CreateOutcome::AlreadyExists, CreateOutcome::Created) => second_bytes.as_slice(),
             _ => return Err(invalid()),
         };
-        if self.put_if_absent(url, b"gib probe stale").await? != CreateOutcome::AlreadyExists
-            || self
-                .read_object_prefix(url.clone(), winner.len() + 1)
-                .await?
-                .as_deref()
-                != Some(winner)
-        {
+        if self.put_if_absent(url, b"gib probe stale").await? != CreateOutcome::AlreadyExists {
             return Err(invalid());
         }
 
         let sample = &winner[4..winner.len() - 1];
-        if self.read_object_range(url.clone(), 4, sample.len()).await? != sample {
+        let (whole, range) = tokio::join!(
+            self.read_object_prefix(url.clone(), winner.len() + 1),
+            self.read_object_range(url.clone(), 4, sample.len()),
+        );
+        if whole?.as_deref() != Some(winner) {
+            return Err(invalid());
+        }
+        if range? != sample {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "S3 did not return the verified probe bytes for the requested range",
@@ -442,10 +442,10 @@ impl S3Client {
         }
     }
 
-    async fn put_file_if_absent(
+    async fn put_pack_if_absent(
         &self,
         url: &Url,
-        file: &std::fs::File,
+        body: Vec<Bytes>,
         length: u64,
         checksum: &str,
     ) -> io::Result<CreateOutcome> {
@@ -455,10 +455,8 @@ impl S3Client {
             ("content-length", content_length.as_str()),
         ];
         for attempt in 1..=3 {
-            let mut file = tokio::fs::File::from_std(file.try_clone()?);
-            file.rewind().await?;
-            file.set_max_buf_size(super::TRANSFER_BUFFER);
-            let stream = ReaderStream::with_capacity(file.take(length), super::TRANSFER_BUFFER);
+            let stream =
+                futures_util::stream::iter(body.clone().into_iter().map(Ok::<_, io::Error>));
             let status = self
                 .signed_request(
                     Method::PUT,
@@ -656,15 +654,15 @@ impl StorageBackend for S3Storage {
             .await
     }
 
-    async fn create_file_if_absent(
+    async fn create_pack_if_absent(
         &self,
         key: &str,
-        file: &std::fs::File,
+        body: Vec<Bytes>,
         length: u64,
         checksum: &str,
     ) -> io::Result<CreateOutcome> {
         self.client
-            .put_file_if_absent(&self.object_url(key), file, length, checksum)
+            .put_pack_if_absent(&self.object_url(key), body, length, checksum)
             .await
     }
 }

@@ -93,15 +93,10 @@ pub(super) async fn acquire(
     id: &str,
     encryption: Option<&Encryption>,
 ) -> io::Result<OperationLock> {
+    // A backup starts with a fresh random ID. The conditional claim protects
+    // the first slot even when two callers start with the same ID.
+    let mut sequence = 1;
     loop {
-        let sequence = match latest_slot(storage, id, encryption).await? {
-            Slot::Active => return Ok(OperationLock::Busy),
-            Slot::Abandoned(release) => {
-                release_remote(storage, &release, encryption).await?;
-                continue;
-            }
-            Slot::Available(sequence) => sequence,
-        };
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(io::Error::other)?;
         let claim = claim_key(id, sequence);
@@ -114,7 +109,7 @@ pub(super) async fn acquire(
         let bytes = encode_owner(&claim, bytes, encryption)?;
         match storage.create_if_absent(&claim, &bytes).await {
             Ok(CreateOutcome::Created) => return Ok(OperationLock::Remote(release)),
-            Ok(CreateOutcome::AlreadyExists) => continue,
+            Ok(CreateOutcome::AlreadyExists) => {}
             Err(error) => {
                 if matches!(read_claim(storage, &claim, encryption).await, Ok(Some(owner)) if owner.token == token)
                 {
@@ -125,6 +120,13 @@ pub(super) async fn acquire(
                 return Err(error);
             }
         }
+        sequence = loop {
+            match latest_slot(storage, id, encryption).await? {
+                Slot::Active => return Ok(OperationLock::Busy),
+                Slot::Abandoned(release) => release_remote(storage, &release, encryption).await?,
+                Slot::Available(sequence) => break sequence,
+            }
+        };
     }
 }
 

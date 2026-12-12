@@ -23,8 +23,8 @@ pub(super) const PACK: &str = "pack";
 pub(super) const SNAPSHOT: &str = "snapshot";
 pub(super) const METADATA_LIMIT: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize)]
+#[serde(try_from = "String")]
 pub(super) struct Digest([u8; 32]);
 
 impl Digest {
@@ -33,7 +33,15 @@ impl Digest {
     }
 
     pub(super) fn object(storage: &Storage, kind: &str, bytes: &[u8]) -> Self {
-        match &storage.encryption {
+        Self::protected(storage.encryption.as_deref(), kind, bytes)
+    }
+
+    pub(super) fn protected(
+        encryption: Option<&crate::encryption::Encryption>,
+        kind: &str,
+        bytes: &[u8],
+    ) -> Self {
+        match encryption {
             Some(encryption) => Self(encryption.digest(kind, bytes)),
             None => Self::of(bytes),
         }
@@ -46,11 +54,22 @@ impl Digest {
     pub(super) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    fn hex<'a>(&self, buffer: &'a mut [u8; 64]) -> &'a str {
+        hex::encode_to_slice(self.0, &mut *buffer).expect("64 hex digits for a 32-byte digest");
+        std::str::from_utf8(buffer).expect("hexadecimal digits are ASCII")
+    }
 }
 
 impl fmt::Display for Digest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&hex::encode(self.0))
+        formatter.write_str(self.hex(&mut [0; 64]))
+    }
+}
+
+impl Serialize for Digest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.hex(&mut [0; 64]))
     }
 }
 
@@ -61,12 +80,6 @@ impl TryFrom<String> for Digest {
         let mut bytes = [0; 32];
         hex::decode_to_slice(text, &mut bytes)?;
         Ok(Self(bytes))
-    }
-}
-
-impl From<Digest> for String {
-    fn from(digest: Digest) -> Self {
-        digest.to_string()
     }
 }
 
@@ -190,7 +203,7 @@ pub(super) struct Tree {
     pub entries: Vec<TreeEntry>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct TreeEntry {
     pub path: RelativePath,
     pub kind: EntryKind,
@@ -198,7 +211,7 @@ pub(super) struct TreeEntry {
     pub metadata: EntryMetadata,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub(super) enum EntryKind {
     Directory,
@@ -269,6 +282,9 @@ pub(super) struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub tree: Digest,
+    /// Authenticates the optional local scan inventory used by the next backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_inventory: Option<Digest>,
     pub locator: Digest,
     pub changes: Digest,
 }
@@ -332,19 +348,39 @@ pub(super) fn object_key(kind: &str, digest: Digest) -> String {
 }
 
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, SnapshotError> {
-    let bytes =
-        serde_json::to_vec(value).map_err(|error| SnapshotError::Integrity(error.to_string()))?;
-    check_metadata_size(bytes.len())?;
-    Ok(bytes)
+    encode_limited(value, METADATA_LIMIT)
 }
 
-fn check_metadata_size(size: usize) -> Result<(), SnapshotError> {
-    if size > METADATA_LIMIT {
-        return Err(SnapshotError::Integrity(
-            "snapshot metadata exceeds the object size limit".to_owned(),
-        ));
+pub(super) fn encode_limited<T: Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<Vec<u8>, SnapshotError> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
     }
-    Ok(())
+    impl io::Write for Buffer {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if data.len() > self.limit - self.bytes.len() {
+                return Err(io::Error::other(
+                    "snapshot metadata exceeds the object size limit",
+                ));
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut out, value)
+        .map_err(|error| SnapshotError::Integrity(error.to_string()))?;
+    Ok(out.bytes)
 }
 
 pub(super) fn decode<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T, SnapshotError> {
@@ -385,9 +421,8 @@ pub(super) async fn write_objects<K: Send + 'static, T: Serialize>(
         let mut size = EncodedSize::default();
         serde_json::to_writer(&mut size, &object)
             .map_err(|error| SnapshotError::Integrity(error.to_string()))?;
-        check_metadata_size(size.0)?;
-        // Account for object-body copies during sealing, backend writes and
-        // collision checks before allocating the serialized object.
+        // Drain the current batch before allocating an object that cannot fit
+        // alongside it, including copies from sealing, writes and checks.
         let reservation = 4 * (size.0 + METADATA_OVERHEAD + 1);
         if batch.len() == MAX_WRITES || reserved + reservation > MAX_BUFFER_BYTES {
             write_batch(storage, kind, &mut batch, uploaded, &mut record).await?;
@@ -412,7 +447,12 @@ struct EncodedSize(usize);
 
 impl io::Write for EncodedSize {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
+        if bytes.len() > METADATA_LIMIT - self.0 {
+            return Err(io::Error::other(
+                "snapshot metadata exceeds the object size limit",
+            ));
+        }
+        self.0 += bytes.len();
         Ok(bytes.len())
     }
 
@@ -428,12 +468,66 @@ async fn write_batch<K: Send + 'static>(
     uploaded: &mut u64,
     record: &mut impl FnMut(K, Digest),
 ) -> Result<(), SnapshotError> {
+    if batch.len() <= 1 {
+        if let Some((key, bytes)) = batch.pop() {
+            record(key, write_bytes(storage, kind, bytes, uploaded).await?);
+        }
+        return Ok(());
+    }
+
+    let (keys, objects): (Vec<_>, Vec<_>) = batch
+        .drain(..)
+        .map(|(key, bytes)| {
+            let (digest, object_key, sealed) = prepare_bytes(storage, kind, bytes)?;
+            Ok((
+                (key, digest),
+                (object_key, vec![bytes::Bytes::from(sealed)]),
+            ))
+        })
+        .collect::<Result<_, SnapshotError>>()?;
+    if let Some(outcomes) = storage
+        .backend
+        .create_batch_if_absent(&objects)
+        .await
+        .map_err(|error| storage_error(storage, kind, error))?
+    {
+        if outcomes.len() != objects.len() {
+            return Err(SnapshotError::Integrity(format!(
+                "incomplete {kind} batch outcome"
+            )));
+        }
+        for (((key, digest), (object_key, sealed)), outcome) in
+            keys.into_iter().zip(objects).zip(outcomes)
+        {
+            finish_write(
+                storage,
+                kind,
+                digest,
+                &object_key,
+                &sealed[0],
+                outcome,
+                uploaded,
+            )
+            .await?;
+            record(key, digest);
+        }
+        return Ok(());
+    }
+
     let mut pending = JoinSet::new();
-    for (key, bytes) in batch.drain(..) {
+    for ((key, digest), (object_key, sealed)) in keys.into_iter().zip(objects) {
         let storage = storage.clone();
         pending.spawn(async move {
             let mut written = 0;
-            let digest = write_bytes(&storage, kind, bytes, &mut written).await?;
+            create_object(
+                &storage,
+                kind,
+                digest,
+                &object_key,
+                &sealed[0],
+                &mut written,
+            )
+            .await?;
             Ok((key, digest, written))
         });
     }
@@ -462,6 +556,16 @@ pub(super) async fn write_bytes(
     bytes: Vec<u8>,
     uploaded: &mut u64,
 ) -> Result<Digest, SnapshotError> {
+    let (digest, key, sealed) = prepare_bytes(storage, kind, bytes)?;
+    create_object(storage, kind, digest, &key, &sealed, uploaded).await?;
+    Ok(digest)
+}
+
+fn prepare_bytes(
+    storage: &Storage,
+    kind: &str,
+    bytes: Vec<u8>,
+) -> Result<(Digest, String, Vec<u8>), SnapshotError> {
     let digest = Digest::object(storage, kind, &bytes);
     let key = object_key(kind, digest);
     let sealed = if storage.encryption.is_some() {
@@ -469,23 +573,46 @@ pub(super) async fn write_bytes(
     } else {
         bytes
     };
+    Ok((digest, key, sealed))
+}
+
+async fn create_object(
+    storage: &Storage,
+    kind: &str,
+    digest: Digest,
+    key: &str,
+    sealed: &[u8],
+    uploaded: &mut u64,
+) -> Result<(), SnapshotError> {
     let outcome = storage
         .backend
-        .create_if_absent(&key, &sealed)
+        .create_if_absent(key, sealed)
         .await
-        .map_err(|error| storage_error(storage, &key, error))?;
+        .map_err(|error| storage_error(storage, key, error))?;
+    finish_write(storage, kind, digest, key, sealed, outcome, uploaded).await
+}
+
+async fn finish_write(
+    storage: &Storage,
+    kind: &str,
+    digest: Digest,
+    key: &str,
+    sealed: &[u8],
+    outcome: CreateOutcome,
+    uploaded: &mut u64,
+) -> Result<(), SnapshotError> {
     if outcome == CreateOutcome::Created {
         *uploaded += sealed.len() as u64;
     } else {
         let mut existing = storage
             .backend
-            .read_prefix(&key, sealed.len() + 1)
+            .read_prefix(key, sealed.len() + 1)
             .await
-            .map_err(|error| storage_error(storage, &key, error))?
+            .map_err(|error| storage_error(storage, key, error))?
             .ok_or_else(|| SnapshotError::Integrity(format!("missing {key}")))?;
         let matches = if storage.encryption.is_some() {
             existing.len() == sealed.len()
-                && Digest::object(storage, kind, open_metadata(storage, &key, &mut existing)?)
+                && Digest::object(storage, kind, open_metadata(storage, key, &mut existing)?)
                     == digest
         } else {
             existing == sealed
@@ -496,7 +623,7 @@ pub(super) async fn write_bytes(
             )));
         }
     }
-    Ok(digest)
+    Ok(())
 }
 
 pub(super) fn control_limit(storage: &Storage) -> usize {
@@ -514,7 +641,14 @@ pub(super) fn seal_control<T: Serialize>(
     key: &str,
     value: &T,
 ) -> Result<Vec<u8>, SnapshotError> {
-    let bytes = encode(value)?;
+    seal_control_bytes(storage, key, encode(value)?)
+}
+
+pub(super) fn seal_control_bytes(
+    storage: &Storage,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, SnapshotError> {
     if storage.encryption.is_some() {
         return seal_metadata(storage, key, bytes);
     }
@@ -567,6 +701,20 @@ pub(super) async fn verify_file(
     expected: Digest,
     length: u64,
 ) -> Result<(), SnapshotError> {
+    if let Some(matches) = storage
+        .backend
+        .verify_pack_body(key, length, &expected.to_string())
+        .await
+        .map_err(|error| storage_error(storage, key, error))?
+    {
+        return if matches {
+            Ok(())
+        } else {
+            Err(SnapshotError::Integrity(format!(
+                "stored {key} does not match the sealed object"
+            )))
+        };
+    }
     let mut hash = Sha256::new();
     let mut offset = 0;
     let mut cache = crate::storage::PackCache::new(length);

@@ -29,6 +29,7 @@ pub struct Bucket {
     pub pack_ranges: Vec<(usize, usize, usize)>,
     held_generation: Option<HeldRequest>,
     held_pack_read: Option<HeldRequest>,
+    held_pending_removal: Option<HeldRequest>,
     pub generation_fault: GenerationFault,
     pub deny_pending_removal: bool,
     late_generation: Option<(String, Vec<u8>)>,
@@ -133,6 +134,20 @@ impl S3Fixture {
             .lock()
             .unwrap()
             .held_pack_read
+            .replace(HeldRequest { entered, held });
+        assert!(previous.is_none());
+        (observed, resume)
+    }
+
+    #[allow(dead_code)]
+    pub fn hold_next_pending_removal(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let previous = self
+            .bucket
+            .lock()
+            .unwrap()
+            .held_pending_removal
             .replace(HeldRequest { entered, held });
         assert!(previous.is_none());
         (observed, resume)
@@ -341,6 +356,15 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
     }
     if !request.target.starts_with(&format!("{BUCKET_PATH}/")) {
         return reply("404 Not Found", Vec::new());
+    }
+    if request.method == "DELETE"
+        && (request.target.contains("/pending/") || request.target.contains("/pending-work/"))
+        && let Some(held) = bucket.held_pending_removal.take()
+    {
+        drop(bucket);
+        let _ = held.entered.send(());
+        let _ = held.held.recv_timeout(Duration::from_secs(10));
+        bucket = state.lock().unwrap();
     }
     match request.method.as_str() {
         "GET" => {

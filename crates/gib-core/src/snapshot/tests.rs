@@ -41,16 +41,16 @@ impl StorageBackend for RejectPathChanges {
         }
         self.0.backend.create_if_absent(key, bytes).await
     }
-    async fn create_file_if_absent(
+    async fn create_pack_if_absent(
         &self,
         key: &str,
-        file: &fs::File,
+        body: Vec<bytes::Bytes>,
         length: u64,
         checksum: &str,
     ) -> io::Result<CreateOutcome> {
         self.0
             .backend
-            .create_file_if_absent(key, file, length, checksum)
+            .create_pack_if_absent(key, body, length, checksum)
             .await
     }
 }
@@ -185,10 +185,10 @@ async fn a_warm_scan_publishes_without_writing_data_packs_or_the_same_tree() {
             }
             self.0.backend.create_if_absent(key, bytes).await
         }
-        async fn create_file_if_absent(
+        async fn create_pack_if_absent(
             &self,
             key: &str,
-            file: &fs::File,
+            body: Vec<bytes::Bytes>,
             length: u64,
             checksum: &str,
         ) -> io::Result<CreateOutcome> {
@@ -197,7 +197,7 @@ async fn a_warm_scan_publishes_without_writing_data_packs_or_the_same_tree() {
             }
             self.0
                 .backend
-                .create_file_if_absent(key, file, length, checksum)
+                .create_pack_if_absent(key, body, length, checksum)
                 .await
         }
     }
@@ -217,6 +217,24 @@ async fn a_warm_scan_publishes_without_writing_data_packs_or_the_same_tree() {
 
     let first = backup(request()).await.unwrap();
     let warm = backup(request()).await.unwrap();
+    // Keep the fingerprint block and its checksum valid, but substitute a
+    // different inventory in the local cache. Only the committed digest counts.
+    let cache_file = fs::read_dir(fixture.path().join("scan-cache"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut cache = fs::read(&cache_file).unwrap();
+    let name = cache
+        .windows(6)
+        .rposition(|bytes| bytes == b"report")
+        .unwrap();
+    cache[name..name + 6].copy_from_slice(b"forged");
+    fs::write(cache_file, cache).unwrap();
+    let repaired = backup(request()).await.unwrap();
+    assert_eq!(repaired.source_bytes_read, 18);
+    assert_eq!(backup(request()).await.unwrap().source_bytes_read, 0);
     let forced = backup(request().without_cache()).await.unwrap();
     assert_ne!(first.snapshot_id, warm.snapshot_id);
     assert_ne!(warm.snapshot_id, forced.snapshot_id);
@@ -236,6 +254,84 @@ async fn a_warm_scan_publishes_without_writing_data_packs_or_the_same_tree() {
     assert_eq!(
         fs::read(target.join("report")).unwrap(),
         b"immutable contents"
+    );
+}
+
+#[tokio::test]
+async fn oversized_inventory_reuses_fingerprints_only_for_its_committed_tree() {
+    struct InventoryLimit(usize);
+    impl Drop for InventoryLimit {
+        fn drop(&mut self) {
+            super::publication::SOURCE_INVENTORY_LIMIT.with(|limit| limit.set(self.0));
+        }
+    }
+    let _limit =
+        InventoryLimit(super::publication::SOURCE_INVENTORY_LIMIT.with(|limit| limit.replace(1)));
+
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let other_source = fixture.path().join("another-source");
+    let cache = fixture.path().join("source-cache");
+    let storage = Storage::local(fixture.path().join("repository")).unwrap();
+    for (root, content) in [(&source, b"first"), (&other_source, b"other")] {
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a").join("child"), content).unwrap();
+        fs::write(root.join("b"), b"keep").unwrap();
+    }
+    let request =
+        |root: &Path| BackupRequest::new(storage.clone(), root).with_source_cache_directory(&cache);
+    assert_eq!(backup(request(&source)).await.unwrap().source_bytes_read, 9);
+    let fingerprint_file = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let fingerprints = fs::read(&fingerprint_file).unwrap();
+    let state_length = u32::from_le_bytes(fingerprints[32..36].try_into().unwrap()) as usize;
+    assert_eq!(fingerprints.len(), 36 + state_length);
+    assert_eq!(backup(request(&source)).await.unwrap().source_bytes_read, 0);
+    assert_eq!(
+        backup(request(&source).without_cache())
+            .await
+            .unwrap()
+            .source_bytes_read,
+        9
+    );
+    assert_eq!(fs::read(&fingerprint_file).unwrap(), fingerprints);
+
+    fs::write(&fingerprint_file, b"corrupt cache").unwrap();
+    assert_eq!(backup(request(&source)).await.unwrap().source_bytes_read, 9);
+    assert_eq!(backup(request(&source)).await.unwrap().source_bytes_read, 0);
+
+    // The same source's old fingerprints are ineligible for a newer tree.
+    fs::write(source.join("a").join("child"), b"edited").unwrap();
+    assert_eq!(backup(request(&source)).await.unwrap().source_bytes_read, 6);
+    fs::write(&fingerprint_file, &fingerprints).unwrap();
+    assert_eq!(
+        backup(request(&source)).await.unwrap().source_bytes_read,
+        10
+    );
+
+    assert_eq!(
+        backup(request(&other_source))
+            .await
+            .unwrap()
+            .source_bytes_read,
+        9
+    );
+    let other_cache = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path != &fingerprint_file)
+        .unwrap();
+    fs::write(other_cache, &fingerprints).unwrap();
+    assert_eq!(
+        backup(request(&other_source))
+            .await
+            .unwrap()
+            .source_bytes_read,
+        9
     );
 }
 
@@ -340,6 +436,14 @@ mod pipeline {
             self.local.backend.verify_snapshot_publication().await
         }
 
+        async fn try_lock_operation(
+            &self,
+            id: &str,
+            encryption: Option<&crate::encryption::Encryption>,
+        ) -> io::Result<crate::storage::OperationLock> {
+            self.local.backend.try_lock_operation(id, encryption).await
+        }
+
         async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
             if key.starts_with("locator-partition-") {
                 self.traffic.partition_reads.fetch_add(1, Relaxed);
@@ -382,10 +486,10 @@ mod pipeline {
             self.local.backend.create_if_absent(key, bytes).await
         }
 
-        async fn create_file_if_absent(
+        async fn create_pack_if_absent(
             &self,
             key: &str,
-            file: &fs::File,
+            body: Vec<bytes::Bytes>,
             length: u64,
             checksum: &str,
         ) -> io::Result<CreateOutcome> {
@@ -399,8 +503,30 @@ mod pipeline {
             }
             self.local
                 .backend
-                .create_file_if_absent(key, file, length, checksum)
+                .create_pack_if_absent(key, body, length, checksum)
                 .await
+        }
+        async fn create_batch_if_absent(
+            &self,
+            objects: &[(String, Vec<bytes::Bytes>)],
+        ) -> io::Result<Option<Vec<CreateOutcome>>> {
+            if let Some(fault) = &self.metadata_failure
+                && fault.prefix == "pack-"
+                && let Some((key, body)) = objects.first()
+                && key.starts_with(fault.prefix)
+                && !fault.released.swap(true, Relaxed)
+            {
+                fault.started.store(objects.len(), Relaxed);
+                let length = body.iter().map(|part| part.len() as u64).sum();
+                self.create_pack_if_absent(key, body.clone(), length, &key[5..])
+                    .await?;
+                fault.completed.store(1, Relaxed);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "pack batch failed",
+                ));
+            }
+            Ok(None)
         }
     }
 
@@ -416,7 +542,8 @@ mod pipeline {
                 .await
                 .unwrap();
 
-            for index in 0u32..100 {
+            // Cross the compact locator threshold to exercise partial partition writes.
+            for index in 0..=super::super::locator::INLINE_RECORDS as u32 {
                 fs::write(source.join(format!("file-{index:03}")), index.to_le_bytes()).unwrap();
             }
             let failure = Arc::new(MetadataFailure {
@@ -461,6 +588,67 @@ mod pipeline {
                 seed as u8
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mixed_pack_batch_failure_leaves_no_generation_and_can_resume() {
+        use crate::{ContinueBackupRequest, backup_with_progress, continue_backup};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        let repository = fixture.path().join("repository");
+        fs::create_dir(&source).unwrap();
+        let payload = content(49 * 1024 * 1024);
+        fs::write(source.join("payload"), &payload).unwrap();
+        let local = Storage::local(&repository).unwrap();
+        let failure = Arc::new(MetadataFailure {
+            prefix: "pack-",
+            ..MetadataFailure::default()
+        });
+        let storage = Storage::new(MeasuredStorage {
+            local: local.clone(),
+            traffic: Arc::default(),
+            delay: Duration::ZERO,
+            metadata_failure: Some(failure.clone()),
+        });
+        let mut operation = None;
+        let error = backup_with_progress(
+            BackupRequest::new(storage, &source)
+                .with_tuning(BackupTuning {
+                    compress: 0,
+                    ..Default::default()
+                })
+                .without_cache(),
+            |progress| operation = Some(progress.operation_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, SnapshotError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(failure.started.load(Relaxed) >= 2);
+        assert_eq!(failure.completed.load(Relaxed), 1);
+        assert!(fs::read_dir(&repository).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("generation-")
+        }));
+
+        let outcome = continue_backup(ContinueBackupRequest::new(
+            local.clone(),
+            operation.unwrap().to_string(),
+        ))
+        .await
+        .unwrap();
+        let target = fixture.path().join("restored");
+        let restored = restore(RestoreRequest::new(local, "latest", &target))
+            .await
+            .unwrap();
+        assert_eq!(restored.snapshot_id, outcome.snapshot_id);
+        assert_eq!(fs::read(target.join("payload")).unwrap(), payload);
     }
 
     #[tokio::test]
@@ -524,7 +712,7 @@ mod pipeline {
     }
 
     #[tokio::test]
-    async fn backs_up_and_restores_larger_packs_under_a_smaller_buffer_budget() {
+    async fn writes_smaller_packs_to_fit_the_buffer_budget() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -558,7 +746,10 @@ mod pipeline {
             .unwrap();
             assert_eq!(backup.peak_processing_workers, expected_workers);
             assert!(backup.peak_reserved_bytes <= memory_budget);
-            assert_eq!(traffic.largest_pack.load(Relaxed), data.len() as u64 + 8);
+            assert!(traffic.largest_pack.load(Relaxed) <= memory_budget as u64);
+            if index == 0 {
+                assert!(traffic.packs.load(Relaxed) > 1);
+            }
             let target = temporary.path().join(format!("restore-{index}"));
             restore(RestoreRequest::new(local, "latest", &target))
                 .await

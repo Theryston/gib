@@ -25,6 +25,7 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
             reuse_cache: false,
             repository_id: repository.id(),
             predecessor: None,
+            fallback_reuse: None,
             encryption: None,
             limits,
             cancellation: &cancellation,
@@ -63,7 +64,6 @@ async fn commit_fixture(source_path: &Path, storage: &Storage, configure: impl F
         operation,
         &mut work,
     )
-    .await
     .unwrap();
     captured.pack.seal(&mut writer, |_, _| {}).await.unwrap();
     let (records, transfer, index) = writer.finish();

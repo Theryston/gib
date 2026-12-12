@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::SnapshotError;
 use super::format::{
@@ -10,6 +10,8 @@ use super::native::{EntryMetadata, NativeString};
 use crate::Storage;
 
 const ENTRIES_PER_PAGE: usize = 64;
+const MAX_COMPACT_LEAF_ENTRIES: usize = 128;
+const MAX_COMPACT_LEAF_BYTES: usize = 32 * 1024;
 
 // A directory is a compressed radix tree of bounded, name-ordered pages.
 #[derive(Clone, Deserialize, Serialize)]
@@ -33,6 +35,20 @@ struct PageEntry {
     metadata: EntryMetadata,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     children: Option<Digest>,
+}
+
+#[derive(Serialize)]
+struct EntriesPageRef<'a> {
+    page: &'static str,
+    #[serde(serialize_with = "serialize_keyed_entries")]
+    entries: &'a [(Vec<u8>, PageEntry)],
+}
+
+fn serialize_keyed_entries<S: Serializer>(
+    entries: &[(Vec<u8>, PageEntry)],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(entries.iter().map(|(_, entry)| entry))
 }
 
 impl PageEntry {
@@ -135,6 +151,22 @@ impl<'a> Prepared<'a> {
         entries: Vec<(Vec<u8>, PageEntry)>,
         mut depth: usize,
     ) -> Result<Digest, SnapshotError> {
+        // Keep existing small and large-record leaves intact. Only replace a
+        // radix split when the wider leaf stays within the read budget.
+        if (ENTRIES_PER_PAGE + 1..=MAX_COMPACT_LEAF_ENTRIES).contains(&entries.len()) {
+            let leaf = EntriesPageRef {
+                page: "entries",
+                entries: &entries,
+            };
+            if let Ok(bytes) = format::encode_limited(&leaf, MAX_COMPACT_LEAF_BYTES) {
+                let digest = Digest::object(self.storage, format::TREE, &bytes);
+                let page = Page::Entries {
+                    entries: entries.into_iter().map(|(_, entry)| entry).collect(),
+                };
+                self.pages.insert(digest, page);
+                return Ok(digest);
+            }
+        }
         let page = if entries.len() <= ENTRIES_PER_PAGE {
             Page::Entries {
                 entries: entries.into_iter().map(|(_, entry)| entry).collect(),
@@ -186,28 +218,62 @@ impl<'a> Prepared<'a> {
     }
 }
 
-pub(super) async fn stage(
+#[derive(Default)]
+pub(super) struct Pages(Vec<Page>);
+
+impl Pages {
+    pub(super) async fn write(
+        self,
+        storage: &Storage,
+        uploaded: &mut u64,
+    ) -> Result<(), SnapshotError> {
+        let pages = self
+            .0
+            .into_iter()
+            .map(|page| ((), std::future::ready(Ok(page))));
+        format::write_objects(storage, format::TREE, pages, uploaded, |(), _| {}).await
+    }
+}
+
+pub(super) async fn prepare(
     storage: &Storage,
     tree: Tree,
     previous: Option<Digest>,
-    uploaded: &mut u64,
-) -> Result<(Digest, TreeChange), SnapshotError> {
-    let (prepared, root) = Prepared::build(storage, tree)?;
+    cached_tree: Option<Tree>,
+) -> Result<(Digest, TreeChange, Pages), SnapshotError> {
+    let (mut prepared, root) = Prepared::build(storage, tree)?;
     if previous == Some(root) {
-        return Ok((root, TreeChange::Unchanged));
+        return Ok((root, TreeChange::Unchanged, Pages::default()));
     }
 
+    // A remote comparison can use pages reconstructed from the authenticated
+    // cache only when their root exactly matches the committed tree.
+    let previous_pages = if storage.backend.local_root().is_none() {
+        cached_tree
+            .and_then(|tree| {
+                let (built, root) = Prepared::build(storage, tree).ok()?;
+                (Some(root) == previous).then_some(built.pages)
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
     let mut needed = BTreeSet::new();
     let change = match previous {
         None => {
             prepared.include_subtree(&mut needed, root);
             TreeChange::Initial { tree: root }
         }
-        Some(before) => match format::load_object(storage, format::TREE, before).await? {
+        Some(before) => match if let Some(page) = previous_pages.get(&before) {
+            StoredTree::Paged(page.clone())
+        } else {
+            format::load_object(storage, format::TREE, before).await?
+        } {
             StoredTree::Paged(page) => {
                 let mut comparison = Comparison {
                     storage,
                     prepared: &prepared,
+                    previous_pages: &previous_pages,
                     needed: &mut needed,
                 };
                 let paths = comparison.compare(before, page, root).await?;
@@ -229,18 +295,31 @@ pub(super) async fn stage(
     };
     let pages = needed
         .into_iter()
-        .map(|digest| ((), std::future::ready(Ok(&prepared.pages[&digest]))));
-    format::write_objects(storage, format::TREE, pages, uploaded, |(), _| {}).await?;
-    Ok((root, change))
+        .map(|digest| {
+            prepared
+                .pages
+                .remove(&digest)
+                .expect("required page was prepared")
+        })
+        .collect();
+    Ok((root, change, Pages(pages)))
 }
 
 struct Comparison<'a> {
     storage: &'a Storage,
     prepared: &'a Prepared<'a>,
     needed: &'a mut BTreeSet<Digest>,
+    previous_pages: &'a BTreeMap<Digest, Page>,
 }
 
 impl Comparison<'_> {
+    async fn previous_page(&self, id: Digest) -> Result<Page, SnapshotError> {
+        match self.previous_pages.get(&id) {
+            Some(page) => Ok(page.clone()),
+            None => format::load_object(self.storage, format::TREE, id).await,
+        }
+    }
+
     async fn compare(
         &mut self,
         before: Digest,
@@ -304,7 +383,7 @@ impl Comparison<'_> {
                     id,
                     match page {
                         Some(page) => page,
-                        None => format::load_object(self.storage, format::TREE, id).await?,
+                        None => self.previous_page(id).await?,
                     },
                 )),
                 None => None,
@@ -387,7 +466,7 @@ impl Comparison<'_> {
                 }
                 _ => {
                     if let Some((_, page)) = old {
-                        let entries = read_entries(self.storage, page).await?;
+                        let entries = self.previous_entries(page).await?;
                         left.extend(entries.into_iter().map(|entry| (entry.name.clone(), entry)));
                     }
                     if let Some((_, page)) = new {
@@ -416,24 +495,24 @@ impl Comparison<'_> {
         }
         Ok(())
     }
-}
 
-async fn read_entries(storage: &Storage, page: Page) -> Result<Vec<PageEntry>, SnapshotError> {
-    let mut entries = Vec::new();
-    let mut pending = Vec::new();
-    let mut next = Some(page);
-    loop {
-        match next.take() {
-            Some(Page::Entries { entries: page }) => entries.extend(page),
-            Some(Page::Shards { shards, .. }) => {
-                pending.extend(shards.into_iter().rev().map(|(_, id)| id))
+    async fn previous_entries(&self, page: Page) -> Result<Vec<PageEntry>, SnapshotError> {
+        let mut entries = Vec::new();
+        let mut pending = Vec::new();
+        let mut next = Some(page);
+        loop {
+            match next.take() {
+                Some(Page::Entries { entries: page }) => entries.extend(page),
+                Some(Page::Shards { shards, .. }) => {
+                    pending.extend(shards.into_iter().rev().map(|(_, id)| id))
+                }
+                None => {}
             }
-            None => {}
+            let Some(digest) = pending.pop() else {
+                return Ok(entries);
+            };
+            next = Some(self.previous_page(digest).await?);
         }
-        let Some(digest) = pending.pop() else {
-            return Ok(entries);
-        };
-        next = Some(format::load_object(storage, format::TREE, digest).await?);
     }
 }
 
@@ -755,5 +834,65 @@ async fn find_entry(
                 page = format::load_object(storage, format::TREE, digest).await?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    fn file_entries(count: usize, chunks_per_file: usize) -> Vec<PageEntry> {
+        let digest = Digest::of(b"fixture");
+        (0..count)
+            .rev()
+            .map(|index| PageEntry {
+                name: NativeString::from_os(OsStr::new(&format!("file-{index:03}"))),
+                kind: EntryKind::File {
+                    content: digest,
+                    length: 512 * chunks_per_file as u64,
+                    chunks: vec![digest; chunks_per_file],
+                },
+                metadata: EntryMetadata::default(),
+                children: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compacts_short_entries_without_changing_the_page_encoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::local(directory.path()).unwrap();
+        let mut prepared = Prepared {
+            storage: &storage,
+            pages: BTreeMap::new(),
+        };
+        for count in [30, 100] {
+            let digest = prepared.directory(file_entries(count, 1)).unwrap();
+            let page = &prepared.pages[&digest];
+            assert!(matches!(page, Page::Entries { entries } if entries.len() == count));
+            let bytes = format::encode(page).unwrap();
+            assert!(bytes.len() <= MAX_COMPACT_LEAF_BYTES);
+            assert_eq!(digest, Digest::object(&storage, format::TREE, &bytes));
+        }
+    }
+
+    #[test]
+    fn keeps_radix_for_entries_that_exceed_the_compaction_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::local(directory.path()).unwrap();
+        let mut prepared = Prepared {
+            storage: &storage,
+            pages: BTreeMap::new(),
+        };
+        let large_leaf = prepared.directory(file_entries(30, 20)).unwrap();
+        assert!(matches!(prepared.pages[&large_leaf], Page::Entries { .. }));
+        assert!(
+            format::encode(&prepared.pages[&large_leaf]).unwrap().len() > MAX_COMPACT_LEAF_BYTES
+        );
+
+        let wide = prepared.directory(file_entries(100, 20)).unwrap();
+        assert!(matches!(prepared.pages[&wide], Page::Shards { .. }));
     }
 }

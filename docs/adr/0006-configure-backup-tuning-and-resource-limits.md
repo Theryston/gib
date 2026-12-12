@@ -27,12 +27,19 @@ When implementing `--continue`, retain the saved chunking strategy and parameter
 
 Reserve bytes for buffers that coexist during reading, transformation, pack assembly and upload. Count each allocation while the operation owns it and release the reservation when ownership ends. Apply backpressure to reduce effective concurrency when the next work item would exceed the budget. Track total process memory separately in benchmarks.
 
-Hand off a window when its staged data reaches the pack target, with at most one
-extra chunk in that window. Pause source reads until the writer consumes it.
-Reserve memory for both the raw window and pack assembly when the budget permits.
-Under a smaller budget, recycle a bounded file-backed window. Sealed packs are
-stored and checkpointed as they become ready. Only the generation commit makes
-the new snapshot visible.
+Reserve descriptor space as records enter the staging window. The same reservation follows each record into the active pack, and queued packs also reserve the additional segment descriptors used by the backend. Process RSS also includes the source inventory, indexes, checkpoint metadata and runtime allocations.
+
+Pass each bounded window of source chunks to the pack writer. When the budget
+covers two windows, reading can overlap encoding and storage. With less memory
+the scanner waits while the writer consumes its window and seals smaller packs.
+At the one-record minimum, reading and encoding use separate reservations. A
+single chunk and any prefetched suffix share the same payload reservation.
+Each record transfers its buffer to the pack. Local copies new records into repository-owned files, including when the source
+and storage share a copy-on-write filesystem. Deduplication reuses records
+already in the repository. Remote backends stream the buffers to the provider. The operation
+can resume from durable pack checkpoints. Publication makes the snapshot visible.
+
+During the first Local backup, a large file can compute its whole-file SHA-256 in parallel with chunking. This requires a reservation for one additional chunk and separate processing slots for the scanner and the hash worker. A single-chunk file can reuse the chunk's SHA-256 as its file digest.
 
 If the engine cannot fit even one supported work unit for the selected chunking and compression settings, fail before repository writes. Report the conflicting settings and the minimum budget needed for that configuration. Keep the requested chunk target, compression level and budget fixed throughout the operation. Pack size and memory budget are independent because packs can be assembled and transferred in bounded pieces.
 

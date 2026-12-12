@@ -3,21 +3,27 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::fs::{Fingerprint, Identity};
-use crate::snapshot::format::{self, Digest, RelativePath};
+use crate::encryption::{Encryption, METADATA_OVERHEAD};
+use crate::snapshot::format::{self, Digest, RelativePath, Tree};
 use crate::snapshot::native::NativeString;
-use crate::{BackupExclusion, RepositoryId, SnapshotId};
+use crate::{BackupExclusion, RepositoryId};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const CACHE_LIMIT: usize = 32 + 4 + 2 * format::METADATA_LIMIT;
 
 pub(in crate::snapshot) struct Cache {
     directory: PathBuf,
     path: PathBuf,
     scope: Digest,
+    encryption: Option<Arc<Encryption>>,
     pub(super) entries: BTreeMap<RelativePath, Fingerprint>,
+    pub(in crate::snapshot) fingerprints_unchanged: bool,
 }
 
 #[derive(Serialize)]
@@ -34,9 +40,18 @@ struct Scope {
 struct CacheState {
     version: u32,
     scope: Digest,
-    snapshot: SnapshotId,
+    inventory: CacheIdentity,
     entries: Vec<(RelativePath, Fingerprint)>,
 }
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(in crate::snapshot) enum CacheIdentity {
+    Embedded(Digest),
+    Fingerprints { tree: Digest },
+}
+
+pub(in crate::snapshot) type Fingerprints = BTreeMap<RelativePath, Fingerprint>;
 
 impl Cache {
     pub(super) fn prepare<'a>(
@@ -44,6 +59,7 @@ impl Cache {
         root: &Path,
         identity: Option<Identity>,
         repository_id: RepositoryId,
+        encryption: Option<Arc<Encryption>>,
         exclusions: impl Iterator<Item = &'a BackupExclusion>,
         pruned: impl Iterator<Item = (PathBuf, Option<Identity>)>,
     ) -> Option<Self> {
@@ -59,7 +75,11 @@ impl Cache {
                 .map(|(path, identity)| (NativeString::from_os(path.as_os_str()), identity))
                 .collect(),
         };
-        let scope = Digest::of(&format::encode(&scope).ok()?);
+        let scope = Digest::protected(
+            encryption.as_deref(),
+            "source-cache-scope",
+            &format::encode(&scope).ok()?,
+        );
         let directory = Self::location(directory, root)?;
         // Create the exact cache directory before enumerating so creating its parents
         // does not introduce new directories in the following snapshot.
@@ -69,7 +89,9 @@ impl Cache {
             directory,
             path,
             scope,
+            encryption,
             entries: BTreeMap::new(),
+            fingerprints_unchanged: false,
         })
     }
 
@@ -91,7 +113,11 @@ impl Cache {
         &self.directory
     }
 
-    pub(super) fn load(&self, snapshot: SnapshotId) -> Option<BTreeMap<RelativePath, Fingerprint>> {
+    pub(super) fn scope(&self) -> Digest {
+        self.scope
+    }
+
+    pub(super) fn load(&self, inventory: CacheIdentity) -> Option<(Fingerprints, Option<Tree>)> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -101,40 +127,82 @@ impl Cache {
             options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
         }
         let file = options.open(&self.path).ok()?;
-        if !file.metadata().ok()?.is_file() {
+        let metadata = file.metadata().ok()?;
+        let overhead = self.encryption.as_ref().map_or(0, |_| METADATA_OVERHEAD);
+        if !metadata.is_file() || metadata.len() > (CACHE_LIMIT + overhead) as u64 {
             return None;
         }
-        let mut bytes = Vec::new();
-        file.take(format::METADATA_LIMIT as u64 + 33)
+        let mut bytes = Zeroizing::new(Vec::new());
+        file.take((CACHE_LIMIT + overhead + 1) as u64)
             .read_to_end(&mut bytes)
             .ok()?;
-        let (checksum, body) = bytes.split_first_chunk::<32>()?;
-        if body.len() > format::METADATA_LIMIT || Digest::of(body).as_bytes() != checksum {
+        let bytes = match &self.encryption {
+            Some(key) => key
+                .open_metadata(&cache_key(self.scope), &mut bytes, CACHE_LIMIT)
+                .ok()?,
+            None if bytes.len() <= CACHE_LIMIT => bytes.as_slice(),
+            None => return None,
+        };
+        let (checksum, payload) = bytes.split_first_chunk::<32>()?;
+        let (state_size, payload) = payload.split_first_chunk::<4>()?;
+        let (state, tree) = payload.split_at_checked(u32::from_le_bytes(*state_size) as usize)?;
+        if state.len() > format::METADATA_LIMIT
+            || tree.len() > format::METADATA_LIMIT
+            || Digest::of(state).as_bytes() != checksum
+        {
             return None;
         }
-        let data: CacheState = serde_json::from_slice(body).ok()?;
-        if data.version != VERSION || data.scope != self.scope || data.snapshot != snapshot {
+        let data: CacheState = serde_json::from_slice(state).ok()?;
+        if data.version != VERSION || data.scope != self.scope || data.inventory != inventory {
             return None;
         }
-        Some(data.entries.into_iter().collect())
+        let tree = match inventory {
+            CacheIdentity::Embedded(inventory)
+                if Digest::protected(self.encryption.as_deref(), "source-inventory", tree)
+                    == inventory =>
+            {
+                Some(serde_json::from_slice(tree).ok()?)
+            }
+            CacheIdentity::Fingerprints { .. } if tree.is_empty() => None,
+            _ => return None,
+        };
+        Some((data.entries.into_iter().collect(), tree))
     }
 
-    pub(in crate::snapshot) fn save(self, snapshot: SnapshotId) {
-        let _ = self.save_inner(snapshot);
+    pub(in crate::snapshot) fn save(self, inventory: CacheIdentity, tree: &[u8]) {
+        let _ = self.save_inner(inventory, tree);
     }
 
-    fn save_inner(self, snapshot: SnapshotId) -> Option<()> {
-        let body = format::encode(&CacheState {
+    fn save_inner(self, inventory: CacheIdentity, tree: &[u8]) -> Option<()> {
+        let state = format::encode(&CacheState {
             version: VERSION,
             scope: self.scope,
-            snapshot,
+            inventory,
             entries: self.entries.into_iter().collect(),
         })
         .ok()?;
+        if tree.len() > format::METADATA_LIMIT {
+            return None;
+        }
+        let checksum = Digest::of(&state);
+        let size = (state.len() as u32).to_le_bytes();
+        let fields = [checksum.as_bytes().as_slice(), &size, &state, tree];
         let mut temporary = tempfile::NamedTempFile::new_in(&self.directory).ok()?;
-        temporary.write_all(Digest::of(&body).as_bytes()).ok()?;
-        temporary.write_all(&body).ok()?;
+        if let Some(key) = &self.encryption {
+            let sealed = key
+                .seal_metadata(&cache_key(self.scope), fields.concat())
+                .ok()?;
+            temporary.write_all(&sealed).ok()?;
+        } else {
+            for field in fields {
+                temporary.write_all(field).ok()?;
+            }
+        }
         temporary.persist(self.path).ok()?;
         Some(())
     }
+}
+
+fn cache_key(scope: Digest) -> String {
+    format!("source-cache-v{VERSION}/{scope}")
 }

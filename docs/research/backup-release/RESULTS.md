@@ -1,5 +1,47 @@
 # Gib 0.1.0 backup release evidence
 
+## Backup pipeline comparison on the 0.1.0 development branch
+
+The optimized release binary was built from the working tree on top of `e7082a5` and had SHA-256 `f9cd5ea02cc5c3ec32b1a1df1bccafbc0cf21c26d892502037a373e87d7bd8a7`. For 5,000 small files the first Local backup took 4.131 s → 1.085 s and the unchanged backup took 2.353 s → 144 ms, comparing 0.0.47 to the optimized writer. Each invocation published a restore point and path-change record. Every unchanged candidate sample read zero source payload bytes and uploaded zero new data-pack bytes. [Paired process timings and binary hashes](samples/backup-optimization.jsonl)
+
+The table gives median elapsed CLI time from launch to exit, in legacy → optimized order. Engine order alternated across repetitions and each first backup had a new repository. Incrementals used `--parent latest` on 0.0.47. The 250.5 MiB profile reused the same source directory on disk across repetitions. Local sources and repositories were on the same Btrfs SATA SSD and each process used an isolated user cache on tmpfs. The 5,000-file profile collected the candidate repository object inventory outside the timed interval, which can warm filesystem metadata. The providers used Versity S3 and rclone WebDAV in loopback with 10 ms of added latency per request.
+
+| Source and storage | Pairs per phase | First backup | Unchanged | One changed file |
+| --- | ---: | ---: | ---: | ---: |
+| Local, 5,000 files of 4 KiB | 30 | 4.131 s → 1.085 s | 2.353 s → 144 ms | 2.377 s → 225 ms |
+| Local, 30 pseudorandom files totaling 250.5 MiB | 30 | 466 ms → 2.681 s | 79 ms → 64 ms | 91 ms → 381 ms |
+| Local, 8 compressible files totaling 32 MiB | 30 | 22 ms → 282 ms | 16 ms → 62 ms | 18 ms → 119 ms |
+| Local, encrypted repository, 3 files totaling 1.5 MiB | 30 | 249 ms → 313 ms | 175 ms → 202 ms | 261 ms → 258 ms |
+| S3, 12 files totaling 3 MiB | 30 | 262 ms → 186 ms | 154 ms → 114 ms | 211 ms → 193 ms |
+| WebDAV, 12 files totaling 3 MiB | 30 | 595 ms → 518 ms | 360 ms → 298 ms | 567 ms → 412 ms |
+
+The p95 below is the 29th fastest observation in each 30-run sample.
+
+| Source and storage | First backup p95 | Unchanged p95 | One changed file p95 |
+| --- | ---: | ---: | ---: |
+| Local, 5,000 files of 4 KiB | 4.840 s → 1.642 s | 2.762 s → 237 ms | 2.836 s → 301 ms |
+| Local, 30 pseudorandom files totaling 250.5 MiB | 608 ms → 9.729 s | 121 ms → 153 ms | 118 ms → 1.264 s |
+| Local, 8 compressible files totaling 32 MiB | 25 ms → 351 ms | 17 ms → 67 ms | 19 ms → 157 ms |
+| Local, encrypted repository, 3 files totaling 1.5 MiB | 257 ms → 387 ms | 180 ms → 257 ms | 271 ms → 296 ms |
+| S3, 12 files totaling 3 MiB | 265 ms → 188 ms | 157 ms → 117 ms | 212 ms → 194 ms |
+| WebDAV, 12 files totaling 3 MiB | 699 ms → 523 ms | 1.262 s → 300 ms | 1.428 s → 416 ms |
+
+Median time through persistence includes the CLI and the subsequent explicit flush in each individual run. Compression and encryption settings were the defaults for the selected policy. The compressible edit inserted 64 KiB near the start of a 4 MiB file.
+
+| Steady Local source | First backup including flush | Unchanged including flush | One changed file including flush |
+| --- | ---: | ---: | ---: |
+| Local, 30 pseudorandom files totaling 250.5 MiB | 2.441 s → 2.840 s | 167 ms → 100 ms | 299 ms → 491 ms |
+| Local, 8 compressible files totaling 32 MiB | 413 ms → 353 ms | 182 ms → 94 ms | 227 ms → 178 ms |
+| Local, encrypted repository, 3 files totaling 1.5 MiB | 460 ms → 382 ms | 315 ms → 238 ms | 374 ms → 316 ms |
+
+For 250.5 MiB, the first backup took 2.441 s → 2.840 s when both timings included flushing the destination. For the same operation, median summed CPU time was 3.984 s → 913 ms. The median peak RSS fell from 264 MiB to 116 MiB. The updated writer waits for data and publication metadata to reach disk. In a separate seven-pair trace the original CLI issued zero `fsync`/`fdatasync` calls during its initial backup, compared with 75 at the median for the optimized writer. In a five-pair test during sustained disk pressure the medians including flush were 21.413 s for the legacy writer and 15.256 s for an earlier optimization build. Both time to exit and time after flush are recorded per sample. [Source data](samples/backup-optimization.jsonl)
+
+A permissions-only edit in the 5,000-file fixture took 2.450 s → 166 ms. In a direct comparison before and after compacting small directory pages, the number of tree objects written during the first backup fell from 551 to 51. Changing one file produced two tree objects totaling 39,010 bytes, compared with three totaling 12,151 bytes beforehand. Both 0.1.0 readers restored four snapshots as the writers alternated between old and compact page layouts. Eight complete restores verified 806 file hashes. The earlier public Rust consumer rebuilt the history through generation four and retrieved the revision of a deleted path. Across the final CLI benchmark fixtures, the restore checks compared 306,060 file entries to their expected SHA-256 values.
+
+A separate Local test compared source and pack extent ranges with FIEMAP on Btrfs. The 12 MiB source and the two packs shared zero physical bytes. After overwriting and deleting the original, its snapshot restored its original SHA-256.
+
+## Earlier release measurements
+
 On the 5,000-file clear reference, the candidate's median unchanged backup was 0.239 s and its median one-file replacement was 0.332 s. Both passed the relative release gate against ordinary and parent-based Gib 0.0.47. On the separate 16-file encrypted reference, parent-based Gib 0.0.47 retained its incremental lead.
 
 The measured candidate is `8fe17e30bfd3f9d8e7d71433e4931177c243b87d`. The Linux release CLI SHA-256 is `b628466e7dde92defeb9326ec4a961abd0fec3933c8ff647a5f0e404aefbb73a` and the standalone Rust consumer SHA-256 is `42d86aec5185806281e56317f9b7ba81542d9c4768077949672a444ca5d590c4`. See the [reproduction commands](README.md) and [machine-readable samples](samples/).
@@ -12,7 +54,7 @@ The primary Local fixture is 50 × 100 distinct deterministic 4 KiB files and a 
 
 ## Correctness and bounded work
 
-A trusted clear backup still scans source metadata and validates reused references against the committed tree. It commits a new generation even on an unchanged source. Clear and encrypted operations share partitioned deduplication. Encrypted source fingerprints stay out of the persistent local source cache, so encrypted unchanged commands reread source bytes and verify existing chunk placement.
+A trusted clear backup still scans source metadata and validates reused references against the committed tree. It commits a new generation even on an unchanged source. Clear and encrypted operations share partitioned deduplication. The revision measured in this report reread encrypted sources on unchanged backups. The current writer can persist the source cache encrypted and authenticate it against the committed inventory.
 
 The byte-budget counter covers the measured source, transform and pack-transfer reservations. Commit metadata writes run in a separate stage, with up to eight concurrent immutable writes and a 512 KiB cap on their estimated shared serialized-body workspace. Objects whose reservation exceeds that cap use the serial object-write path. Linux RSS independently includes metadata, allocator and runtime memory and encryption unlock work.
 

@@ -41,7 +41,7 @@ def provider_process(command, port, log):
     with log.open("w+b") as stream:
         process = subprocess.Popen(command, stdout=stream, stderr=stream)
         try:
-            for _ in range(200):
+            for _ in range(1200):
                 if process.poll() is not None:
                     break
                 try:
@@ -160,7 +160,11 @@ def http_recorder(upstream_port, delay, transfer_rate, ignore_pack_ranges):
 
         do_GET = do_HEAD = do_PUT = do_DELETE = do_PROPFIND = do_MKCOL = do_MOVE = do_OPTIONS = forward
 
-    with http.server.ThreadingHTTPServer((HOST, 0), Recorder) as server:
+    class RecordingServer(http.server.ThreadingHTTPServer):
+        # Admit all simultaneous publication probes without kernel SYN retries.
+        request_queue_size = 128
+
+    with RecordingServer((HOST, 0), Recorder) as server:
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
@@ -295,7 +299,7 @@ def trial(options, root, backend, encrypted, emit, stack):
     initial, _ = measure("initial", [*backup, *(["--encrypt"] if encrypted else [])])
     unchanged, trace = measure("unchanged", backup)
     assert unchanged["snapshot_id"] != initial["snapshot_id"] and not unchanged["data_pack_bytes_uploaded"]
-    trusted = not encrypted and "--no-cache" not in options.backup_arg
+    trusted = "--no-cache" not in options.backup_arg
     if trusted:
         assert unchanged["source_bytes_read"] == 0
         assert not trace["by_class"].get("locator-partition")
@@ -309,7 +313,9 @@ def trial(options, root, backend, encrypted, emit, stack):
     partitions = trace["by_class"].get("locator-partition", {})
     committed_records = (options.bytes_per_file + 1 + 128 * 1024 - 1) // (128 * 1024)
     if backend != "local" and trusted and "--chunk-size" not in options.backup_arg:
-        assert 0 < partitions.get("PUT", 0) <= committed_records, trace
+        assert partitions.get("PUT", 0) <= committed_records, trace
+        locator = trace["by_class"].get("locator", {})
+        assert locator.get("PUT", 0) or locator.get("MOVE", 0), trace
         assert partitions.get("GET", 0) <= 3 * committed_records, trace
     catalog_after = {path.relative_to(home) for path in home.rglob("*") if path.suffix in (".db", ".sqlite", ".sqlite3")}
     assert catalog_after == catalog_before

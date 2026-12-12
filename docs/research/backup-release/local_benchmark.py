@@ -2,6 +2,7 @@
 """Isolated Local reference for Gib issue #120. Emits JSON Lines."""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -42,7 +43,8 @@ def parse_args():
     parser.add_argument("--changed-files", type=positive, default=1)
     parser.add_argument("--repetitions", type=positive, default=3)
     parser.add_argument("--seed", type=int, default=106)
-    parser.add_argument("--legacy-concurrency", type=positive, default=8)
+    parser.add_argument("--legacy-concurrency", type=lambda value: None if value == "default" else positive(value), default=8,
+                        help="worker ceiling for the legacy CLI, or 'default' to use its own default")
     parser.add_argument("--encrypt-legacy", action="store_true", help="benchmark legacy with a disposable fixture password")
     parser.add_argument("--encrypt-candidate", action="store_true")
     parser.add_argument("--candidate-arg", action="append", default=[], help="backup-only argument, use --candidate-arg=--flag")
@@ -53,6 +55,8 @@ def parse_args():
     parser.add_argument("--profile-phases", action="store_true", help="timestamp JSON progress in a separate run")
     parser.add_argument("--capture-layout", action="store_true", help="inspect candidate objects outside the timed operation")
     parser.add_argument("--compressible", action="store_true", help="use unique repeated blocks instead of random full payloads")
+    parser.add_argument("--steady-source", action="store_true",
+                        help="reuse one source tree across runs and measure the time to flush each backup after CLI exit")
     args = parser.parse_args()
     selected = args.engine or ["legacy-ordinary", "legacy-parent", "restic"]
     if any(engine.startswith("legacy-") for engine in selected) and not args.legacy:
@@ -198,10 +202,35 @@ def delta(before, after):
     }
 
 
-def run_round(root, home, engine, binary, round_number, options, emit):
+def flush_fixture(root):
+    start = perf_counter()
+    for directory, _, filenames in os.walk(root, topdown=False):
+        for filename in filenames:
+            path = Path(directory) / filename
+            if not path.is_symlink() and path.is_file():
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    return perf_counter() - start
+
+
+def run_round(root, home, engine, binary, round_number, options, emit, shared_source=None):
     root.mkdir()
-    source = root / "source"
-    files = make_fixture(source, options)
+    if shared_source is None:
+        source = root / "source"
+        files = make_fixture(source, options)
+    else:
+        source, original_files, original_mode = shared_source
+        files = dict(original_files)
+        for relative in list(files)[:options.changed_files]:
+            write_payload(source, relative, options.seed, 0, options.bytes_per_file, options.compressible)
+        if options.metadata_only:
+            (source / next(iter(files))).chmod(original_mode)
+        flush_fixture(source)
     selected = next(iter(files))
     scratch = root / "scratch"
     scratch.mkdir()
@@ -216,7 +245,14 @@ def run_round(root, home, engine, binary, round_number, options, emit):
         profile = options.profile_phases and phase in ("initial", "unchanged", "small-change", "metadata-only") and engine != "restic"
         if profile and engine == "candidate":
             args = [*args, "--progress"]
+        measure_flush = options.steady_source and phase in ("initial", "unchanged", "small-change", "metadata-only")
+        if measure_flush:
+            if phase in ("small-change", "metadata-only"):
+                flush_fixture(source)
+            flush_fixture(root)
         records, sample = capture(args, cwd=source, env=env, timestamp=profile)
+        if measure_flush:
+            sample["fixture_flush_seconds"] = flush_fixture(root)
         if profile:
             times = {
                 record["data"].get("phase", record["data"].get("message")): record["received_seconds"]
@@ -259,7 +295,7 @@ def run_round(root, home, engine, binary, round_number, options, emit):
             if options.encrypt_legacy:
                 repo += ["--password", FIXTURE_PASSWORD]
         backup = [*command, "backup", *repo, "--root-path", source]
-        if legacy:
+        if legacy and options.legacy_concurrency is not None:
             backup += ["--concurrency", str(options.legacy_concurrency)]
         restore = [*command, "restore", *repo, "--backup"]
     if engine == "candidate":
@@ -296,7 +332,7 @@ def run_round(root, home, engine, binary, round_number, options, emit):
         if phase == "initial":
             historical = sample["reported"][reference_key]
         if engine == "candidate" and phase == "unchanged":
-            if not options.encrypt_candidate and "--no-cache" not in options.candidate_arg:
+            if "--no-cache" not in options.candidate_arg:
                 assert sample["reported"]["source_bytes_read"] == 0, sample
             assert sample["reported"]["data_pack_bytes_uploaded"] == 0, sample
             if layouts:
@@ -358,6 +394,7 @@ def main():
         "filesystem": observe(["findmnt", "-T", options.work_dir, "-no", "FSTYPE,SOURCE,TARGET"]),
         "fixture": {"dirs": options.dirs, "files_per_dir": options.files_per_dir, "bytes_per_file": options.bytes_per_file, "seed": options.seed, "changed_files": options.changed_files, "repetitions": options.repetitions},
         "legacy_concurrency": options.legacy_concurrency,
+        "stable_source": options.steady_source,
         "candidate_args": options.candidate_arg,
         "candidate_encrypted": options.encrypt_candidate,
         "metadata_only": options.metadata_only,
@@ -377,7 +414,15 @@ def main():
         if record["kind"] == "sample":
             samples.setdefault((record["engine"], record["phase"]), []).append(record["wall_seconds"])
 
-    try:
+    with ExitStack() as resources:
+        if options.output:
+            resources.callback(output.close)
+        shared = None
+        if options.steady_source:
+            folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="gib-bench-source-", dir=options.work_dir))
+            source = Path(folder) / "source"
+            files = make_fixture(source, options)
+            shared = (source, files, (source / next(iter(files))).stat().st_mode & 0o777)
         emit(metadata)
         engines = list(programs)
         for round_number in range(1, options.repetitions + 1):
@@ -387,7 +432,7 @@ def main():
                     tempfile.TemporaryDirectory(prefix=f"gib-benchmark-{engine}-", dir=options.work_dir) as folder,
                     tempfile.TemporaryDirectory(prefix="gib-benchmark-home-", dir="/tmp") as home,
                 ):
-                    run_round(Path(folder) / "run", Path(home), engine, programs[engine], round_number, options, emit)
+                    run_round(Path(folder) / "run", Path(home), engine, programs[engine], round_number, options, emit, shared)
                 print(f"completed {engine} repetition {round_number}/{options.repetitions}", file=sys.stderr)
         for (engine, phase), durations in samples.items():
             emit({
@@ -395,9 +440,6 @@ def main():
                 "wall_p50_seconds": statistics.median(durations),
                 "wall_p95_seconds": sorted(durations)[math.ceil(0.95 * len(durations)) - 1],
             })
-    finally:
-        if options.output:
-            output.close()
 
 
 if __name__ == "__main__":

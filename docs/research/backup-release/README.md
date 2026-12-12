@@ -31,11 +31,26 @@ python3 local_benchmark.py "${common[@]}" --dirs 1 --files-per-dir 16 --repetiti
   --encrypt-legacy --encrypt-candidate --output "$out/nested-encrypted.jsonl"
 python3 local_benchmark.py "${common[@]}" --dirs 1 --files-per-dir 5000 --repetitions 3 \
   --metadata-only --capture-layout --profile-phases --output "$out/wide-clear.jsonl"
+python3 local_benchmark.py "${common[@]}" --engine legacy-parent --engine candidate \
+  --steady-source --legacy-concurrency default --dirs 3 --files-per-dir 10 --bytes-per-file 8755610 \
+  --repetitions 30 --output "$out/steady-250mib.jsonl"
 ```
+
+The steady-source profile holds the source directory on disk across repetitions, resets edited files and gives each engine a fresh repository. Each backup sample records the time to return to the caller and the additional time to synchronize the fixture. Add `wall_seconds` and `fixture_flush_seconds` within each sample to compare persistence. Restores verify the latest and historical contents by SHA-256.
 
 Compare before/after object inventories independently of measured CLI wall time. Layout inventory runs can warm the candidate's filesystem metadata and are reported separately. The additional phase profile measures the legacy catalog-to-HEAD interval and the candidate's publishing-to-outcome interval. The candidate interval includes tree and locator work, generation publication, local cache save and cleanup. The provider profile reports an independent span between its first observed metadata write and generation acknowledgement.
 
 ## Provider, compatibility and catalog profiles
+
+Use the paired comparison to time both Gib releases on the same provider with the same delay, source data and cache policy. Run it once per backend. It checks the SHA-256 of restored files from the latest and previous snapshots.
+
+```bash
+for backend in s3 webdav; do
+  python3 provider_comparison.py --backend "$backend" --work-dir "$work" \
+    --candidate "$candidate" --legacy "$legacy" --versity "$versity" --rclone "$rclone" \
+    --repetitions 30 --delay-ms 10 --output "$out/paired-$backend.jsonl"
+done
+```
 
 ```bash
 python3 provider_benchmark.py --candidate "$candidate" --versity "$versity" --rclone "$rclone" \

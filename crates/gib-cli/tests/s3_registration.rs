@@ -978,3 +978,73 @@ fn a_failed_s3_cleanup_preserves_success_and_a_recheck_cleans_the_checkpoint() {
             .any(|key| key.contains("/pending/") || key.contains("/pending-work/"))
     );
 }
+
+#[test]
+fn a_second_s3_process_can_recover_a_confirmed_commit_while_cleanup_is_blocked() {
+    use std::time::Instant;
+
+    let server = S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    success(add(home.path(), &server.endpoint, SECRET_KEY));
+    fs::create_dir(home.path().join("source")).unwrap();
+    fs::write(
+        home.path().join("source/report"),
+        b"confirmed after lost response",
+    )
+    .unwrap();
+    server.bucket.lock().unwrap().generation_fault = s3::GenerationFault::LoseAcknowledgement;
+    let (entered, release) = server.hold_next_pending_removal();
+    let writer = s3_backup(home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let operation = loop {
+        let bucket = server.bucket.lock().unwrap();
+        if bucket.objects.keys().any(|key| key.contains("/release-")) {
+            break bucket
+                .objects
+                .keys()
+                .find_map(|key| {
+                    key.split_once("/publication-intents/")
+                        .map(|(_, operation)| operation.to_owned())
+                })
+                .unwrap();
+        }
+        if Instant::now() >= deadline {
+            drop(bucket);
+            release.send(()).unwrap();
+            let _ = writer.wait_with_output();
+            panic!("the confirmed commit did not release ownership while cleanup was blocked");
+        }
+        drop(bucket);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let recovered = s3_continue(home.path(), &operation).output().unwrap();
+    release.send(()).unwrap();
+    let original = writer.wait_with_output().unwrap();
+    assert!(original.stderr.is_empty(), "{original:?}");
+    assert!(recovered.stderr.is_empty(), "{recovered:?}");
+    assert_eq!(
+        success(recovered)["snapshot_id"],
+        success(original)["snapshot_id"]
+    );
+    let bucket = server.bucket.lock().unwrap();
+    assert_eq!(
+        bucket
+            .objects
+            .keys()
+            .filter(|key| key.contains("/generation-"))
+            .count(),
+        1
+    );
+    assert!(
+        bucket
+            .objects
+            .keys()
+            .all(|key| !key.contains("/pending/") && !key.contains("/pending-work/"))
+    );
+}

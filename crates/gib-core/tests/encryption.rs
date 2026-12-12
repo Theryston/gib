@@ -97,7 +97,8 @@ async fn rebuilds_encrypted_path_history_in_memory_and_rejects_tampered_ranges()
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("repository");
     let source = fixture.path().join("source");
-    let cache = fixture.path().join("cache");
+    let source_cache = fixture.path().join("source-cache");
+    let history_cache = fixture.path().join("history-cache");
     fs::create_dir(&source).unwrap();
     let path = "previous-name";
     let payload = vec![b'q'; 512 * 1024];
@@ -107,12 +108,18 @@ async fn rebuilds_encrypted_path_history_in_memory_and_rejects_tampered_ranges()
     let first = backup(
         BackupRequest::new(storage.clone(), &source)
             .with_access(access().encrypt_on_creation())
-            .with_source_cache_directory(&cache),
+            .with_source_cache_directory(&source_cache),
     )
     .await
     .unwrap();
     assert!(first.data_pack_bytes_uploaded < first.logical_bytes);
-    assert!(!cache.exists());
+    let bytes = fs::read(object(&source_cache, "")).unwrap();
+    assert!(bytes.starts_with(b"GIBAEAD\x01"));
+    assert!(
+        !bytes
+            .windows(path.len())
+            .any(|window| window == path.as_bytes())
+    );
 
     fs::rename(source.join(path), source.join("new-name")).unwrap();
     let second = backup(BackupRequest::new(storage.clone(), &source).with_access(access()))
@@ -124,11 +131,11 @@ async fn rebuilds_encrypted_path_history_in_memory_and_rejects_tampered_ranges()
         .await
         .unwrap();
     assert!(
-        HistoricalCatalog::open_with_repository(repository.clone(), &cache)
+        HistoricalCatalog::open_with_repository(repository.clone(), &history_cache)
             .await
             .is_err()
     );
-    assert!(!cache.exists());
+    assert!(!history_cache.exists());
     let catalog = HistoricalCatalog::rebuild_with_repository(repository)
         .await
         .unwrap();
@@ -160,6 +167,58 @@ async fn rebuilds_encrypted_path_history_in_memory_and_rejects_tampered_ranges()
         repository.committed_snapshots().await,
         Err(SnapshotError::Integrity(message)) if message.contains("authentication failed")
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_encrypted_backup_reuses_only_an_authenticated_source_cache() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("repository");
+    let source = fixture.path().join("source");
+    let cache = fixture.path().join("source-cache");
+    fs::create_dir(&source).unwrap();
+    let filename = "concealed-inventory-report";
+    let contents = b"encrypted cache fixture";
+    fs::write(source.join(filename), contents).unwrap();
+    let storage = Storage::local(root).unwrap();
+    let request = || {
+        BackupRequest::new(storage.clone(), &source)
+            .with_access(access())
+            .with_source_cache_directory(&cache)
+    };
+    backup(request().with_access(access().encrypt_on_creation()))
+        .await
+        .unwrap();
+    let cache_file = object(&cache, "");
+    let cache_bytes = fs::read(&cache_file).unwrap();
+    assert!(cache_bytes.starts_with(b"GIBAEAD\x01"));
+    for secret in [
+        filename.as_bytes(),
+        contents.as_slice(),
+        b"fixture-only password",
+    ] {
+        assert!(
+            !cache_bytes
+                .windows(secret.len())
+                .any(|window| window == secret)
+        );
+    }
+
+    let warm = backup(request()).await.unwrap();
+    assert_eq!(warm.source_bytes_read, 0);
+    assert_eq!(warm.reused_logical_bytes, contents.len() as u64);
+    assert_eq!(warm.data_pack_bytes_uploaded, 0);
+
+    let bypassed = backup(request().without_cache()).await.unwrap();
+    assert_eq!(bypassed.source_bytes_read, contents.len() as u64);
+    assert_eq!(fs::read(&cache_file).unwrap(), cache_bytes);
+
+    backup(request()).await.unwrap();
+    change_byte(&cache_file);
+    let rescanned = backup(request()).await.unwrap();
+    assert_eq!(rescanned.source_bytes_read, contents.len() as u64);
+    assert_eq!(rescanned.data_pack_bytes_uploaded, 0);
+    assert_eq!(backup(request()).await.unwrap().source_bytes_read, 0);
 }
 
 #[tokio::test]

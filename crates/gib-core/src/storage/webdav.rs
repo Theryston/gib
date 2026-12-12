@@ -2,14 +2,17 @@ mod pack;
 mod publication;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, header, redirect};
 use roxmltree::{Document, Node};
+use tokio::sync::OnceCell;
 
 use super::http::read_prefix;
 use super::{
@@ -156,7 +159,10 @@ impl WebDavStorage {
         if missing.is_empty() {
             return Ok(());
         }
+        self.create_missing_collections(missing, root).await
+    }
 
+    async fn create_missing_collections(&self, missing: Vec<Url>, root: &Url) -> io::Result<()> {
         for location in missing.into_iter().rev() {
             match self.create_collection(location.clone()).await? {
                 StatusCode::CREATED => {}
@@ -346,6 +352,7 @@ struct WebDavStorage {
     client: Client,
     registered_root: Url,
     verified_publication: AtomicBool,
+    write_collections: Mutex<BTreeMap<Url, Arc<OnceCell<()>>>>,
 }
 
 impl WebDavStorage {
@@ -363,6 +370,7 @@ impl WebDavStorage {
             settings,
             client,
             verified_publication: AtomicBool::new(false),
+            write_collections: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -490,14 +498,25 @@ impl StorageBackend for WebDavStorage {
         self.publish_bytes(key, bytes).await
     }
 
-    async fn create_file_if_absent(
+    async fn create_pack_if_absent(
         &self,
         key: &str,
-        file: &std::fs::File,
+        body: Vec<bytes::Bytes>,
         length: u64,
         checksum: &str,
     ) -> io::Result<CreateOutcome> {
-        self.publish_file(key, file, length, checksum).await
+        self.publish_pack(key, body, length, checksum).await
+    }
+
+    async fn verify_pack_body(
+        &self,
+        key: &str,
+        length: u64,
+        checksum: &str,
+    ) -> io::Result<Option<bool>> {
+        self.verify_pack_object(key, length, checksum)
+            .await
+            .map(Some)
     }
 }
 

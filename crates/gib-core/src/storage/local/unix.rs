@@ -5,8 +5,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, mkdirat, open, openat, unlinkat};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, mkdirat, open, openat, statat, unlinkat};
 
 use super::CreateOutcome;
 
@@ -15,6 +16,14 @@ pub(super) struct BoundRoot {
     base_path: PathBuf,
     base: File,
     root: OnceLock<File>,
+    root_entry_synced: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryAccess {
+    Read,
+    Create,
+    Sync,
 }
 
 impl BoundRoot {
@@ -29,7 +38,7 @@ impl BoundRoot {
             let Component::Normal(name) = component else {
                 return Err(invalid_component());
             };
-            match open_directory(&base, name, false) {
+            match open_directory(&base, name, DirectoryAccess::Read) {
                 Ok(directory) => {
                     base = directory;
                     base_path.push(name);
@@ -43,25 +52,44 @@ impl BoundRoot {
             base_path,
             base,
             root: OnceLock::new(),
+            root_entry_synced: AtomicBool::new(false),
         })
     }
 
     pub(super) fn directory(&self, key: &Path, create: bool) -> io::Result<File> {
-        let root = self.root()?;
-        match root {
-            Some(root) => descend(root, key, create),
+        let access = if create {
+            DirectoryAccess::Create
+        } else {
+            DirectoryAccess::Read
+        };
+        self.directory_with_access(key, access)
+    }
+
+    fn directory_with_access(&self, key: &Path, access: DirectoryAccess) -> io::Result<File> {
+        let root = match self.root()? {
+            Some(root) => root,
             None => {
                 check_identity(&self.base, &self.base_path)?;
                 let relative = self
                     .path
                     .strip_prefix(&self.base_path)
                     .map_err(io::Error::other)?;
-                let root = descend(&self.base, relative, create)?;
+                if !matches!(access, DirectoryAccess::Read) && !relative.as_os_str().is_empty() {
+                    sync_base_entry(&self.base)?;
+                }
+                let root = descend(&self.base, relative, access)?;
                 let root = self.root.get_or_init(|| root);
                 check_identity(root, &self.path)?;
-                descend(root, key, create)
+                root
             }
+        };
+        if !matches!(access, DirectoryAccess::Read)
+            && !self.root_entry_synced.load(Ordering::Acquire)
+        {
+            sync_parent(root)?;
+            self.root_entry_synced.store(true, Ordering::Release);
         }
+        descend(root, key, access)
     }
 
     fn root(&self) -> io::Result<Option<&File>> {
@@ -77,6 +105,14 @@ impl BoundRoot {
         let parent = key.parent().ok_or_else(invalid_component)?;
         let name = key.file_name().ok_or_else(invalid_component)?;
         Ok((self.directory(parent, create)?, name.to_owned()))
+    }
+
+    pub(super) fn confirm_created(&self, key: &Path) -> io::Result<()> {
+        let parent = key.parent().ok_or_else(invalid_component)?;
+        let name = key.file_name().ok_or_else(invalid_component)?;
+        let directory = self.directory_with_access(parent, DirectoryAccess::Sync)?;
+        let _object = open_file(&directory, name, OFlags::RDONLY)?;
+        sync_directory(&directory)
     }
 }
 
@@ -101,13 +137,13 @@ fn invalid_component() -> io::Error {
     )
 }
 
-fn descend(root: &File, path: &Path, create: bool) -> io::Result<File> {
+fn descend(root: &File, path: &Path, access: DirectoryAccess) -> io::Result<File> {
     let mut directory = root.try_clone()?;
     for component in path.components() {
         let Component::Normal(name) = component else {
             return Err(invalid_component());
         };
-        directory = open_directory(&directory, name, create)?;
+        directory = open_directory(&directory, name, access)?;
     }
     Ok(directory)
 }
@@ -130,26 +166,56 @@ fn open_for_io(directory: &File) -> io::Result<std::os::fd::OwnedFd> {
     )?)
 }
 
-fn sync_directory(directory: &File) -> io::Result<()> {
+pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     return File::from(open_for_io(directory)?).sync_all();
     #[cfg(not(target_os = "linux"))]
     directory.sync_all()
 }
 
-fn open_directory(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
+fn sync_parent(directory: &File) -> io::Result<()> {
+    sync_directory(&open_directory(
+        directory,
+        OsStr::new(".."),
+        DirectoryAccess::Read,
+    )?)
+}
+
+fn sync_base_entry(directory: &File) -> io::Result<()> {
+    let parent = open_directory(directory, OsStr::new(".."), DirectoryAccess::Read)?;
+    let result = sync_directory(&parent);
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &result
+        && error.kind() == io::ErrorKind::PermissionDenied
+        && matches!(
+            rustix::fs::accessat(&parent, ".", rustix::fs::Access::WRITE_OK, AtFlags::EACCESS),
+            Err(rustix::io::Errno::ACCESS)
+        )
+    {
+        // A read-only namespace above the configured writable location may
+        // grant traversal only. It cannot contain a directory we just created.
+        return Ok(());
+    }
+    result
+}
+
+fn open_directory(parent: &File, name: &OsStr, access: DirectoryAccess) -> io::Result<File> {
     let open = || openat(parent, name, traversal_flags(), Mode::empty());
     let directory = match open() {
-        Err(rustix::io::Errno::NOENT) if create => {
+        Err(rustix::io::Errno::NOENT) if matches!(access, DirectoryAccess::Create) => {
             match mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
-                Ok(()) => sync_directory(parent)?,
-                Err(rustix::io::Errno::EXIST) => {}
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                 Err(error) => return Err(error.into()),
             }
             open()?
         }
         result => result?,
     };
+    if !matches!(access, DirectoryAccess::Read) {
+        // `open` and a losing mkdir may both observe a name another writer
+        // installed before finishing its own durability barrier.
+        sync_directory(parent)?;
+    }
     Ok(directory.into())
 }
 
@@ -191,6 +257,14 @@ pub(super) fn create_file(
     name: &OsStr,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<CreateOutcome> {
+    // A pack or content-addressed object may be reused after an interrupted
+    // write. Sync its directory at the caller before adopting the name.
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Ok(CreateOutcome::AlreadyExists),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     let temporary = format!(".gib-tmp-{}", hex::encode(random));
@@ -210,10 +284,6 @@ pub(super) fn create_file(
         }
     })();
     let _ = unlinkat(parent, temporary.as_str(), AtFlags::empty());
-    if matches!(result, Ok(CreateOutcome::Created)) {
-        sync_directory(parent)?;
-        sync_directory(&open_directory(parent, OsStr::new(".."), false)?)?;
-    }
     result
 }
 

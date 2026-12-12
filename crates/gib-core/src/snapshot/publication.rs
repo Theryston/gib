@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::format::{self, ChangeRecord, Digest, EntryKind, Locator, Manifest};
-use super::source::Captured;
+use super::source::{CacheIdentity, Captured};
 use super::{
     BackupOperationId, BackupPhase, BackupWarning, Progress, SnapshotError, SnapshotId,
     SnapshotSummary, locator, tree,
@@ -13,6 +13,20 @@ use crate::{RepositoryId, Storage};
 
 const GENERATION_FORMAT: u32 = 1;
 pub(super) const INTENTS: &str = "publication-intents/";
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static SOURCE_INVENTORY_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(format::METADATA_LIMIT) };
+}
+
+fn inventory_bytes(tree: &format::Tree) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    let limit = SOURCE_INVENTORY_LIMIT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let limit = format::METADATA_LIMIT;
+    format::encode_limited(tree, limit).ok()
+}
 
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Generation {
@@ -89,10 +103,15 @@ impl Proposal {
     pub(super) async fn commit(&self, storage: &Storage) -> Result<u64, SnapshotError> {
         let key = generation_key(self.generation.sequence);
         let sealed = format::seal_control(storage, &key, &self.generation)?;
-        let attempt = storage.backend.create_if_absent(&key, &sealed).await;
-        if matches!(attempt, Ok(CreateOutcome::Created)) {
-            return Ok(sealed.len() as u64);
-        }
+        let attempt_error = match storage.backend.create_if_absent(&key, &sealed).await {
+            Ok(CreateOutcome::Created) => return Ok(sealed.len() as u64),
+            Err(error) if storage.backend.local_root().is_some() => {
+                // A Local name can be visible even when its directory sync
+                // failed. Recovery must confirm durability before succeeding.
+                return Err(self.uncertain(format::storage_error(storage, &key, error)));
+            }
+            outcome => outcome.err(),
+        };
 
         // A failed request may still reach the destination. Only an occupied
         // slot proves the outcome. Retrying must use this same proposal.
@@ -109,7 +128,7 @@ impl Proposal {
                 operation_id: self.operation_id,
             }),
             None => {
-                let error = attempt.err().unwrap_or_else(|| {
+                let error = attempt_error.unwrap_or_else(|| {
                     std::io::Error::other("generation was reported occupied but could not be read")
                 });
                 Err(self.uncertain(format::storage_error(storage, &key, error)))
@@ -143,9 +162,22 @@ pub(super) async fn inspect(
                 SnapshotError::Integrity(format!("invalid publication proposal {key}")),
             ));
         }
+        storage
+            .backend
+            .confirm_created(&key)
+            .await
+            .map_err(|error| proposal.uncertain(format::storage_error(storage, &key, error)))?;
         let committed = read_generation(storage, repository_id, generation.sequence)
             .await
             .map_err(|error| proposal.uncertain(error))?;
+        if committed.is_some() {
+            let key = generation_key(generation.sequence);
+            storage
+                .backend
+                .confirm_created(&key)
+                .await
+                .map_err(|error| proposal.uncertain(format::storage_error(storage, &key, error)))?;
+        }
         match committed {
             Some(committed) if committed == *generation => {
                 return Ok(Recovery::Committed(proposal.recovered(0)));
@@ -199,52 +231,106 @@ pub(super) async fn publish(
             }
         }
     }
-    work.save_files(
-        &captured.tree,
-        &captured.checkpoint_fingerprints,
-        &mut transfer.uploaded_bytes,
-    )
-    .await?;
-    cancellation.check(Some(provenance.operation))?;
-    progress.phase(BackupPhase::Publishing);
-    cancellation.check(Some(provenance.operation))?;
-    let (tree, change) = tree::stage(
-        storage,
-        captured.tree,
-        before.as_ref().map(|manifest| manifest.tree),
-        &mut transfer.uploaded_bytes,
-    )
-    .await?;
-    let locator = index
-        .extend(additions, &mut transfer.uploaded_bytes)
+    let stage = work
+        .prepare_files(
+            &captured.tree,
+            &captured.checkpoint_fingerprints,
+            &mut transfer.uploaded_bytes,
+        )
         .await?;
-    let predecessor = previous.as_ref().map(|previous| previous.snapshot_id);
-    let changes = format::write_object(
-        storage,
-        format::CHANGES,
-        &ChangeRecord {
+    let ready = cancellation
+        .check(Some(provenance.operation))
+        .and_then(|()| {
+            progress.phase(BackupPhase::Publishing);
+            cancellation.check(Some(provenance.operation))
+        });
+    if let Err(error) = ready {
+        // A cooperative cancellation leaves verified scan work available to resume.
+        work.write_stage(stage).await?;
+        return Err(error);
+    }
+    // The authenticated inventory binds cached file references to this exact
+    // tree. A missing, stale or corrupt local cache only costs a source scan.
+    let inventory_bytes = captured
+        .cache
+        .as_ref()
+        .filter(|cache| !captured.unchanged_inventory || !cache.fingerprints_unchanged)
+        .and_then(|_| inventory_bytes(&captured.tree));
+    let source_inventory = if captured.unchanged_inventory {
+        before
+            .as_ref()
+            .and_then(|manifest| manifest.source_inventory)
+    } else {
+        inventory_bytes.as_deref().map(|bytes| {
+            Digest::protected(storage.encryption.as_deref(), "source-inventory", bytes)
+        })
+    };
+    let unchanged = before.as_ref().filter(|manifest| {
+        captured.unchanged_inventory
+            || source_inventory.is_some() && source_inventory == manifest.source_inventory
+    });
+    let mut metadata_bytes = 0;
+    let pages_and_manifest = async {
+        let (tree, change, pages) = if let Some(previous) = unchanged {
+            (
+                previous.tree,
+                format::TreeChange::Unchanged,
+                tree::Pages::default(),
+            )
+        } else {
+            tree::prepare(
+                storage,
+                captured.tree,
+                before.as_ref().map(|manifest| manifest.tree),
+                captured.previous_tree,
+            )
+            .await?
+        };
+        let delta = format::encode(&ChangeRecord {
             snapshot: id,
-            predecessor,
+            predecessor: previous.as_ref().map(|previous| previous.snapshot_id),
             change,
-        },
-        &mut transfer.uploaded_bytes,
-    )
-    .await?;
-    let snapshot = format::write_object(
-        storage,
-        format::SNAPSHOT,
-        &Manifest {
-            id,
-            operation_id: Some(provenance.operation),
-            author: provenance.author,
-            message: provenance.message,
-            tree,
-            locator,
-            changes,
-        },
-        &mut transfer.uploaded_bytes,
-    )
-    .await?;
+        })?;
+        let changes = Digest::object(storage, format::CHANGES, &delta);
+        let mut tree_bytes = 0;
+        let mut delta_bytes = 0;
+        let mut index_and_manifest_bytes = 0;
+        // Content addresses let independent writes run together. Every result
+        // is awaited before persisting the replayable publication proposal.
+        let (trees, delta, manifest) = tokio::join!(
+            pages.write(storage, &mut tree_bytes),
+            format::write_bytes(storage, format::CHANGES, delta, &mut delta_bytes),
+            async {
+                let locator = index
+                    .extend(additions, &mut index_and_manifest_bytes)
+                    .await?;
+                let manifest = Manifest {
+                    id,
+                    operation_id: Some(provenance.operation),
+                    author: provenance.author,
+                    message: provenance.message,
+                    tree,
+                    locator,
+                    source_inventory,
+                    changes,
+                };
+                format::write_object(
+                    storage,
+                    format::SNAPSHOT,
+                    &manifest,
+                    &mut index_and_manifest_bytes,
+                )
+                .await
+            }
+        );
+        trees?;
+        delta?;
+        metadata_bytes = tree_bytes + delta_bytes + index_and_manifest_bytes;
+        Ok::<_, SnapshotError>((tree, manifest?))
+    };
+    let (stage, snapshot) = tokio::join!(work.write_stage(stage), pages_and_manifest);
+    transfer.uploaded_bytes += stage? + metadata_bytes;
+    let (tree, snapshot) = snapshot?;
     let generation = Generation {
         version: GENERATION_FORMAT,
         sequence,
@@ -280,8 +366,17 @@ pub(super) async fn publish(
         Err(error) => return Err(proposal.uncertain(error)),
     }
     transfer.uploaded_bytes += proposal.commit(storage).await?;
-    if let Some(cache) = captured.cache {
-        let _ = tokio::task::spawn_blocking(move || cache.save(id)).await;
+    if let Some(cache) = captured.cache
+        && !(unchanged.is_some() && cache.fingerprints_unchanged)
+    {
+        let data = match (source_inventory, inventory_bytes) {
+            (Some(digest), Some(bytes)) => Some((CacheIdentity::Embedded(digest), bytes)),
+            (None, _) => Some((CacheIdentity::Fingerprints { tree }, Vec::new())),
+            _ => None,
+        };
+        if let Some((identity, bytes)) = data {
+            let _ = tokio::task::spawn_blocking(move || cache.save(identity, &bytes)).await;
+        }
     }
     Ok(Published {
         id,
@@ -300,8 +395,18 @@ pub(super) async fn current_generation(
 ) -> Result<Option<Generation>, SnapshotError> {
     // Commits append without gaps. Bound and narrow the occupied range without
     // replaying historical snapshots.
-    let mut low = 0;
-    let mut high = 1;
+    // Read the first two generations concurrently so shallow repositories can
+    // reuse the result of the probe without rereading the winning generation.
+    let (first, second) = tokio::join!(generation_bytes(storage, 1), generation_bytes(storage, 2));
+    let Some(first) = first? else {
+        return Ok(None);
+    };
+    let Some(second) = second? else {
+        return decode_generation(storage, repository_id, 1, first).map(Some);
+    };
+
+    let mut low = 2;
+    let mut high = 4;
     while generation_exists(storage, high).await? {
         low = high;
         if high == u64::MAX {
@@ -319,10 +424,11 @@ pub(super) async fn current_generation(
             high = middle;
         }
     }
-    if low == 0 {
-        return Ok(None);
+    if low == 2 {
+        decode_generation(storage, repository_id, low, second).map(Some)
+    } else {
+        load_generation(storage, repository_id, low).await.map(Some)
     }
-    load_generation(storage, repository_id, low).await.map(Some)
 }
 
 pub(super) async fn snapshot_ids(
@@ -464,24 +570,39 @@ async fn read_generation(
     repository_id: RepositoryId,
     sequence: u64,
 ) -> Result<Option<Generation>, SnapshotError> {
+    generation_bytes(storage, sequence)
+        .await?
+        .map(|bytes| decode_generation(storage, repository_id, sequence, bytes))
+        .transpose()
+}
+
+async fn generation_bytes(
+    storage: &Storage,
+    sequence: u64,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
     let key = generation_key(sequence);
-    let invalid = || SnapshotError::Integrity(format!("invalid {key}"));
-    let Some(bytes) = storage
+    storage
         .backend
         .read_prefix(&key, format::control_limit(storage))
         .await
-        .map_err(|error| format::storage_error(storage, &key, error))?
-    else {
-        return Ok(None);
-    };
+        .map_err(|error| format::storage_error(storage, &key, error))
+}
+
+fn decode_generation(
+    storage: &Storage,
+    repository_id: RepositoryId,
+    sequence: u64,
+    bytes: Vec<u8>,
+) -> Result<Generation, SnapshotError> {
+    let key = generation_key(sequence);
     let generation: Generation = format::open_control(storage, &key, bytes)?;
     if generation.version != GENERATION_FORMAT
         || generation.sequence != sequence
         || generation.repository_id != repository_id
     {
-        return Err(invalid());
+        return Err(SnapshotError::Integrity(format!("invalid {key}")));
     }
-    Ok(Some(generation))
+    Ok(generation)
 }
 
 pub(super) async fn load_snapshot(
@@ -510,4 +631,94 @@ async fn load_snapshot_manifest(
         )));
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::storage::StorageBackend;
+
+    struct FailingBarrier {
+        local: Storage,
+        fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for FailingBarrier {
+        fn location(&self) -> &str {
+            self.local.location()
+        }
+
+        fn local_root(&self) -> Option<&Path> {
+            self.local.backend.local_root()
+        }
+
+        async fn read_prefix(&self, key: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+            self.local.backend.read_prefix(key, limit).await
+        }
+
+        async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome> {
+            let outcome = self.local.backend.create_if_absent(key, bytes).await?;
+            self.confirm_created(key).await?;
+            Ok(outcome)
+        }
+
+        async fn confirm_created(&self, key: &str) -> io::Result<()> {
+            if key.starts_with("generation-") && self.fail.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            self.local.backend.confirm_created(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn visible_generation_requires_a_successful_local_durability_barrier() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Storage::local(directory.path()).unwrap();
+        let repository = crate::Repository::init(local.clone()).await.unwrap();
+        let failing = std::sync::Arc::new(FailingBarrier {
+            local,
+            fail: AtomicBool::new(true),
+        });
+        let storage = Storage {
+            backend: failing.clone(),
+            encryption: None,
+        };
+        let operation_id = BackupOperationId(uuid::Uuid::from_u128(1));
+        let proposal = Proposal {
+            operation_id,
+            generation: Generation {
+                version: GENERATION_FORMAT,
+                sequence: 1,
+                repository_id: repository.id(),
+                snapshot_id: SnapshotId(uuid::Uuid::from_u128(2)),
+                snapshot: Digest::of(b"snapshot"),
+                live_head: None,
+                removed_snapshots: Default::default(),
+            },
+            file_count: 1,
+            logical_bytes: 2,
+        };
+        let intent = Journal::default().key(operation_id);
+        super::super::pending::write_checked(&storage, &intent, &proposal)
+            .await
+            .unwrap();
+        assert!(matches!(
+            proposal.commit(&storage).await,
+            Err(SnapshotError::PublicationUncertain { .. })
+        ));
+        assert!(matches!(
+            inspect(&storage, repository.id(), operation_id).await,
+            Err(SnapshotError::PublicationUncertain { .. })
+        ));
+        failing.fail.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            inspect(&storage, repository.id(), operation_id).await,
+            Ok(Recovery::Committed(outcome)) if outcome.id == proposal.generation.snapshot_id
+        ));
+    }
 }

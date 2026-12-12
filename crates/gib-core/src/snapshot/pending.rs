@@ -23,6 +23,7 @@ const HEADERS: &str = "pending/";
 const WORK: &str = "pending-work";
 const PAGE_FILES: usize = 512;
 const PAGE_RECORDS: usize = 1024;
+const LOCAL_PACK_CHECKPOINT_PAGES: usize = 4;
 
 /// A cooperative cancellation handle shared with the caller.
 #[derive(Clone, Debug, Default)]
@@ -450,10 +451,11 @@ pub(super) async fn lock(
 pub(super) async fn unlock(
     storage: &Storage,
     id: BackupOperationId,
-    lock: OperationLock,
+    lock: Option<OperationLock>,
     mut result: Result<BackupOutcome, SnapshotError>,
 ) -> Result<BackupOutcome, SnapshotError> {
-    if let Err(error) = lock.release(storage).await
+    if let Some(lock) = lock
+        && let Err(error) = lock.release(storage).await
         && let Ok(outcome) = &mut result
     {
         outcome.cleanup_warnings.push(format!(
@@ -480,13 +482,9 @@ pub(super) async fn finish_committed(storage: &Storage, id: BackupOperationId) -
             Err(SnapshotError::BackupBusy(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let mut warnings = Work::new(storage, id).finish_recovered(id).await;
-        if let Err(error) = ownership.release(storage).await {
-            warnings.push(format!(
-                "Could not release ownership for backup {id}: {error}"
-            ));
-        }
-        Ok(warnings)
+        Ok(Work::new(storage, id)
+            .finish_published(id, ownership, true)
+            .await)
     }
     .await;
     result.unwrap_or_else(|error| vec![error.to_string()])
@@ -502,6 +500,8 @@ pub(super) struct StagedFile {
 #[derive(Serialize, Deserialize)]
 struct Stage {
     files: Vec<Digest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inline: Vec<(RelativePath, StagedFile)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -511,11 +511,20 @@ struct PackPage {
     records: Locator,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PackCheckpoint {
+    Single(PackPage),
+    Group { packs: Vec<PackPage> },
+}
+
 pub(super) struct Work<'a> {
     storage: &'a Storage,
     prefix: String,
     next_stage: u64,
     keys: BTreeSet<String>,
+    pack_pages: Vec<PackPage>,
+    first_pack_saved: bool,
 }
 
 #[derive(Default)]
@@ -532,6 +541,8 @@ impl<'a> Work<'a> {
             prefix: format!("{WORK}/{operation_id}/"),
             next_stage: 1,
             keys: BTreeSet::new(),
+            pack_pages: Vec::new(),
+            first_pack_saved: false,
         }
     }
 
@@ -575,15 +586,25 @@ impl<'a> Work<'a> {
                 continue;
             };
             cancellation.check(Some(id))?;
-            let Ok(page) = format::load_object::<PackPage>(self.storage, &pack_kind, page_id).await
+            let Ok(checkpoint) =
+                format::load_object::<PackCheckpoint>(self.storage, &pack_kind, page_id).await
             else {
                 continue;
             };
-            let (length, records) = by_pack
-                .entry(page.digest)
-                .or_insert_with(|| (page.length, Locator::new()));
-            if *length == page.length {
-                records.extend(page.records);
+            let pages = match checkpoint {
+                PackCheckpoint::Single(page) => vec![page],
+                PackCheckpoint::Group { packs } if packs.len() <= LOCAL_PACK_CHECKPOINT_PAGES => {
+                    packs
+                }
+                PackCheckpoint::Group { .. } => continue,
+            };
+            for page in pages {
+                let (length, records) = by_pack
+                    .entry(page.digest)
+                    .or_insert_with(|| (page.length, Locator::new()));
+                if *length == page.length {
+                    records.extend(page.records);
+                }
             }
         }
         for (digest, (length, records)) in by_pack {
@@ -609,17 +630,26 @@ impl<'a> Work<'a> {
             return Ok(reusable);
         };
 
-        let mut current = locator::Reader::open(self.storage, locator_root).await?;
-        for page in stage.files {
+        let mut current = locator::Reader::deferred(self.storage, locator_root);
+        let mut pages = stage.files.into_iter();
+        let mut inline = Some(stage.inline);
+        loop {
             cancellation.check(Some(id))?;
-            let Ok(files) = format::load_object::<Vec<(RelativePath, StagedFile)>>(
-                self.storage,
-                &self.kind("files"),
-                page,
-            )
-            .await
-            else {
-                continue;
+            let files = if let Some(files) = inline.take() {
+                files
+            } else if let Some(page) = pages.next() {
+                match format::load_object::<Vec<(RelativePath, StagedFile)>>(
+                    self.storage,
+                    &self.kind("files"),
+                    page,
+                )
+                .await
+                {
+                    Ok(files) => files,
+                    Err(_) => continue,
+                }
+            } else {
+                break;
             };
             for (path, file) in files {
                 let EntryKind::File { length, chunks, .. } = &file.kind else {
@@ -658,18 +688,22 @@ impl<'a> Work<'a> {
         Ok(reusable)
     }
 
-    pub(super) async fn save_files(
+    pub(super) async fn prepare_files(
         &mut self,
         tree: &Tree,
         fingerprints: &BTreeMap<RelativePath, Fingerprint>,
         uploaded: &mut u64,
-    ) -> Result<(), SnapshotError> {
+    ) -> Result<Option<(String, Vec<u8>)>, SnapshotError> {
+        self.flush_pack_checkpoints(uploaded).await?;
+        if fingerprints.is_empty() {
+            return Ok(None);
+        }
         #[derive(Serialize)]
         struct FileRef<'a> {
             fingerprint: &'a Fingerprint,
             kind: &'a EntryKind,
         }
-        let mut stage = Stage { files: Vec::new() };
+
         let entries: Vec<_> = tree
             .entries
             .iter()
@@ -684,6 +718,31 @@ impl<'a> Work<'a> {
                 ))
             })
             .collect();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let key = format!("{}stage-{:020}", self.prefix, self.next_stage);
+        // Keep a small scan checkpoint in its stage record so a one-file edit
+        // needs only one durable write. Large inventories still use bounded pages.
+        #[derive(Serialize)]
+        struct InlineStage<'a> {
+            files: [Digest; 0],
+            inline: &'a [(&'a RelativePath, FileRef<'a>)],
+        }
+        if entries.len() <= PAGE_FILES {
+            let stage = InlineStage {
+                files: [],
+                inline: &entries,
+            };
+            if let Ok(bytes) = format::encode_limited(&stage, 128 * 1024) {
+                let sealed = format::seal_control_bytes(self.storage, &key, bytes)?;
+                return Ok(Some((key, sealed)));
+            }
+        }
+        let mut stage = Stage {
+            files: Vec::new(),
+            inline: Vec::new(),
+        };
         for group in entries.chunks(PAGE_FILES) {
             // A very large individual file's chunk list may not fit a bounded
             // checkpoint page. Its content is scanned again on continuation.
@@ -705,12 +764,31 @@ impl<'a> Work<'a> {
                 group = &group[count..];
             }
         }
-        let key = format!("{}stage-{:020}", self.prefix, self.next_stage);
-        if write_checked(self.storage, &key, &stage).await? != CreateOutcome::Created {
+        if stage.files.is_empty() {
+            return Ok(None);
+        }
+        let sealed = format::seal_control(self.storage, &key, &stage)?;
+        Ok(Some((key, sealed)))
+    }
+
+    pub(super) async fn write_stage(
+        &mut self,
+        prepared: Option<(String, Vec<u8>)>,
+    ) -> Result<u64, SnapshotError> {
+        let Some((key, sealed)) = prepared else {
+            return Ok(0);
+        };
+        let created = self
+            .storage
+            .backend
+            .create_if_absent(&key, &sealed)
+            .await
+            .map_err(|error| format::storage_error(self.storage, &key, error))?;
+        if created != CreateOutcome::Created {
             return Err(invalid(&key));
         }
         self.keys.insert(key);
-        Ok(())
+        Ok(sealed.len() as u64)
     }
 
     pub(super) async fn save_pack(
@@ -721,8 +799,9 @@ impl<'a> Work<'a> {
         uploaded: &mut u64,
     ) -> Result<(), SnapshotError> {
         let records: Vec<_> = records.iter().collect();
+        let immediate = !self.first_pack_saved || self.storage.backend.local_root().is_none();
         for group in records.chunks(PAGE_RECORDS) {
-            let page = PackPage {
+            self.pack_pages.push(PackPage {
                 digest,
                 length,
                 records: group
@@ -730,10 +809,28 @@ impl<'a> Work<'a> {
                     .copied()
                     .map(|(&chunk, &record)| (chunk, record))
                     .collect(),
-            };
-            let bytes = format::encode(&page)?;
-            self.write_page("packs", bytes, uploaded).await?;
+            });
+            if immediate || self.pack_pages.len() == LOCAL_PACK_CHECKPOINT_PAGES {
+                self.flush_pack_checkpoints(uploaded).await?;
+            }
         }
+        self.first_pack_saved = true;
+        Ok(())
+    }
+
+    pub(super) async fn flush_pack_checkpoints(
+        &mut self,
+        uploaded: &mut u64,
+    ) -> Result<(), SnapshotError> {
+        let checkpoint = match self.pack_pages.len() {
+            0 => return Ok(()),
+            1 => PackCheckpoint::Single(self.pack_pages.pop().expect("one checkpoint page")),
+            _ => PackCheckpoint::Group {
+                packs: std::mem::take(&mut self.pack_pages),
+            },
+        };
+        let bytes = format::encode(&checkpoint)?;
+        self.write_page("packs", bytes, uploaded).await?;
         Ok(())
     }
 
@@ -753,7 +850,36 @@ impl<'a> Work<'a> {
         format!("{}{name}", self.prefix)
     }
 
-    pub(super) async fn finish_recovered(mut self, id: BackupOperationId) -> Vec<String> {
+    pub(super) async fn finish_published(
+        self,
+        id: BackupOperationId,
+        ownership: OperationLock,
+        recovered: bool,
+    ) -> Vec<String> {
+        let storage = self.storage;
+        let cleanup = async {
+            if recovered {
+                self.finish_recovered(id).await
+            } else {
+                self.finish(id).await
+            }
+        };
+        let (mut warnings, release) = if matches!(ownership, OperationLock::Remote(_)) {
+            // Any later owner can only observe the immutable commit and clean
+            // these same operation objects. The release names our claim only.
+            tokio::join!(cleanup, ownership.release(storage))
+        } else {
+            (cleanup.await, ownership.release(storage).await)
+        };
+        if let Err(error) = release {
+            warnings.push(format!(
+                "Could not release ownership for backup {id}: {error}"
+            ));
+        }
+        warnings
+    }
+
+    async fn finish_recovered(mut self, id: BackupOperationId) -> Vec<String> {
         match list(self.storage, &self.prefix).await {
             Ok(keys) => self.keys.extend(keys),
             Err(error) => return vec![error.to_string()],
@@ -763,9 +889,39 @@ impl<'a> Work<'a> {
 
     pub(super) async fn finish(self, id: BackupOperationId) -> Vec<String> {
         let mut errors = Vec::new();
-        for key in self.keys {
-            if let Err(error) = self.storage.backend.remove_object(&key).await {
-                errors.push(format::storage_error(self.storage, &key, error).to_string());
+        if self.storage.backend.local_root().is_some() {
+            match self.storage.backend.remove_siblings(&self.keys).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    for key in self.keys {
+                        if let Err(error) = self.storage.backend.remove_object(&key).await {
+                            errors
+                                .push(format::storage_error(self.storage, &key, error).to_string());
+                        }
+                    }
+                }
+                Err(error) => errors
+                    .push(format::storage_error(self.storage, &self.prefix, error).to_string()),
+            }
+        } else {
+            const CONCURRENT_REMOVALS: usize = 8;
+            let mut keys = self.keys.into_iter();
+            let mut pending = tokio::task::JoinSet::new();
+            loop {
+                for key in keys.by_ref().take(CONCURRENT_REMOVALS - pending.len()) {
+                    let storage = self.storage.clone();
+                    pending.spawn(async move {
+                        storage.backend.remove_object(&key).await.map_err(|error| {
+                            format::storage_error(&storage, &key, error).to_string()
+                        })
+                    });
+                }
+                match pending.join_next().await {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(error))) => errors.push(error),
+                    Some(Err(error)) => errors.push(error.to_string()),
+                    None => break,
+                }
             }
         }
         // Keep the header discoverable for another cleanup if any page failed.
@@ -847,4 +1003,60 @@ pub(super) async fn write_checked<T: Serialize>(
         .create_if_absent(key, &sealed)
         .await
         .map_err(|error| format::storage_error(storage, key, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_pack_checkpoints_replay_single_and_grouped_pages() {
+        let repository = tempfile::tempdir().unwrap();
+        let storage = Storage::local(repository.path()).unwrap();
+        let id = BackupOperationId(uuid::Uuid::nil());
+        let mut work = Work::new(&storage, id);
+        let mut uploaded = 0;
+        let mut expected = BTreeSet::new();
+
+        for value in 0..LOCAL_PACK_CHECKPOINT_PAGES as u8 {
+            let payload = [value];
+            let mut contents = b"GIBPACK\x01".to_vec();
+            let offset = contents.len() as u64;
+            contents.extend(payload);
+            let pack = Digest::of(&contents);
+            let chunk = Digest::of(&payload);
+            let records = Locator::from([(
+                chunk,
+                format::Record {
+                    pack,
+                    offset,
+                    length: 1,
+                    codec: format::Codec::Raw,
+                    decoded_length: None,
+                },
+            )]);
+            storage
+                .backend
+                .create_if_absent(&format::object_key(format::PACK, pack), &contents)
+                .await
+                .unwrap();
+            work.save_pack(pack, contents.len() as u64, &records, &mut uploaded)
+                .await
+                .unwrap();
+            expected.insert(chunk);
+            assert_eq!(work.keys.len(), 1);
+        }
+
+        work.flush_pack_checkpoints(&mut uploaded).await.unwrap();
+        assert_eq!(work.keys.len(), 2);
+        let loaded = Work::new(&storage, id)
+            .load(None, &BackupCancellation::default(), id)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.records.into_keys().collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert!(loaded.damaged_packs.is_empty());
+    }
 }

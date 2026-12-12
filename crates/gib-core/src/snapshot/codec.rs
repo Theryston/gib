@@ -54,7 +54,10 @@ impl Encoder {
         if length < raw.len() {
             // Zstandard initialized exactly the reported number of bytes.
             unsafe { encoded.set_len(length) };
-            Ok((Codec::Zstandard, encoded))
+            // Returning a compact buffer allows the encoding reservation to
+            // be released while the record remains in a pack.
+            drop(raw);
+            Ok((Codec::Zstandard, encoded.into_boxed_slice().into_vec()))
         } else {
             Ok((Codec::Raw, raw))
         }

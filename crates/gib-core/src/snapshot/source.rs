@@ -2,29 +2,31 @@ mod cache;
 mod fs;
 
 use std::cell::{Cell, RefCell};
-mod queue;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs as std_fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(super) use self::cache::CacheIdentity;
+use self::cache::Fingerprints;
 pub(super) use self::fs::Fingerprint;
 use self::fs::{Directory, Info, Kind};
-use self::queue::{DirectoryJob, DirectoryQueue};
-use super::format::{EntryKind, RelativePath, Tree, TreeEntry};
+use super::format::{Digest, EntryKind, RelativePath, Tree, TreeEntry};
 use super::native::{EntryMetadata, NativeString, Permissions};
 use super::pack::{PackBuilder, StagedFile, Window};
 use super::pending::{BackupCancellation, StagedFile as CheckpointFile};
 use super::tuning::Limits;
-use super::{BackupWarning, SnapshotError, SnapshotId, at};
+use super::{BackupWarning, SnapshotError, at};
 use crate::{BackupExclusion, RepositoryId, Storage};
 use serde::{Deserialize, Serialize};
 
 pub(super) struct Captured {
     pub tree: Tree,
+    pub unchanged_inventory: bool,
+    pub previous_tree: Option<Tree>,
     pub pack: PackBuilder,
     pub file_count: u64,
     pub logical_bytes: u64,
@@ -158,7 +160,8 @@ pub(super) struct ScanOptions<'a> {
     pub cache_directory: Option<&'a Path>,
     pub reuse_cache: bool,
     pub repository_id: RepositoryId,
-    pub predecessor: Option<(SnapshotId, Tree)>,
+    pub predecessor: Option<Digest>,
+    pub fallback_reuse: Option<Reuse>,
     pub limits: Limits,
     pub cancellation: &'a BackupCancellation,
     pub operation_id: super::BackupOperationId,
@@ -200,13 +203,9 @@ impl ScanReport {
     }
 }
 
-pub(super) fn capture(
-    root: &SourceRoot,
-    options: ScanOptions<'_>,
-    mut send_window: impl FnMut(Window) -> Result<(), SnapshotError>,
-) -> Result<Captured, SnapshotError> {
+fn bound_storage_roots(registered: &[PathBuf]) -> BTreeMap<PathBuf, Option<fs::Identity>> {
     let mut storage_roots = BTreeMap::new();
-    for registered in options.local_storage_roots {
+    for registered in registered {
         if let Ok(path) = resolve_location(registered) {
             let identity = fs::path_info(&path)
                 .ok()
@@ -214,17 +213,49 @@ pub(super) fn capture(
             storage_roots.insert(path, identity);
         }
     }
+    storage_roots
+}
+
+pub(super) fn load_fingerprint_cache(
+    root: &SourceRoot,
+    directory: &Path,
+    repository_id: RepositoryId,
+    encryption: Option<std::sync::Arc<crate::encryption::Encryption>>,
+    exclusions: &BTreeSet<BackupExclusion>,
+    registered: &[PathBuf],
+    tree: Digest,
+) -> Option<(Digest, Fingerprints)> {
+    let identity = root.bound_info().ok()?.fingerprint.identity;
+    let cache = cache::Cache::prepare(
+        directory,
+        &root.path,
+        identity,
+        repository_id,
+        encryption,
+        exclusions.iter(),
+        bound_storage_roots(registered).into_iter(),
+    )?;
+    let (fingerprints, _) = cache.load(CacheIdentity::Fingerprints { tree })?;
+    Some((cache.scope(), fingerprints))
+}
+
+pub(super) fn capture(
+    root: &SourceRoot,
+    options: ScanOptions<'_>,
+    mut send_window: impl FnMut(Window) -> Result<(), SnapshotError>,
+) -> Result<Captured, SnapshotError> {
+    let storage_roots = bound_storage_roots(options.local_storage_roots);
     let root_info = root.bound_info()?;
-    let encrypted = options.encryption.is_some();
     let cache = options
         .cache_directory
-        .filter(|_| !encrypted && options.reuse_cache)
+        .filter(|_| options.reuse_cache)
         .and_then(|directory| {
             cache::Cache::prepare(
                 directory,
                 &root.path,
                 root_info.fingerprint.identity,
                 options.repository_id,
+                options.encryption.clone(),
                 options.exclusions.iter(),
                 storage_roots
                     .iter()
@@ -234,39 +265,20 @@ pub(super) fn capture(
     let cache_directory = cache
         .as_ref()
         .map(|cache| cache.directory().to_owned())
-        .or_else(|| {
-            let directory = options.cache_directory?;
-            if encrypted {
-                directory.canonicalize().ok().filter(|directory| {
-                    directory.starts_with(&root.path) && *directory != root.path
-                })
-            } else if !options.reuse_cache {
-                cache::Cache::location(directory, &root.path)
-            } else {
-                None
-            }
-        });
-    let reuse = cache
-        .as_ref()
-        .zip(options.predecessor)
-        .and_then(|(cache, (snapshot, tree))| {
-            let fingerprints = cache.load(snapshot)?;
-            Some(Reuse {
-                fingerprints,
-                entries: tree
-                    .entries
-                    .into_iter()
-                    .map(|entry| (entry.path, entry.kind))
-                    .collect(),
-            })
-        });
-    let pack = PackBuilder::new(options.limits, options.encryption.clone())?;
-    let scratch_path = pack
-        .scratch_path()
-        .map(|path| at(path, path.canonicalize()))
-        .transpose()?;
+        .or_else(|| cache::Cache::location(options.cache_directory?, &root.path));
+    let reuse = cache.as_ref().and_then(|cache| {
+        if let Some(reuse) = options.fallback_reuse {
+            return (reuse.scope == cache.scope()).then_some(reuse);
+        }
+        let (fingerprints, tree) = cache.load(CacheIdentity::Embedded(options.predecessor?))?;
+        Some(Reuse {
+            scope: cache.scope(),
+            fingerprints,
+            tree: tree?,
+        })
+    });
+    let pack = PackBuilder::new(options.limits);
     let policy = ScanPolicy {
-        scratch_path,
         exclusions: options.exclusions,
         storage_roots,
         cache_directory,
@@ -281,6 +293,8 @@ pub(super) fn capture(
         tree: Tree {
             entries: Vec::new(),
         },
+        unchanged_inventory: false,
+        previous_tree: None,
         pack,
         file_count: 0,
         logical_bytes: 0,
@@ -290,7 +304,9 @@ pub(super) fn capture(
         cache,
         checkpoint_fingerprints: BTreeMap::new(),
     };
-    let mut queue = DirectoryQueue::new(options.encryption);
+    // Pending directories own their tree entries until visited. No directory
+    // handle, second pathname inventory or scratch file is needed.
+    let mut queue = Vec::new();
     walk_directory(
         root,
         Path::new(""),
@@ -299,34 +315,32 @@ pub(super) fn capture(
         &mut captured,
         &mut queue,
     )?;
-    while let Some(job) = at(root.path(), queue.pop())? {
-        let entry = captured
-            .tree
-            .entries
-            .get(job.index)
-            .filter(|entry| matches!(entry.kind, EntryKind::Directory))
-            .ok_or_else(|| SnapshotError::Integrity("Invalid queued directory".to_owned()))?;
+    while let Some((entry, identity)) = queue.pop() {
         let path = entry.path.to_path()?;
-        walk_directory(
-            root,
-            &path,
-            job.identity,
-            &policy,
-            &mut captured,
-            &mut queue,
-        )?;
+        captured.tree.entries.push(entry);
+        walk_directory(root, &path, identity, &policy, &mut captured, &mut queue)?;
     }
     root.bound_info()?;
+    if let (Some(cache), Some(reuse)) = (&mut captured.cache, &policy.reuse) {
+        cache.fingerprints_unchanged = cache.entries == reuse.fingerprints;
+    }
     captured
         .tree
         .entries
         .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    if let Some(reuse) = policy.reuse {
+        captured.unchanged_inventory = reuse.tree.entries == captured.tree.entries;
+        if !captured.unchanged_inventory {
+            captured.previous_tree = Some(reuse.tree);
+        }
+    }
     Ok(captured)
 }
 
-struct Reuse {
-    fingerprints: BTreeMap<RelativePath, Fingerprint>,
-    entries: BTreeMap<RelativePath, EntryKind>,
+pub(super) struct Reuse {
+    pub scope: Digest,
+    pub fingerprints: Fingerprints,
+    pub tree: Tree,
 }
 
 struct ReusedFile {
@@ -335,7 +349,6 @@ struct ReusedFile {
 }
 
 struct ScanPolicy<'a> {
-    scratch_path: Option<PathBuf>,
     exclusions: &'a BTreeSet<BackupExclusion>,
     storage_roots: BTreeMap<PathBuf, Option<fs::Identity>>,
     cache_directory: Option<PathBuf>,
@@ -371,11 +384,16 @@ impl ScanPolicy<'_> {
         if !fingerprint.is_trustworthy() || reuse.fingerprints.get(path) != Some(&fingerprint) {
             return None;
         }
+        let index = reuse
+            .tree
+            .entries
+            .binary_search_by(|entry| entry.path.cmp(path))
+            .ok()?;
         let EntryKind::File {
             content,
             length,
             chunks,
-        } = reuse.entries.get(path)?
+        } = &reuse.tree.entries[index].kind
         else {
             return None;
         };
@@ -404,7 +422,7 @@ fn walk_directory(
     expected: Option<fs::Identity>,
     policy: &ScanPolicy<'_>,
     captured: &mut Captured,
-    queue: &mut DirectoryQueue,
+    queue: &mut Vec<(TreeEntry, Option<fs::Identity>)>,
 ) -> Result<(), SnapshotError> {
     let path = root.path.join(parent);
     let directory = at(&path, root.directory.open_relative(parent))?;
@@ -420,11 +438,6 @@ fn walk_directory(
         }
         let relative = parent.join(&name);
         let absolute = path.join(&name);
-        if policy.scratch_path.as_deref() == Some(&absolute)
-            || queue.scratch_path() == Some(&absolute)
-        {
-            continue;
-        }
         let path_in_tree = RelativePath::from_path(&relative)?;
         if let Some((kind, metadata, info)) = capture_entry(
             &directory,
@@ -434,20 +447,16 @@ fn walk_directory(
             policy,
             captured,
         )? {
-            if info.kind == Kind::Directory {
-                at(
-                    &absolute,
-                    queue.push(DirectoryJob {
-                        index: captured.tree.entries.len(),
-                        identity: info.fingerprint.identity,
-                    }),
-                )?;
-            }
-            captured.tree.entries.push(TreeEntry {
+            let entry = TreeEntry {
                 path: path_in_tree,
                 kind,
                 metadata,
-            });
+            };
+            if info.kind == Kind::Directory {
+                queue.push((entry, info.fingerprint.identity));
+            } else {
+                captured.tree.entries.push(entry);
+            }
         }
     }
     // If the directory was moved outside the root during the scan, a saved
@@ -683,11 +692,5 @@ impl Read for CountedReader<'_> {
             report.update(|activity| activity.source_bytes_read = *self.bytes_read);
         }
         Ok(bytes)
-    }
-}
-
-impl Seek for CountedReader<'_> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.file.seek(position)
     }
 }

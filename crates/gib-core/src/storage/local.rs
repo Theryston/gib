@@ -4,10 +4,11 @@ use std::path::{self, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tokio::task;
 
-use super::{CreateOutcome, OperationLock, StorageBackend, TRANSFER_BUFFER};
+use super::{CreateOutcome, OperationLock, StorageBackend};
 
 #[cfg(unix)]
 mod unix;
@@ -100,6 +101,52 @@ impl StorageBackend for LocalStorage {
         .map_err(io::Error::other)?
     }
 
+    #[cfg(unix)]
+    async fn remove_siblings(&self, keys: &std::collections::BTreeSet<String>) -> io::Result<bool> {
+        let Some(bound) = self.bound.clone() else {
+            return Ok(false);
+        };
+        let Some(parent) = keys.first().and_then(|key| Path::new(key).parent()) else {
+            return Ok(false);
+        };
+        let mut names = Vec::with_capacity(keys.len());
+        for key in keys {
+            let path = Path::new(key);
+            if path.parent() != Some(parent) {
+                return Ok(false);
+            }
+            let Some(name) = path.file_name() else {
+                return Ok(false);
+            };
+            names.push(name.to_owned());
+        }
+        let parent = parent.to_owned();
+        task::spawn_blocking(move || {
+            let directory = match bound.directory(&parent, false) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+                Err(error) => return Err(error),
+            };
+            let mut errors = Vec::new();
+            for name in names {
+                if let Err(error) =
+                    rustix::fs::unlinkat(&directory, &name, rustix::fs::AtFlags::empty())
+                    && error != rustix::io::Errno::NOENT
+                {
+                    errors.push(format!("{}: {error}", parent.join(name).display()));
+                }
+            }
+            unix::sync_directory(&directory)?;
+            if errors.is_empty() {
+                Ok(true)
+            } else {
+                Err(io::Error::other(errors.join(", ")))
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     async fn try_lock_operation(
         &self,
         id: &str,
@@ -174,25 +221,95 @@ impl StorageBackend for LocalStorage {
             .map_err(io::Error::other)?
     }
 
-    async fn create_file_if_absent(
+    #[cfg(unix)]
+    async fn create_batch_if_absent(
+        &self,
+        objects: &[(String, Vec<Bytes>)],
+    ) -> io::Result<Option<Vec<CreateOutcome>>> {
+        let Some(bound) = self.bound.clone() else {
+            return Ok(None);
+        };
+        if !objects.iter().all(|(key, _)| {
+            let mut parts = Path::new(key).components();
+            matches!(parts.next(), Some(path::Component::Normal(_))) && parts.next().is_none()
+        }) {
+            return Ok(None);
+        }
+        if objects.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let directory = Arc::new(
+            task::spawn_blocking(move || bound.directory(Path::new(""), true))
+                .await
+                .map_err(io::Error::other)??,
+        );
+        let mut writes = task::JoinSet::new();
+        for (index, (key, body)) in objects.iter().cloned().enumerate() {
+            let directory = directory.clone();
+            writes.spawn_blocking(move || {
+                let result = unix::create_file(&directory, key.as_ref(), |file| {
+                    for bytes in body {
+                        file.write_all(&bytes)?;
+                    }
+                    Ok(())
+                });
+                (index, result)
+            });
+        }
+
+        let mut outcomes = vec![CreateOutcome::AlreadyExists; objects.len()];
+        let mut failure = None;
+        while let Some(result) = writes.join_next().await {
+            match result {
+                Ok((index, Ok(outcome))) => outcomes[index] = outcome,
+                Ok((_, Err(error))) => {
+                    failure.get_or_insert(error);
+                }
+                Err(error) => {
+                    failure.get_or_insert_with(|| io::Error::other(error));
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        // Files are individually synced before their names become visible.
+        // One directory sync then persists every new or reused name in the batch.
+        task::spawn_blocking(move || unix::sync_directory(&directory))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(Some(outcomes))
+    }
+
+    #[cfg(unix)]
+    async fn confirm_created(&self, key: &str) -> io::Result<()> {
+        let storage = self.clone();
+        let key = key.to_owned();
+        task::spawn_blocking(move || {
+            if let Some(bound) = storage.bound {
+                return bound.confirm_created(Path::new(&key));
+            }
+            let path = storage.root.join(key);
+            let _object = regular_file(&path)?;
+            sync_name(&path)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn create_pack_if_absent(
         &self,
         key: &str,
-        file: &File,
-        length: u64,
+        body: Vec<Bytes>,
+        _: u64,
         _: &str,
     ) -> io::Result<CreateOutcome> {
         let storage = self.clone();
         let key = key.to_owned();
-        let mut source = file.try_clone()?;
         task::spawn_blocking(move || {
-            source.rewind()?;
             storage.create(&key, |file| {
-                let mut source = source.take(length);
-                let mut buffer = vec![0; TRANSFER_BUFFER];
-                while source.limit() > 0 {
-                    let count = (source.limit() as usize).min(buffer.len());
-                    source.read_exact(&mut buffer[..count])?;
-                    file.write_all(&buffer[..count])?;
+                for record in body {
+                    file.write_all(&record)?;
                 }
                 Ok(())
             })
@@ -290,7 +407,9 @@ impl LocalStorage {
         #[cfg(unix)]
         if let Some(bound) = &self.bound {
             let (parent, name) = bound.object(Path::new(key), true)?;
-            return unix::create_file(&parent, &name, write);
+            let outcome = unix::create_file(&parent, &name, write)?;
+            unix::sync_directory(&parent)?;
+            return Ok(outcome);
         }
         #[cfg(windows)]
         let _directory = self
@@ -336,21 +455,68 @@ fn create_file(
     write(file.as_file_mut())?;
     file.as_file().sync_all()?;
 
-    match file.persist_noclobber(path) {
-        Ok(_) => {
-            // On Unix, persist the new directory entry as well as the file.
-            #[cfg(unix)]
-            {
-                File::open(directory)?.sync_all()?;
-                if let Some(parent) = directory.parent() {
-                    File::open(parent)?.sync_all()?;
-                }
-            }
-            Ok(CreateOutcome::Created)
-        }
+    let outcome = match file.persist_noclobber(path) {
+        Ok(_) => CreateOutcome::Created,
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            Ok(CreateOutcome::AlreadyExists)
+            CreateOutcome::AlreadyExists
         }
-        Err(error) => Err(error.error),
+        Err(error) => return Err(error.error),
+    };
+    #[cfg(unix)]
+    sync_name(path)?;
+    Ok(outcome)
+}
+
+#[cfg(unix)]
+fn sync_name(path: &Path) -> io::Result<()> {
+    let directory = path.parent().expect("object has a parent");
+    File::open(directory)?.sync_all()?;
+    if let Some(parent) = directory.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batches_keep_one_immutable_winner_and_report_outcomes_in_input_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join("repository");
+        let backend = LocalStorage::new(&path)
+            .unwrap()
+            .resolved_local_root(&path)
+            .unwrap()
+            .unwrap();
+        let first = [
+            ("shared".into(), vec![Bytes::from_static(b"first")]),
+            ("left".into(), vec![Bytes::from_static(b"left")]),
+        ];
+        let second = [
+            ("right".into(), vec![Bytes::from_static(b"right")]),
+            ("shared".into(), vec![Bytes::from_static(b"second")]),
+        ];
+        let (left, right) = tokio::join!(
+            backend.create_batch_if_absent(&first),
+            backend.create_batch_if_absent(&second),
+        );
+        let left = left.unwrap().unwrap();
+        let right = right.unwrap().unwrap();
+        assert_eq!(left[1], CreateOutcome::Created);
+        assert_eq!(right[0], CreateOutcome::Created);
+        assert_ne!(left[0], right[1]);
+        let winner = if left[0] == CreateOutcome::Created {
+            b"first".as_slice()
+        } else {
+            b"second".as_slice()
+        };
+        assert_eq!(fs::read(path.join("shared")).unwrap(), winner);
+        backend.confirm_created("shared").await.unwrap();
+        assert_eq!(
+            backend.confirm_created("absent").await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

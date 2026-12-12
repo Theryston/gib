@@ -177,6 +177,61 @@ async fn rejected_move_capability_leaves_the_previous_snapshot_recoverable() {
     );
 }
 
+#[tokio::test]
+async fn a_backup_rechecks_a_cached_collection_when_the_server_removes_it() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("report"), b"a report").unwrap();
+    let request = || gib_core::BackupRequest::new(storage.clone(), source.path());
+    let first = gib_core::backup(request()).await.unwrap();
+
+    let pending = "/vault/work/pending/";
+    {
+        let mut endpoint = endpoint.state.lock().unwrap();
+        assert!(
+            !endpoint
+                .objects
+                .keys()
+                .any(|name| name.starts_with(pending))
+        );
+        assert!(endpoint.collections.remove(pending));
+    }
+
+    let second = gib_core::backup(request()).await.unwrap();
+    assert_ne!(first.snapshot_id, second.snapshot_id);
+    assert_eq!(second.data_pack_bytes_uploaded, 0);
+    assert!(second.cleanup_warnings.is_empty());
+    let endpoint = endpoint.state.lock().unwrap();
+    assert!(endpoint.collections.contains(pending));
+    assert!(
+        endpoint
+            .objects
+            .keys()
+            .all(|name| !name.contains("/.gib-staging/"))
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_move_source_must_survive_for_the_delayed_writer_probe() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("report"), b"a report").unwrap();
+    let request = || gib_core::BackupRequest::new(storage.clone(), source.path());
+    gib_core::backup(request()).await.unwrap();
+    let previous = {
+        let mut state = endpoint.state.lock().unwrap();
+        state.consume_rejected_move_source = true;
+        state.objects.clone()
+    };
+
+    let error = gib_core::backup(request()).await.unwrap_err();
+    assert_eq!(error.code(), "storage_publication_unverified");
+    assert!(error.to_string().contains("staged object did not match"));
+    assert_eq!(endpoint.state.lock().unwrap().objects, previous);
+}
+
 fn snapshot_storage(server: &Server, root: &str) -> gib_core::Storage {
     StorageRegistration::from_config(
         "Casa",
@@ -187,6 +242,23 @@ fn snapshot_storage(server: &Server, root: &str) -> gib_core::Storage {
     .unwrap()
     .repository_storage("work")
     .unwrap()
+}
+
+#[tokio::test]
+async fn backs_up_to_a_prepared_collection_when_mkcol_is_denied_on_it() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    {
+        let mut state = endpoint.state.lock().unwrap();
+        state.collections.insert("/vault/work/".into());
+        state.forbid_existing_mkcol = true;
+    }
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("item"), "bytes").unwrap();
+    let storage = snapshot_storage(&endpoint.server, "/vault/");
+    let saved = gib_core::backup(gib_core::BackupRequest::new(storage, source.path()))
+        .await
+        .unwrap();
+    assert_eq!(saved.file_count, 1);
 }
 
 #[tokio::test]
@@ -210,7 +282,7 @@ async fn streams_a_slow_range_ignoring_pack_once_per_restore_plan() {
     let tuning = gib_core::BackupTuning {
         chunk_size: 32 * 1024,
         compress: 0,
-        memory_budget: 128 * 1024,
+        memory_budget: 1024 * 1024,
         ..gib_core::BackupTuning::default()
     };
     gib_core::backup(
@@ -229,7 +301,7 @@ async fn streams_a_slow_range_ignoring_pack_once_per_restore_plan() {
             .find(|(key, _)| key.contains("/pack-"))
             .unwrap()
             .1;
-        assert!(pack.len() > tuning.memory_budget);
+        assert!(pack.len() > 128 * 1024);
     }
 
     let restored = gib_core::restore(gib_core::RestoreRequest::new(

@@ -49,7 +49,7 @@ fn backs_up_and_restores_a_local_snapshot_across_cli_processes() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn backs_up_large_files_with_a_bounded_spool_or_without_a_temp_directory() {
+fn backs_up_a_wide_tree_and_large_files_without_a_temp_directory() {
     use std::os::unix::process::CommandExt;
 
     let fixture = Fixture::new();
@@ -67,7 +67,11 @@ fn backs_up_large_files_with_a_bounded_spool_or_without_a_temp_directory() {
         .collect();
     fs::write(source.join("large"), &bytes).unwrap();
 
-    for (key, budget) in [("spool", "4MiB"), ("memory", "128MiB")] {
+    for i in 0..70 {
+        fs::create_dir(source.join(format!("empty-{i}"))).unwrap();
+    }
+
+    for (key, budget) in [("small", "4MiB"), ("normal", "128MiB")] {
         let mut command = fixture.command();
         command.args([
             "backup",
@@ -83,7 +87,8 @@ fn backs_up_large_files_with_a_bounded_spool_or_without_a_temp_directory() {
             "--memory-budget",
             budget,
         ]);
-        if key == "spool" {
+        command.env("TMPDIR", root.join("does-not-exist"));
+        if key == "small" {
             // SAFETY: The child only lowers its file size limit and configures a signal.
             unsafe {
                 command.pre_exec(|| {
@@ -99,8 +104,6 @@ fn backs_up_large_files_with_a_bounded_spool_or_without_a_temp_directory() {
                     Ok(())
                 });
             }
-        } else {
-            command.env("TMPDIR", root.join("does-not-exist"));
         }
         let backup = success(command.output().unwrap());
         assert_eq!(backup["logical_bytes"], bytes.len() as u64);
@@ -125,6 +128,7 @@ fn backs_up_large_files_with_a_bounded_spool_or_without_a_temp_directory() {
                 .unwrap(),
         );
         assert_eq!(fs::read(target.join("large")).unwrap(), bytes);
+        assert!(target.join("empty-69").is_dir());
     }
 }
 
@@ -234,7 +238,13 @@ fn encrypted_repository_unlocks_across_cli_processes_without_persisting_paths() 
             }
         }
     }
-    assert!(!fixture.root().join(".gib/source-cache").exists());
+    let mut caches = fs::read_dir(fixture.root().join(".gib/source-cache")).unwrap();
+    let bytes = fs::read(caches.next().unwrap().unwrap().path()).unwrap();
+    assert!(caches.next().is_none());
+    assert!(bytes.starts_with(b"GIBAEAD\x01"));
+    for secret in [filename.as_bytes(), &contents[..], password.as_bytes()] {
+        assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+    }
 
     let missing_target = fixture.root().join("missing");
     let missing = fixture.restore("latest", &missing_target).output().unwrap();

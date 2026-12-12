@@ -2,6 +2,10 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::codec::Encoder;
+use super::pack::{
+    LOCAL_INITIAL_PACK_TARGET, PACK_HEADER, PACK_TARGET, RECORD_BUFFER_OVERHEAD,
+    WINDOW_BUFFER_OVERHEAD,
+};
 use crate::storage::{TRANSFER_BUFFER, TRANSFER_RESERVATION};
 
 /// A positive byte quantity as whole bytes or an integer with an SI/IEC unit.
@@ -104,10 +108,10 @@ impl BackupTuning {
         } else {
             0
         };
-        let transform =
-            max_chunk + frame + encoder.map_or(0, |encoder| encoder.extra_bytes(max_chunk));
-        let minimum = (max_chunk + TRANSFER_BUFFER + frame)
-            .max(transform)
+        let workspace = encoder.map_or(0, |encoder| encoder.extra_bytes(max_chunk));
+        let payload = max_chunk + frame;
+        let minimum = (payload + TRANSFER_BUFFER)
+            .max(payload + workspace)
             .max(TRANSFER_RESERVATION);
         if self.memory_budget < minimum {
             return Err(BackupTuningError(format!(
@@ -115,24 +119,71 @@ impl BackupTuning {
                 self.memory_budget, self.chunk_size, self.compress,
             )));
         }
-        let staging =
-            super::pack::MemoryStaging::for_budget(max_chunk, frame, self.memory_budget, minimum);
-        let available = self.memory_budget - staging.map_or(0, |staging| staging.reservation);
-        Ok(Limits {
+        let record = payload + RECORD_BUFFER_OVERHEAD;
+        let mut limits = Limits {
             min_chunk: effective_target / 2,
             max_chunk,
             chunk_mask: (effective_target.next_power_of_two() - 1) as u64,
             encoder,
-            workers: self.concurrency.min(available / transform).min(64),
-            transform,
-            staging,
-        })
+            workers: 1,
+            frame,
+            handoff_bytes: 1,
+            read_buffer: TRANSFER_BUFFER,
+            pack_target: PACK_TARGET,
+            retain_bytes: 0,
+            overlap: false,
+            parallel_file_hash: false,
+            single_record_window: true,
+            staging_slack: 0,
+            reservation: minimum,
+        };
+        // At the lowest compression budgets, reading and encoding have
+        // separate reservations. A single inline record crosses that boundary.
+        if self.memory_budget
+            < TRANSFER_BUFFER / 2 + PACK_HEADER + WINDOW_BUFFER_OVERHEAD + record + workspace
+        {
+            return Ok(limits);
+        }
+        // At the previous one-record minimum, spend part of the read buffer
+        // on descriptors instead of increasing the required budget.
+        let read_buffer = TRANSFER_BUFFER
+            .min(self.memory_budget - PACK_HEADER - WINDOW_BUFFER_OVERHEAD - record - workspace);
+        let fixed = read_buffer + PACK_HEADER + WINDOW_BUFFER_OVERHEAD;
+        let available = self.memory_budget - fixed;
+        let workers = self.concurrency.min(64).min(
+            (available - record)
+                .checked_div(workspace)
+                .unwrap_or(usize::MAX),
+        );
+        let staging = available - workers * workspace;
+        let target = PACK_TARGET as usize;
+        let retain_bytes = if staging >= 2 * target + record {
+            target
+        } else {
+            0
+        };
+        let window = (staging - retain_bytes).min(target + record - 1);
+        let overlap =
+            workers > 1 && staging - retain_bytes - window >= window + WINDOW_BUFFER_OVERHEAD;
+        let staged_windows = window + usize::from(overlap) * (window + WINDOW_BUFFER_OVERHEAD);
+        // A complete chunk may take the window across the handoff threshold.
+        let handoff_bytes = window - record + 1;
+        // The scanner can hash the next window while this one is being encoded.
+        limits.workers = workers - usize::from(overlap);
+        limits.handoff_bytes = handoff_bytes;
+        limits.read_buffer = read_buffer;
+        limits.retain_bytes = retain_bytes;
+        limits.overlap = overlap;
+        limits.single_record_window = false;
+        limits.staging_slack = staging - staged_windows - retain_bytes;
+        limits.reservation =
+            (fixed + staged_windows + retain_bytes + workers * workspace).max(TRANSFER_RESERVATION);
+        Ok(limits)
     }
 }
 
-/// Processing occurs in separate scan, compression and transfer phases. Only
-/// buffers within each phase coexist. A transformation batch reserves its
-/// worst-case input, codec workspace and output before starting any worker.
+/// Bounds a read window, a retained partial pack and the workspace for each
+/// transform worker. Records transfer their buffers into packs without copies.
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub min_chunk: usize,
@@ -140,8 +191,50 @@ pub(super) struct Limits {
     pub chunk_mask: u64,
     pub encoder: Option<Encoder>,
     pub workers: usize,
-    pub transform: usize,
-    pub staging: Option<super::pack::MemoryStaging>,
+    pub frame: usize,
+    pub handoff_bytes: usize,
+    pub read_buffer: usize,
+    pub pack_target: u64,
+    pub retain_bytes: usize,
+    pub overlap: bool,
+    pub parallel_file_hash: bool,
+    pub single_record_window: bool,
+    staging_slack: usize,
+    pub reservation: usize,
+}
+
+impl Limits {
+    pub(super) fn for_initial_local_backup(mut self) -> Self {
+        // Raw chunks can retain spare capacity. Allow a larger pending pack
+        // while leaving the existing source windows and workers fully budgeted.
+        let retain_bytes = 2 * LOCAL_INITIAL_PACK_TARGET as usize;
+        let extra = retain_bytes - self.retain_bytes;
+        if self.staging_slack >= extra {
+            self.pack_target = LOCAL_INITIAL_PACK_TARGET;
+            self.retain_bytes = retain_bytes;
+            self.staging_slack -= extra;
+            self.reservation += extra;
+        }
+        // The scanner already owns a slot during overlap. Reserve one more
+        // processing slot and one chunk for the whole-file hash.
+        let hash_buffer =
+            self.max_chunk + self.frame + RECORD_BUFFER_OVERHEAD + WINDOW_BUFFER_OVERHEAD;
+        if self.overlap && self.workers >= 2 && self.staging_slack >= hash_buffer {
+            self.workers -= 1;
+            self.staging_slack -= hash_buffer;
+            self.reservation += hash_buffer;
+            self.parallel_file_hash = true;
+        }
+        self
+    }
+
+    pub(super) fn pack_batch_budget(self) -> usize {
+        if cfg!(unix) && self.pack_target == LOCAL_INITIAL_PACK_TARGET {
+            self.staging_slack
+        } else {
+            0
+        }
+    }
 }
 
 /// Optional invocation or project values before applying backup defaults.
@@ -188,3 +281,148 @@ impl fmt::Display for BackupTuningError {
 }
 
 impl std::error::Error for BackupTuningError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserves_parallel_file_hash_only_when_workers_and_bytes_can_cover_it() {
+        for concurrency in 1..=4 {
+            let tuning = BackupTuning {
+                concurrency,
+                ..BackupTuning::default()
+            };
+            let ordinary = tuning.limits(false).unwrap();
+            assert_eq!(ordinary.overlap, concurrency > 1);
+            assert_eq!(
+                ordinary.workers + usize::from(ordinary.overlap),
+                concurrency
+            );
+            let limits = ordinary.for_initial_local_backup();
+            assert_eq!(limits.parallel_file_hash, concurrency >= 3);
+            assert_eq!(
+                limits.workers
+                    + usize::from(limits.overlap)
+                    + usize::from(limits.parallel_file_hash),
+                concurrency
+            );
+            assert!(limits.reservation + limits.pack_batch_budget() <= tuning.memory_budget);
+        }
+        let tight = BackupTuning {
+            memory_budget: 4 * 1024 * 1024,
+            ..BackupTuning::default()
+        }
+        .limits(false)
+        .unwrap()
+        .for_initial_local_backup();
+        assert!(!tight.parallel_file_hash);
+    }
+
+    #[test]
+    fn charges_descriptors_without_raising_the_one_record_minimum() {
+        for encrypted in [false, true] {
+            for compress in [0, 1, 3, 22] {
+                let chunk_size = BackupTuning::MAX_CHUNK_TARGET;
+                let max_chunk = 2 * chunk_size;
+                let workspace = if compress == 0 {
+                    0
+                } else {
+                    Encoder::new(compress, max_chunk)
+                        .unwrap()
+                        .extra_bytes(max_chunk)
+                };
+                let payload = max_chunk + usize::from(encrypted) * crate::encryption::FRAME_SIZE;
+                let mut tuning = BackupTuning {
+                    compress,
+                    chunk_size,
+                    memory_budget: (payload + TRANSFER_BUFFER)
+                        .max(payload + workspace)
+                        .max(TRANSFER_RESERVATION),
+                    concurrency: usize::MAX,
+                };
+                let minimum = tuning.limits(encrypted).unwrap();
+                assert_eq!(minimum.workers, if compress == 0 { 64 } else { 1 });
+                assert_eq!(minimum.single_record_window, compress > 0);
+                assert!(minimum.reservation <= tuning.memory_budget);
+                assert!(!minimum.overlap);
+                tuning.memory_budget -= 1;
+                assert!(tuning.limits(encrypted).is_err());
+                tuning.memory_budget = usize::MAX;
+                let maximum = tuning.limits(encrypted).unwrap().for_initial_local_backup();
+                assert!((1..=64).contains(&maximum.workers));
+                assert!(
+                    maximum
+                        .reservation
+                        .checked_add(maximum.pack_batch_budget())
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_backups_restore_at_the_previous_minimum_budget() {
+        use crate::{BackupRequest, RepositoryAccess, RestoreRequest, Storage, backup, restore};
+        use std::fs;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let mut state = 47_u64;
+        let random: Vec<_> = (0..112 * 1024 + 41)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let repeated = random[..4096].repeat(17);
+        fs::write(source.join("random"), &random).unwrap();
+        fs::write(source.join("repeated"), &repeated).unwrap();
+        fs::write(source.join("small"), b"small file").unwrap();
+
+        for encrypted in [false, true] {
+            for compress in [1, 3, 22] {
+                let chunk_size = 32 * 1024;
+                let max_chunk = 2 * chunk_size;
+                let workspace = Encoder::new(compress, max_chunk)
+                    .unwrap()
+                    .extra_bytes(max_chunk);
+                let payload = max_chunk + usize::from(encrypted) * crate::encryption::FRAME_SIZE;
+                let memory_budget = (payload + TRANSFER_BUFFER)
+                    .max(payload + workspace)
+                    .max(TRANSFER_RESERVATION);
+                let tuning = BackupTuning {
+                    compress,
+                    chunk_size,
+                    concurrency: 64,
+                    memory_budget,
+                };
+                assert!(tuning.limits(encrypted).unwrap().single_record_window);
+                let suffix = format!("{compress}-{encrypted}");
+                let storage =
+                    Storage::local(fixture.path().join(format!("repo-{suffix}"))).unwrap();
+                let mut backup_request =
+                    BackupRequest::new(storage.clone(), &source).with_tuning(tuning);
+                let target = fixture.path().join(format!("restore-{suffix}"));
+                let mut restore_request = RestoreRequest::new(storage, "latest", &target);
+                if encrypted {
+                    let access =
+                        RepositoryAccess::default().with_password(b"test password".to_vec());
+                    backup_request =
+                        backup_request.with_access(access.clone().encrypt_on_creation());
+                    restore_request = restore_request.with_access(access);
+                }
+                let backed_up = backup(backup_request).await.unwrap();
+                assert_eq!(backed_up.peak_processing_workers, 1);
+                assert!(backed_up.peak_reserved_bytes <= memory_budget);
+                restore(restore_request).await.unwrap();
+                assert_eq!(fs::read(target.join("random")).unwrap(), random);
+                assert_eq!(fs::read(target.join("repeated")).unwrap(), repeated);
+                assert_eq!(fs::read(target.join("small")).unwrap(), b"small file");
+            }
+        }
+    }
+}

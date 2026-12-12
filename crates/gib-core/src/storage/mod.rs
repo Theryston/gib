@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 
 use crate::encryption::Encryption;
 
@@ -126,6 +127,15 @@ pub(crate) trait StorageBackend: Send + Sync {
         Ok(())
     }
 
+    /// Removes sibling checkpoint files with a shared directory durability barrier.
+    /// Returns false when the backend uses individual removes.
+    async fn remove_siblings(
+        &self,
+        _keys: &std::collections::BTreeSet<String>,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Claims an operation using the same verified atomic create as publication.
     async fn try_lock_operation(
         &self,
@@ -198,17 +208,44 @@ pub(crate) trait StorageBackend: Send + Sync {
     /// existing object must be preserved, including under concurrent writes.
     async fn create_if_absent(&self, key: &str, bytes: &[u8]) -> io::Result<CreateOutcome>;
 
-    /// Publishes a sealed object from a scratch file using bounded transfers.
-    async fn create_file_if_absent(
+    /// Publishes independent immutable objects and completes any durability
+    /// barrier before reporting outcomes in input order. Backends may let the
+    /// caller fall back to individual writes.
+    async fn create_batch_if_absent(
+        &self,
+        _objects: &[(String, Vec<Bytes>)],
+    ) -> io::Result<Option<Vec<CreateOutcome>>> {
+        Ok(None)
+    }
+
+    /// Confirms durability before treating a visible object as proof of an
+    /// ambiguous publication outcome.
+    async fn confirm_created(&self, _key: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Publishes an owned, already sealed pack without copying its records.
+    async fn create_pack_if_absent(
         &self,
         _key: &str,
-        _file: &std::fs::File,
+        _body: Vec<Bytes>,
         _length: u64,
         _checksum: &str,
     ) -> io::Result<CreateOutcome> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Streamed object creation is unavailable",
+            "Pack creation is unavailable",
         ))
+    }
+
+    /// Streams an entire sealed object for verification when the backend can
+    /// do so without keeping a local copy. None uses the generic range reader.
+    async fn verify_pack_body(
+        &self,
+        _key: &str,
+        _length: u64,
+        _checksum: &str,
+    ) -> io::Result<Option<bool>> {
+        Ok(None)
     }
 }

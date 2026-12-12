@@ -77,6 +77,11 @@ pub struct Repository {
     id: RepositoryId,
 }
 
+pub(crate) enum RepositoryInit {
+    Open(Repository),
+    Create { key: &'static str, id: RepositoryId },
+}
+
 impl Repository {
     /// Initializes a clear repository or opens an existing clear repository.
     pub async fn init(storage: Storage) -> Result<Self, RepositoryError> {
@@ -89,40 +94,69 @@ impl Repository {
         storage: Storage,
         access: &RepositoryAccess,
     ) -> Result<Self, RepositoryError> {
-        let marker = read_marker(&storage, MARKER_KEY).await?;
+        let prepared = Self::prepare_init(&storage, access).await?;
+        Self::finish_init(storage, access, prepared).await
+    }
+
+    /// Validates the current repository and any supplied password without writing.
+    pub(crate) async fn prepare_init(
+        storage: &Storage,
+        access: &RepositoryAccess,
+    ) -> Result<RepositoryInit, RepositoryError> {
+        let marker = read_marker(storage, MARKER_KEY).await?;
         let (key, id) = match marker {
             Some(marker) if !marker.is_legacy() => {
                 if !marker.encrypted() {
-                    require_clear(&storage, access)?;
-                    has_legacy_data(&storage).await?;
+                    require_clear(storage, access)?;
+                    has_legacy_data(storage).await?;
                 }
-                return marker.open(storage, access).await;
+                return marker
+                    .open(storage.clone(), access)
+                    .await
+                    .map(RepositoryInit::Open);
             }
             Some(marker) => {
-                if let Some(policy) = read_policy(&storage, marker.id).await? {
+                if let Some(policy) = read_policy(storage, marker.id).await? {
                     if !policy.encrypted() {
-                        require_clear(&storage, access)?;
-                        has_legacy_data(&storage).await?;
+                        require_clear(storage, access)?;
+                        has_legacy_data(storage).await?;
                     }
-                    return policy.open(storage, access).await;
+                    return policy
+                        .open(storage.clone(), access)
+                        .await
+                        .map(RepositoryInit::Open);
                 }
-                if has_legacy_data(&storage).await? {
-                    return marker.open(storage, access).await;
+                if has_legacy_data(storage).await? {
+                    return marker
+                        .open(storage.clone(), access)
+                        .await
+                        .map(RepositoryInit::Open);
                 }
                 (POLICY_KEY, marker.id)
             }
             None => {
-                reject_legacy_layout(&storage).await?;
+                reject_legacy_layout(storage).await?;
                 let mut id_bytes = [0; ID_SIZE];
                 getrandom::fill(&mut id_bytes)
-                    .map_err(|source| RepositoryError::io(&storage, source.into()))?;
+                    .map_err(|source| RepositoryError::io(storage, source.into()))?;
                 (
                     MARKER_KEY,
                     RepositoryId(uuid::Builder::from_random_bytes(id_bytes).into_uuid()),
                 )
             }
         };
+        Ok(RepositoryInit::Create { key, id })
+    }
 
+    pub(crate) async fn finish_init(
+        storage: Storage,
+        access: &RepositoryAccess,
+        prepared: RepositoryInit,
+    ) -> Result<Self, RepositoryError> {
+        let (key, id) = match prepared {
+            RepositoryInit::Open(repository) => return Ok(repository),
+            RepositoryInit::Create { key, id } => (key, id),
+        };
         let encrypted = access.create_encrypted;
         let mut bytes = Vec::with_capacity(HEADER_SIZE + encryption::ENVELOPE_SIZE);
         bytes.extend_from_slice(MAGIC);

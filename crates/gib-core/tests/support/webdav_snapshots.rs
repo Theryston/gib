@@ -13,6 +13,8 @@ pub struct SnapshotEndpointState {
     pub collections: BTreeSet<String>,
     pub objects: BTreeMap<String, Vec<u8>>,
     pub overwrite: bool,
+    pub forbid_existing_mkcol: bool,
+    pub consume_rejected_move_source: bool,
     pub ignore_ranges: bool,
     pub corrupt_pack: bool,
     pub lose_generation_ack: bool,
@@ -29,6 +31,8 @@ impl SnapshotEndpoint {
             collections: BTreeSet::from([root]),
             objects: BTreeMap::new(),
             overwrite: false,
+            forbid_existing_mkcol: false,
+            consume_rejected_move_source: false,
             ignore_ranges: false,
             corrupt_pack: false,
             lose_generation_ack: false,
@@ -67,6 +71,20 @@ impl SnapshotEndpointState {
                 )
             }
             "PROPFIND" => Reply::new("404 Not Found", []),
+            "MKCOL" if self.forbid_existing_mkcol && self.collections.contains(path) => {
+                Reply::new("403 Forbidden", [])
+            }
+            "MKCOL" if self.collections.contains(path) => Reply::new("405 Method Not Allowed", []),
+            "MKCOL"
+                if path
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .is_some_and(|(parent, _)| {
+                        !self.collections.contains(&format!("{parent}/"))
+                    }) =>
+            {
+                Reply::new("409 Conflict", [])
+            }
             "MKCOL" if self.collections.insert(path.clone()) => Reply::new("201 Created", []),
             "MKCOL" => Reply::new("405 Method Not Allowed", []),
             "GET" => self.read(request),
@@ -90,11 +108,18 @@ impl SnapshotEndpointState {
                     .unwrap();
                 assert_eq!(request.header("Host"), Some(host));
                 let destination = format!("/{destination}");
+                let (parent, _) = destination.rsplit_once('/').unwrap();
+                if !self.collections.contains(&format!("{parent}/")) {
+                    return Reply::new("409 Conflict", []);
+                }
                 if destination.contains("/generation-") && self.lock_generation_once {
                     self.lock_generation_once = false;
                     return Reply::new("423 Locked", []);
                 }
                 if !self.overwrite && self.objects.contains_key(&destination) {
+                    if self.consume_rejected_move_source {
+                        self.objects.remove(path);
+                    }
                     return Reply::new("412 Precondition Failed", []);
                 }
                 let Some(bytes) = self.objects.remove(path) else {
