@@ -222,7 +222,7 @@ pub(super) fn files(count: u64) -> String {
     format!("{grouped} {noun}")
 }
 
-pub(super) fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let unit = ((bytes.max(1).ilog2() / 10) as usize).min(UNITS.len() - 1);
     if unit == 0 {

@@ -46,10 +46,10 @@ pub(crate) fn repository_access(
     .with_custom_confirmation_message("Confirm repository password")
     .with_render_config(prompt_render())
     .with_validator(|input: &str| {
-        Ok(if valid_length(input.len()) {
+        Ok(if valid_password_length(input.len()) {
             Validation::Valid
         } else {
-            Validation::Invalid(length_error().into())
+            Validation::Invalid(password_length_error().into())
         })
     });
     let prompt = if creating {
@@ -61,7 +61,7 @@ pub(crate) fn repository_access(
     Ok(access.with_password(password.into_bytes()))
 }
 
-fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
     let mut bytes = Zeroizing::new(Vec::new());
     let unreadable = |_| CommandError::Usage("Could not read --password-file".into());
     let limit = (MAX_PASSWORD_SIZE + 3) as u64;
@@ -84,16 +84,16 @@ fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
             bytes.pop();
         }
     }
-    if !valid_length(bytes.len()) {
-        return Err(CommandError::Usage(length_error()));
+    if !valid_password_length(bytes.len()) {
+        return Err(CommandError::Usage(password_length_error()));
     }
     Ok(std::mem::take(&mut bytes))
 }
 
-fn valid_length(length: usize) -> bool {
+pub(crate) fn valid_password_length(length: usize) -> bool {
     (1..=MAX_PASSWORD_SIZE).contains(&length)
 }
 
-fn length_error() -> String {
+pub(crate) fn password_length_error() -> String {
     format!("A repository password must contain 1 to {MAX_PASSWORD_SIZE} bytes")
 }

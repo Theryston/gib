@@ -311,4 +311,5 @@ pub(crate) fn visible_text(text: &str) -> String {
 }
 pub(crate) mod backup;
 mod operation;
+pub(crate) use operation::size;
 pub(crate) mod restore;

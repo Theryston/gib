@@ -525,6 +525,66 @@ fn refuses_cli_backup_on_a_registered_webdav_provider_without_atomic_moves() {
 }
 
 #[test]
+fn logs_clear_and_encrypted_webdav_snapshots_without_repository_writes() {
+    let endpoint = SnapshotEndpoint::start("/vault/");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    success(add_webdav(root, &endpoint.server.url("/vault/"), PASSWORD));
+    fs::create_dir(root.join("source")).unwrap();
+    fs::write(root.join("source/report"), b"remote contents").unwrap();
+    fs::write(
+        root.join("repository-password"),
+        b"webdav repository test password",
+    )
+    .unwrap();
+
+    for (key, protection) in [("clear", &[][..]), ("encrypted", &["--encrypt"][..])] {
+        let password = if protection.is_empty() {
+            &[][..]
+        } else {
+            &["--password-file", "repository-password"][..]
+        };
+        let backup = success(
+            gib(root)
+                .current_dir(root)
+                .args([
+                    "backup",
+                    "--no-config",
+                    "-s",
+                    "casa",
+                    "-k",
+                    key,
+                    "-r",
+                    "source",
+                ])
+                .args(protection)
+                .args(password)
+                .output()
+                .unwrap(),
+        );
+        let (writes, pack_reads) = {
+            let state = endpoint.state.lock().unwrap();
+            (state.write_requests, state.pack_requests.len())
+        };
+        let inventory = success(
+            gib(root)
+                .current_dir(root)
+                .args(["log", "--no-config", "-s", "casa", "-k", key])
+                .args(password)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(inventory.as_array().unwrap().len(), 1);
+        assert_eq!(inventory[0]["snapshot_id"], backup["snapshot_id"]);
+        assert_eq!(inventory[0]["logical_bytes"], 15);
+        assert!(inventory[0]["created_at"].as_str().unwrap().ends_with('Z'));
+        let state = endpoint.state.lock().unwrap();
+        assert_eq!(state.write_requests, writes);
+        assert_eq!(state.pack_requests.len(), pack_reads);
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned rclone v1.76.1 executable"]
 fn backs_up_and_restores_retained_webdav_snapshots_after_provider_restart() {
     use std::net::{SocketAddr, TcpListener};

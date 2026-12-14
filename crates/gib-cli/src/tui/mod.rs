@@ -1,6 +1,8 @@
 mod components;
+pub(crate) mod log;
 mod pointer;
 pub(crate) mod restore;
+mod snapshot_directory;
 pub(crate) mod storage;
 mod theme;
 
@@ -19,6 +21,10 @@ trait Screen {
     fn draw(&mut self, frame: &mut Frame<'_>);
     fn handle(&mut self, event: Event) -> bool;
     fn tick(&mut self) -> bool;
+
+    fn interrupt(&mut self) -> bool {
+        false
+    }
 
     fn poll_interval(&self) -> Duration {
         Duration::from_millis(120)
@@ -47,7 +53,10 @@ fn run(screen: &mut impl Screen) -> io::Result<()> {
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c') =>
                 {
-                    return Ok(());
+                    if !screen.interrupt() {
+                        return Ok(());
+                    }
+                    true
                 }
                 event => {
                     if !screen.handle(event) {

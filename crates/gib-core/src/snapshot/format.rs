@@ -281,6 +281,14 @@ pub(super) struct Manifest {
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub created_at: Option<time::OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_bytes: Option<u64>,
     pub tree: Digest,
     /// Authenticates the optional local scan inventory used by the next backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -289,6 +289,9 @@ impl Mode {
         let mut stdout = io::stdout().lock();
         match (self, output) {
             (_, CommandOutput::TuiClosed) => {}
+            (_, CommandOutput::SnapshotInventory(entries)) => {
+                write_json(stdout, "output", Value::Array(entries));
+            }
             (Self::Interactive, CommandOutput::SnapshotCommitted(outcome)) => {
                 let _ = terminal::backup::summary(stdout, &outcome);
             }

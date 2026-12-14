@@ -201,43 +201,57 @@ pub(crate) fn summary(mut output: impl Write, outcome: &BackupOutcome) -> io::Re
     } else {
         "Committed snapshot".into()
     };
-    writeln!(output, "{status}  ·  {}", duration(outcome.elapsed))?;
-    metrics(
-        &mut output,
-        &[
-            files(outcome.file_count),
-            format!("{} in snapshot", size(outcome.logical_bytes)),
-        ],
-        width,
-        false,
-    )?;
-    let mut transfer = if outcome.data_pack_bytes_uploaded == 0 {
-        vec![
-            "No new file data".into(),
-            format!("{} metadata written", size(outcome.uploaded_bytes)),
-        ]
-    } else {
-        vec![
-            format!("{} written", size(outcome.uploaded_bytes)),
-            format!("{} in data packs", size(outcome.data_pack_bytes_uploaded)),
-        ]
-    };
-    if outcome.reused_logical_bytes > 0 {
-        transfer.push(format!(
-            "{} reused from source cache",
-            size(outcome.reused_logical_bytes)
-        ));
-    }
-    metrics(&mut output, &transfer, width, color)?;
+    let summary = Summary::from(outcome);
+    writeln!(output, "{status}  ·  {}", summary.elapsed)?;
+    metrics(&mut output, &summary.snapshot, width, false)?;
+    metrics(&mut output, &summary.transfer, width, color)?;
     writeln!(output)?;
-    for (label, id) in [
-        ("Snapshot", outcome.snapshot_id.to_string()),
-        ("Repository", outcome.repository_id.to_string()),
-        ("Operation", outcome.operation_id.to_string()),
-    ] {
+    for (label, id) in summary.ids {
         field(&mut output, label, &id, width, color)?;
     }
     Ok(())
+}
+
+pub(crate) struct Summary {
+    pub(crate) elapsed: String,
+    pub(crate) snapshot: [String; 2],
+    pub(crate) transfer: Vec<String>,
+    pub(crate) ids: [(&'static str, String); 3],
+}
+
+impl From<&BackupOutcome> for Summary {
+    fn from(outcome: &BackupOutcome) -> Self {
+        let mut transfer = if outcome.data_pack_bytes_uploaded == 0 {
+            vec![
+                "No new file data".into(),
+                format!("{} metadata written", size(outcome.uploaded_bytes)),
+            ]
+        } else {
+            vec![
+                format!("{} written", size(outcome.uploaded_bytes)),
+                format!("{} in data packs", size(outcome.data_pack_bytes_uploaded)),
+            ]
+        };
+        if outcome.reused_logical_bytes > 0 {
+            transfer.push(format!(
+                "{} reused from source cache",
+                size(outcome.reused_logical_bytes)
+            ));
+        }
+        Self {
+            elapsed: duration(outcome.elapsed),
+            snapshot: [
+                files(outcome.file_count),
+                format!("{} in snapshot", size(outcome.logical_bytes)),
+            ],
+            transfer,
+            ids: [
+                ("Snapshot", outcome.snapshot_id.to_string()),
+                ("Repository", outcome.repository_id.to_string()),
+                ("Operation", outcome.operation_id.to_string()),
+            ],
+        }
+    }
 }
 
 #[cfg(test)]

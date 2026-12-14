@@ -89,3 +89,61 @@ fn configured_registration(server: &S3Fixture) -> StorageRegistration {
     .unwrap();
     StorageRegistration::from_config("Casa", StorageSettings::S3(settings)).unwrap()
 }
+
+#[tokio::test]
+async fn encrypted_inventory_ignores_pending_work_and_retains_original_manifest_on_replay() {
+    use std::fs;
+
+    use gib_core::{
+        BackupRequest, ContinueBackupRequest, RepositoryAccess, SnapshotError, backup,
+        continue_backup,
+    };
+    use time::OffsetDateTime;
+
+    let server = S3Fixture::start();
+    let storage = configured_registration(&server)
+        .repository_storage("inventory")
+        .unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("file");
+    let access = RepositoryAccess::default().with_password(b"inventory fixture password");
+    let request = || BackupRequest::new(storage.clone(), source.path()).with_access(access.clone());
+
+    fs::write(&path, b"previous version").unwrap();
+    let previous = backup(request().with_access(access.clone().encrypt_on_creation()))
+        .await
+        .unwrap();
+    let repository = Repository::open_with_access(storage.clone(), &access)
+        .await
+        .unwrap();
+
+    fs::write(&path, b"pending").unwrap();
+    server.bucket.lock().unwrap().generation_fault = s3::GenerationFault::DeliverLate;
+    let before = OffsetDateTime::now_utc();
+    let outcome = backup(request().with_message("Staged comment")).await;
+    let after = OffsetDateTime::now_utc();
+    let Err(SnapshotError::PublicationUncertain { operation_id, .. }) = outcome else {
+        panic!("{outcome:?}");
+    };
+    let snapshots = repository.snapshot_summaries().await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].id, previous.snapshot_id);
+
+    fs::write(path, b"changed since the manifest was staged").unwrap();
+    let replay = || {
+        continue_backup(
+            ContinueBackupRequest::new(storage.clone(), operation_id.to_string())
+                .with_access(access.clone()),
+        )
+    };
+    let committed = replay().await.unwrap();
+    assert!(!server.deliver_late_generation());
+    assert_eq!(replay().await.unwrap().snapshot_id, committed.snapshot_id);
+
+    let snapshots = repository.snapshot_summaries().await.unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].id, committed.snapshot_id);
+    assert_eq!(snapshots[0].logical_bytes, Some(7));
+    assert_eq!(snapshots[0].comment.as_deref(), Some("Staged comment"));
+    assert!((before..=after).contains(&snapshots[0].created_at.unwrap()));
+}

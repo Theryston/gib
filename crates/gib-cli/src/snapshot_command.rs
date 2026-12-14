@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use gib_core::storage::{StorageRegistration, StorageRegistrationError};
+use gib_core::storage::{StorageRegistration, StorageRegistrationError, canonical_storage_name};
 use gib_core::{
-    BackupCancellation, BackupExclusion, BackupOverrides, BackupRequest, BackupSize,
-    BackupTuningOverrides, ContinueBackupRequest, RepositoryKey, SnapshotError, Storage,
+    BackupCancellation, BackupExclusion, BackupOverrides, BackupRequest, BackupSelection,
+    BackupSize, BackupTuningOverrides, ContinueBackupRequest, ProjectConfig, RepositoryKey,
+    SnapshotError, Storage,
 };
 
 use crate::command::{CommandError, CommandOutput};
@@ -196,7 +197,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         },
         exclusions,
     };
-    let selection = project
+    let mut selection = project
         .resolve_backup(
             &working_directory,
             &directory,
@@ -212,7 +213,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         .map_err(invalid_storage_name)?;
     let preferences = Preferences::discover()?;
     let registrations = storage_command::registrations(&preferences)?;
-    let storage_name = match selection.storage {
+    let storage_name = match selection.storage.take() {
         Some(name) => name,
         None if mode.can_prompt() && registrations.is_empty() => {
             return Err(StorageRegistrationError::NoRegistrations.into());
@@ -227,7 +228,7 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
                 .collect(),
         )?,
     };
-    let key = match selection.key {
+    let key = match selection.key.take() {
         Some(key) => key,
         None if mode.can_prompt() => {
             mode.resolve_text(None, "backup", "--key <KEY>", "Repository key", str::parse)?
@@ -314,20 +315,17 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         ))?;
         return Ok(CommandOutput::SnapshotCommitted(outcome));
     }
-    let mut request = BackupRequest::new(storage, selection.source)
-        .with_access(access)
-        .with_cancellation(cancellation.clone())
-        .with_tuning(selection.tuning)
-        .with_source_cache_directory(preferences.path().with_file_name("source-cache"))
-        .with_exclusions(selection.exclusions)
-        .with_registered_storages(&registrations);
+    let mut request = backup_request(
+        storage,
+        selection.source.clone(),
+        &selection,
+        &preferences,
+        &registrations,
+    )?
+    .with_access(access)
+    .with_cancellation(cancellation.clone());
     if args.get_flag("no-cache") {
         request = request.without_cache();
-    }
-    match preferences.author() {
-        Ok(Some(author)) => request = request.with_author(author),
-        Ok(None) | Err(PreferencesError::Missing(_)) => {}
-        Err(error) => return Err(error.into()),
     }
     let comment = match selection.message {
         Some(comment) => Some(comment),
@@ -351,6 +349,64 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         ),
     ))?;
     Ok(CommandOutput::SnapshotCommitted(outcome))
+}
+
+pub(crate) fn backup_request(
+    storage: Storage,
+    source: PathBuf,
+    selection: &BackupSelection,
+    preferences: &Preferences,
+    registrations: &[StorageRegistration],
+) -> Result<BackupRequest, PreferencesError> {
+    let request = BackupRequest::new(storage, source)
+        .with_tuning(selection.tuning)
+        .with_source_cache_directory(preferences.path().with_file_name("source-cache"))
+        .with_exclusions(selection.exclusions.iter().cloned())
+        .with_registered_storages(registrations);
+    match preferences.author() {
+        Ok(Some(author)) => Ok(request.with_author(author)),
+        Ok(None) | Err(PreferencesError::Missing(_)) => Ok(request),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn resolve_query_repository(
+    mode: Mode,
+    command: &str,
+    args: &ArgMatches,
+    project: &ProjectConfig,
+    cwd: &Path,
+) -> Result<(String, RepositoryKey, Storage), CommandError> {
+    let key = project
+        .resolve_repository_key(args.get_one::<RepositoryKey>("key"), cwd)
+        .ok_or_else(|| {
+            CommandError::Usage(
+            "The working directory name cannot be used as a repository key. Specify --key <KEY>."
+                .to_owned(),
+        )
+        })?;
+    let registrations = storage_command::registrations(&Preferences::discover()?)?;
+    let name = match args
+        .get_one::<String>("storage")
+        .map(String::as_str)
+        .or_else(|| project.storage())
+    {
+        Some(name) => canonical_storage_name(name).map_err(invalid_storage_name)?,
+        None if mode.can_prompt() && registrations.is_empty() => {
+            return Err(StorageRegistrationError::NoRegistrations.into());
+        }
+        None => mode.select(
+            "Select storage",
+            command,
+            "--storage <NAME>",
+            registrations
+                .iter()
+                .map(|item| item.name().to_owned())
+                .collect(),
+        )?,
+    };
+    let storage = select_repository(&registrations, &name, &key)?;
+    Ok((name, key, storage))
 }
 
 pub(crate) fn invalid_storage_name(error: StorageRegistrationError) -> CommandError {
