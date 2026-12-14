@@ -128,7 +128,53 @@ fn log_reports_backup_metrics_and_warnings_after_publication() {
     assert!(!terminal.output().contains("ignored\x1b[31m"));
 }
 
-fn set_up_repository(root: &Path, server: &s3::S3Fixture) -> Value {
+#[test]
+fn log_checks_an_uncertain_first_clear_backup_with_a_password_file() {
+    let server = s3::S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    register_s3_storage(root, &server);
+    std::fs::create_dir(root.join("source")).unwrap();
+    std::fs::write(root.join("source/report"), b"first clear backup").unwrap();
+    std::fs::write(
+        root.join("gib.toml"),
+        "[repository]\nstorage = 'cloud'\nkey = 'work'\n[backup]\nroot_path = 'source'\ncomment = 'Project default'\n",
+    )
+    .unwrap();
+    let unused_password = "unused-for-clear-recovery";
+    std::fs::write(root.join("password"), unused_password).unwrap();
+    let args = ["log", "--password-file", "password"];
+    let mut terminal = Terminal::spawn_with_width(root, &args, 148, |cli| {
+        cli.current_dir(root);
+    });
+    terminal.deadline = Instant::now() + Duration::from_secs(12);
+    terminal.wait_for_screen("N New backup");
+    server.bucket.lock().unwrap().generation_fault = s3::GenerationFault::DeliverLate;
+
+    start_backup(&mut terminal);
+    terminal.wait_for_screen("Backup publication unconfirmed");
+    let pending = pending_backups(root);
+    assert_eq!(pending.len(), 1);
+    let operation = pending[0]["operation_id"].as_str().unwrap();
+    terminal.wait_for_screen(operation);
+    assert_eq!(json_output(root, &["log"]), serde_json::json!([]));
+
+    assert!(server.deliver_late_generation());
+    terminal.wait_for_screen("Check and continue");
+    terminal.send("\r");
+    terminal.wait_for_screen("Committed snapshot");
+    let inventory = json_output(root, &["log"]);
+    assert_eq!(inventory.as_array().unwrap().len(), 1);
+    assert_eq!(inventory[0]["comment"], "Dashboard backup");
+    terminal.text_position_on_line("Dashboard backup", |line| line.contains('›'));
+    terminal.send("o");
+    terminal.wait_for_screen(&format!("Operation {operation}"));
+    terminal.send("\x1bq");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains(unused_password));
+}
+
+fn register_s3_storage(root: &Path, server: &s3::S3Fixture) {
     json_output(
         root,
         &[
@@ -150,6 +196,10 @@ fn set_up_repository(root: &Path, server: &s3::S3Fixture) -> Value {
             &server.endpoint,
         ],
     );
+}
+
+fn set_up_repository(root: &Path, server: &s3::S3Fixture) -> Value {
+    register_s3_storage(root, server);
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("report"), b"previous payload").unwrap();

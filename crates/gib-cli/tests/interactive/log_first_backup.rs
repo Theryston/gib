@@ -284,6 +284,31 @@ fn log_backup_review_exposes_the_destination_and_a_long_source_in_a_short_termin
     assert!(terminal.finish().success(), "{}", terminal.output());
 }
 
+#[test]
+fn log_backup_waits_for_room_to_review_the_destination_and_protection() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    register(root);
+    let mut terminal = Terminal::spawn_with_size(root, LOG, (46, 6), |command| {
+        command.current_dir(root);
+    });
+    terminal.wait_for_screen("N New backup");
+    terminal.send("n");
+    terminal.wait_for_screen("New backup");
+    terminal.send("\r");
+    terminal.wait_for_screen("Review backup");
+    terminal.wait_for_screen("Enlarge terminal to approve");
+    terminal.send("\x1b[Fy");
+    terminal.wait_for_screen("Enlarge terminal to approve");
+    terminal.send("\x1b");
+    terminal.wait_for_screen("New backup");
+    terminal.send("\x1b");
+    terminal.wait_for_screen("N New backup");
+    terminal.send("q");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!root.join("storage/work").exists());
+}
+
 fn verify_unavailable(root: &Path, args: &[&str], error: &str) {
     let mut terminal = open(root, args);
     terminal.wait_for_screen("Snapshot history unavailable");

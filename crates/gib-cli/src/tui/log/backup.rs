@@ -174,12 +174,14 @@ impl DashboardBackup {
                 };
                 match decision {
                     Some(true) if review.reviewed => {
-                        if let Some(password) = review.form.password {
-                            *access = password;
-                        }
                         let access = match review.form.protection {
                             Protection::CreateClear => RepositoryAccess::default(),
-                            Protection::CreateEncrypted => access.clone().encrypt_on_creation(),
+                            Protection::CreateEncrypted => {
+                                if let Some(password) = review.form.password {
+                                    *access = password;
+                                }
+                                access.clone().encrypt_on_creation()
+                            }
                             Protection::Clear | Protection::Encrypted => access.clone(),
                         };
                         Some(self.start(review.input, storage.clone(), access))
@@ -201,10 +203,11 @@ impl DashboardBackup {
                 }
                 Some(Step::Running(running))
             }
-            Some(Step::Outcome(outcome)) => match (outcome.action, target, code) {
+            Some(Step::Outcome(outcome)) => match (outcome.action.as_ref(), target, code) {
                 (Some(action), Some(Target::Continue), _)
                 | (Some(action), _, Some(KeyCode::Enter)) => {
-                    Some(self.continue_backup(action.operation(), storage.clone(), access.clone()))
+                    let (operation, access) = action.request();
+                    Some(self.continue_backup(operation, storage.clone(), access))
                 }
                 (_, Some(Target::Back), _) | (_, _, Some(KeyCode::Esc | KeyCode::Enter)) => None,
                 _ => Some(Step::Outcome(outcome)),
@@ -342,12 +345,12 @@ impl DashboardBackup {
             ),
             Step::Outcome(outcome) => (
                 outcome.title,
-                match outcome.action {
-                    Some(Action::Continue(_)) => &[
+                match &outcome.action {
+                    Some(Action::Continue(..)) => &[
                         ("Enter", "Continue backup", Target::Continue),
                         ("Esc", "Back", Target::Back),
                     ],
-                    Some(Action::Check(_)) => &[
+                    Some(Action::Check(..)) => &[
                         ("Enter", "Check and continue", Target::Continue),
                         ("Esc", "Back", Target::Back),
                     ],
@@ -472,7 +475,8 @@ impl Review {
 
         let header = Paragraph::new(destination.clone()).wrap(wrap);
         let header_rows = header.line_count(body.width);
-        let details_area = if header_rows < usize::from(body.height.saturating_sub(1)) {
+        let header_fits = header_rows < usize::from(body.height.saturating_sub(1));
+        let details_area = if header_fits {
             let [header_area, details_area] =
                 Layout::vertical([Constraint::Length(header_rows as u16), Constraint::Min(0)])
                     .areas(body);
@@ -485,20 +489,21 @@ impl Review {
         };
         let details = Paragraph::new(details).wrap(wrap);
         let scrolling = details.line_count(body.width) > usize::from(details_area.height);
-        let [details_area, hint] = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(u16::from(scrolling && details_area.height > 1)),
-        ])
-        .areas(details_area);
+        let show_hint = !header_fits || (scrolling && details_area.height > 1);
+        let [details_area, hint] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(u16::from(show_hint))])
+                .areas(details_area);
         self.page_size = details_area.height.max(1);
         let max_scroll = details
             .line_count(body.width)
             .saturating_sub(usize::from(details_area.height));
         self.scroll = usize::from(self.scroll).min(max_scroll) as u16;
-        self.reviewed |= details_area.height > 0 && usize::from(self.scroll) == max_scroll;
+        self.reviewed = header_fits && (self.reviewed || usize::from(self.scroll) == max_scroll);
         frame.render_widget(details.scroll((self.scroll, 0)), details_area);
-        if scrolling {
-            let label = if self.reviewed {
+        if show_hint {
+            let label = if !header_fits {
+                "Enlarge terminal to approve"
+            } else if self.reviewed {
                 "↑↓ Scroll review"
             } else {
                 "↑↓ Scroll to review"

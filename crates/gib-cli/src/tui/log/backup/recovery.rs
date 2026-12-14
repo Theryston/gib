@@ -5,16 +5,15 @@ use gib_core::{
 
 use super::running::Failure;
 
-#[derive(Clone, Copy)]
 pub(super) enum Action {
-    Continue(BackupOperationId),
-    Check(BackupOperationId),
+    Continue(BackupOperationId, RepositoryAccess),
+    Check(BackupOperationId, RepositoryAccess),
 }
 
 impl Action {
-    pub(super) fn operation(self) -> BackupOperationId {
+    pub(super) fn request(&self) -> (BackupOperationId, RepositoryAccess) {
         match self {
-            Self::Continue(id) | Self::Check(id) => id,
+            Self::Continue(id, access) | Self::Check(id, access) => (*id, access.clone()),
         }
     }
 }
@@ -66,7 +65,7 @@ impl Outcome {
             }) => Self {
                 title: "Backup publication unconfirmed",
                 lines: vec![format!("Operation {operation_id}"), source.to_string()],
-                action: Some(Action::Check(operation_id)),
+                action: Some(Action::Check(operation_id, access.clone())),
             },
             Failure::Snapshot(error) => {
                 let outcome = Self::failed(error);
@@ -99,7 +98,9 @@ impl Outcome {
         };
         match entry {
             Some(entry) => match entry.status {
-                PendingBackupStatus::Resumable => self.action = Some(Action::Continue(id)),
+                PendingBackupStatus::Resumable => {
+                    self.action = Some(Action::Continue(id, access.clone()))
+                }
                 PendingBackupStatus::Active => self
                     .lines
                     .push("The pending backup is already active.".into()),
