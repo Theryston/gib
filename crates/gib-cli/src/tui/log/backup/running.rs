@@ -49,9 +49,7 @@ impl Running {
                     access.clone(),
                     worker_token,
                     &mut |progress| {
-                        if progress.phase != BackupPhase::Preparing {
-                            operation = Some(progress.operation_id);
-                        }
+                        operation = Some(progress.operation_id);
                         *writer.lock().expect("backup progress lock") = Some(progress);
                     },
                 );
