@@ -29,6 +29,7 @@ pub struct Bucket {
     pub pack_ranges: Vec<(usize, usize, usize)>,
     held_generation: Option<HeldRequest>,
     held_pack_read: Option<HeldRequest>,
+    held_pack_write: Option<HeldRequest>,
     held_pending_removal: Option<HeldRequest>,
     pub generation_fault: GenerationFault,
     pub deny_pending_removal: bool,
@@ -134,6 +135,20 @@ impl S3Fixture {
             .lock()
             .unwrap()
             .held_pack_read
+            .replace(HeldRequest { entered, held });
+        assert!(previous.is_none());
+        (observed, resume)
+    }
+
+    #[allow(dead_code)]
+    pub fn hold_next_pack_write(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let previous = self
+            .bucket
+            .lock()
+            .unwrap()
+            .held_pack_write
             .replace(HeldRequest { entered, held });
         assert!(previous.is_none());
         (observed, resume)
@@ -435,6 +450,14 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                 .next()
                 .is_some_and(|key| key.starts_with("generation-"));
             if generation && let Some(held) = bucket.held_generation.take() {
+                drop(bucket);
+                let _ = held.entered.send(());
+                let _ = held.held.recv_timeout(Duration::from_secs(10));
+                bucket = state.lock().unwrap();
+            }
+            if request.target.contains("/pack-")
+                && let Some(held) = bucket.held_pack_write.take()
+            {
                 drop(bucket);
                 let _ = held.entered.send(());
                 let _ = held.held.recv_timeout(Duration::from_secs(10));

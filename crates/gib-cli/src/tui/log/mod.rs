@@ -1,3 +1,4 @@
+pub(crate) mod backup;
 mod browse;
 mod details;
 mod view;
@@ -27,6 +28,7 @@ pub(crate) fn open(
     key: RepositoryKey,
     storage: Storage,
     access: RepositoryAccess,
+    backup_defaults: backup::Defaults,
 ) -> Result<CommandOutput, CommandError> {
     let mut app = App {
         name,
@@ -48,6 +50,8 @@ pub(crate) fn open(
         page_size: 1,
         job: None,
         error: None,
+        backup: backup::DashboardBackup::new(backup_defaults),
+        backup_committed: false,
     };
     app.start_refresh(None);
     run(&mut app).map_err(CommandError::Terminal)?;
@@ -85,6 +89,7 @@ enum Target {
     MoreEntries,
     RetryDirectory,
     Refresh,
+    NewBackup,
     Back,
     Quit,
 }
@@ -109,6 +114,8 @@ struct App {
     page_size: usize,
     job: Option<InventoryRead>,
     error: Option<String>,
+    backup: backup::DashboardBackup,
+    backup_committed: bool,
 }
 
 impl App {
@@ -143,16 +150,21 @@ impl App {
         self.selection.select(selected);
     }
 
+    fn can_start_backup(&self) -> bool {
+        self.repository.is_some() && self.job.is_none()
+    }
+
     fn start_refresh(&mut self, preferred: Option<SnapshotId>) {
         if self.job.is_some() {
             return;
         }
         self.error = None;
+        self.backup_committed = preferred.is_some();
         let storage = self.storage.clone();
         let access = self.access.clone();
         match Worker::read(move || async move { read_inventory(storage, &access).await }) {
             Ok(worker) => self.job = Some(InventoryRead { worker, preferred }),
-            Err(error) => self.error = Some(format!("Could not load snapshots. {error}")),
+            Err(error) => self.inventory_error(preferred, error),
         }
     }
 
@@ -162,6 +174,27 @@ impl App {
         self.repository = Some(repository);
         self.snapshots = snapshots;
         self.refilter(selected);
+        if let Some(id) = preferred
+            && self.selected().map(|snapshot| snapshot.id) != Some(id)
+        {
+            if self.snapshots.iter().any(|snapshot| snapshot.id == id) {
+                self.filter.clear();
+                self.filtering = false;
+                self.refilter(Some(id));
+            } else {
+                self.inventory_error(
+                    Some(id),
+                    "The snapshot is missing from the refreshed history.",
+                );
+            }
+        }
+    }
+
+    fn inventory_error(&mut self, preferred: Option<SnapshotId>, error: impl std::fmt::Display) {
+        self.error = Some(match preferred {
+            Some(id) => format!("Committed snapshot {id}. Could not refresh snapshots. {error}"),
+            None => format!("Could not load snapshots. {error}"),
+        });
     }
 
     fn clear_filter(&mut self) {
@@ -215,6 +248,10 @@ impl App {
                         _ => browser.retry(),
                     }
                 }
+            }
+            Target::NewBackup if self.can_start_backup() => {
+                self.backup_committed = false;
+                self.backup.open_editor();
             }
             Target::Refresh => self.start_refresh(None),
             _ => {}
@@ -303,6 +340,10 @@ impl Screen for App {
     }
 
     fn handle(&mut self, event: Event) -> bool {
+        if self.backup.is_open() {
+            self.backup.handle(event, &self.storage, &self.access);
+            return true;
+        }
         if let Event::Mouse(event) = event {
             return self.mouse(event);
         }
@@ -348,6 +389,7 @@ impl Screen for App {
             }
             (View::Inventory, KeyCode::Char('/')) => self.act(Target::Filter),
             (View::Inventory, KeyCode::Char('r' | 'R')) => self.act(Target::Refresh),
+            (View::Inventory, KeyCode::Char('n' | 'N')) => self.act(Target::NewBackup),
             (View::Inventory, KeyCode::Enter) => self.act(Target::Details),
             (View::Inventory, code) => {
                 self.selection
@@ -358,12 +400,28 @@ impl Screen for App {
         }
     }
 
+    fn interrupt(&mut self) -> bool {
+        self.backup.interrupt()
+    }
+
     fn poll_interval(&self) -> Duration {
-        let loading = self.job.is_some() || self.browser.as_ref().is_some_and(Browser::is_loading);
+        let loading = self.job.is_some()
+            || self.backup.is_running()
+            || self.browser.as_ref().is_some_and(Browser::is_loading);
         Duration::from_millis(if loading { 50 } else { 120 })
     }
 
     fn tick(&mut self) -> bool {
+        if self.backup.is_open() {
+            return match self.backup.tick() {
+                backup::Update::Unchanged => false,
+                backup::Update::Redraw => true,
+                backup::Update::Committed(id) => {
+                    self.start_refresh(Some(id));
+                    true
+                }
+            };
+        }
         if let Some(browser) = self.browser.as_mut() {
             return browser.tick();
         }
@@ -378,10 +436,8 @@ impl Screen for App {
         match result {
             Ok(Ok(Some(inventory))) => self.show_inventory(inventory, preferred),
             Ok(Ok(None)) => {}
-            Ok(Err(error)) => self.error = Some(format!("Could not load snapshots. {error}")),
-            Err(_) => {
-                self.error = Some("Could not load snapshots. The background worker failed.".into())
-            }
+            Ok(Err(error)) => self.inventory_error(preferred, error),
+            Err(_) => self.inventory_error(preferred, "The background worker failed."),
         }
         true
     }

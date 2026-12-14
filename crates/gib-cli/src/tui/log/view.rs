@@ -12,6 +12,9 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     let area = frame.area();
     let theme = app.theme;
     frame.render_widget(Block::default().style(Style::new().bg(theme.canvas)), area);
+    if app.backup.draw(frame, theme, &app.name, app.key.as_str()) {
+        return;
+    }
     let actions = actions(app);
     let status = status(app);
     let status_rows = status
@@ -94,14 +97,16 @@ fn status(app: &App) -> Option<(String, bool)> {
     if let Some(error) = &app.error {
         return Some((error.clone(), true));
     }
-    app.job.as_ref().map(|_| {
+    if app.job.is_some() {
         let text = if app.repository.is_some() {
             "Refreshing snapshots…"
         } else {
             "Loading snapshots…"
         };
-        (text.to_owned(), false)
-    })
+        return Some((text.to_owned(), false));
+    }
+    app.backup_committed
+        .then(|| ("Committed snapshot".into(), false))
 }
 
 fn actions(app: &App) -> Vec<Shortcut<Target>> {
@@ -116,6 +121,9 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
         View::Inventory => {
             actions.push(("/", "Filter", Target::Filter));
             actions.push(("R", "Refresh", Target::Refresh));
+            if app.can_start_backup() {
+                actions.push(("N", "New backup", Target::NewBackup));
+            }
             if app.selected().is_some() {
                 actions.push(("Enter", "Details", Target::Details));
                 if app.job.is_none() {

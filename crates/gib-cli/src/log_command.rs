@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Command};
-use gib_core::{Repository, RepositoryAccess, SnapshotError, SnapshotSummary, Storage};
+use gib_core::{
+    BackupOverrides, Repository, RepositoryAccess, SnapshotError, SnapshotSummary, Storage,
+};
 use serde_json::{Value, json};
 use time::{UtcOffset, format_description::well_known::Rfc3339};
 
@@ -10,7 +12,8 @@ use crate::credentials::repository_access;
 use crate::mode::Mode;
 use crate::project_config;
 use crate::snapshot_command::{
-    path, repository_command, resolve_query_repository, run, skip_project_config,
+    invalid_storage_name, path, repository_command, resolve_query_repository, run,
+    skip_project_config,
 };
 
 pub(crate) fn command() -> Command {
@@ -36,7 +39,7 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
             "Could not determine the working directory: {error}"
         ))
     })?;
-    let (project, _) = project_config::load(
+    let (project, directory) = project_config::load(
         &cwd,
         args.get_one::<PathBuf>("config").map(Path::new),
         args.get_flag("no-config"),
@@ -45,7 +48,16 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
     let (name, key, storage) = resolve_query_repository(mode, "log", args, &project, &cwd)?;
     let access = repository_access(mode, args, &storage, false)?;
     if mode == Mode::Interactive {
-        return crate::tui::log::open(name, key, storage, access);
+        let selection = project
+            .resolve_backup(&cwd, &directory, BackupOverrides::default())
+            .map_err(invalid_storage_name)?;
+        return crate::tui::log::open(
+            name,
+            key,
+            storage,
+            access,
+            crate::tui::log::backup::Defaults::new(cwd, selection),
+        );
     }
     let (_, snapshots) = run(read_inventory(storage, &access))?;
     let entries = snapshots

@@ -17,6 +17,9 @@ use unicode_width::UnicodeWidthStr;
 #[path = "interactive/log_dashboard.rs"]
 mod log_dashboard;
 
+#[path = "interactive/log_backup.rs"]
+mod log_backup;
+
 #[test]
 fn corrects_an_invalid_prompt_value_in_place_and_saves_it() {
     let home = tempfile::tempdir().unwrap();
