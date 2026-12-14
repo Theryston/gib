@@ -1,15 +1,21 @@
 use std::sync::{Arc, Mutex};
 
-use gib_core::{BackupCancellation, BackupOutcome, BackupPhase, BackupProgress, SnapshotError};
+use gib_core::{
+    BackupCancellation, BackupOutcome, BackupPhase, BackupProgress, RepositoryAccess,
+    SnapshotError, Storage,
+};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Paragraph, Wrap};
+use tokio::runtime::Runtime;
 
 use super::super::worker::Worker;
+use super::recovery::Outcome;
+use crate::snapshot_command::runtime;
 use crate::terminal::size;
 
 pub(super) struct Running {
-    worker: Worker<Result<BackupOutcome, Failure>>,
+    worker: Worker<Result<BackupOutcome, Outcome>>,
     updates: Arc<Mutex<Option<BackupProgress>>>,
     progress: Option<BackupProgress>,
     cancel_requested: bool,
@@ -17,7 +23,12 @@ pub(super) struct Running {
 
 impl Running {
     pub(super) fn start(
+        storage: Storage,
+        access: RepositoryAccess,
         task: impl FnOnce(
+            &Runtime,
+            Storage,
+            RepositoryAccess,
             BackupCancellation,
             &mut dyn FnMut(BackupProgress),
         ) -> Result<BackupOutcome, Failure>
@@ -30,8 +41,18 @@ impl Running {
         let worker_token = cancellation.clone();
         let worker = Worker::spawn(
             move || {
-                task(worker_token, &mut |progress| {
-                    *writer.lock().expect("backup progress lock") = Some(progress);
+                let runtime = runtime().map_err(Outcome::failed)?;
+                let result = task(
+                    &runtime,
+                    storage.clone(),
+                    access.clone(),
+                    worker_token,
+                    &mut |progress| {
+                        *writer.lock().expect("backup progress lock") = Some(progress);
+                    },
+                );
+                result.map_err(|failure| {
+                    runtime.block_on(Outcome::resolve(failure, storage, &access))
                 })
             },
             move || cancellation.cancel(),
@@ -44,9 +65,9 @@ impl Running {
         })
     }
 
-    pub(super) fn poll(&mut self) -> Option<Result<BackupOutcome, Failure>> {
+    pub(super) fn poll(&mut self) -> Option<Result<BackupOutcome, Outcome>> {
         self.worker.poll().map(|result| {
-            result.unwrap_or_else(|_| Err(Failure::Other("The background worker failed.".into())))
+            result.unwrap_or_else(|_| Err(Outcome::failed("The background worker failed.")))
         })
     }
 
@@ -106,25 +127,5 @@ impl From<SnapshotError> for Failure {
 impl Failure {
     pub(super) fn setup(error: impl std::fmt::Display) -> Self {
         Self::Other(error.to_string())
-    }
-
-    pub(super) fn title(&self) -> &'static str {
-        match self {
-            Self::Snapshot(SnapshotError::BackupCanceled { .. }) => "Backup canceled",
-            Self::Snapshot(SnapshotError::PublicationUncertain { .. }) => {
-                "Backup publication unconfirmed"
-            }
-            _ => "Backup failed",
-        }
-    }
-
-    pub(super) fn detail(&self) -> String {
-        match self {
-            Self::Snapshot(SnapshotError::BackupCanceled { .. }) => {
-                "Canceled before publication.".into()
-            }
-            Self::Snapshot(error) => error.to_string(),
-            Self::Other(message) => message.clone(),
-        }
     }
 }

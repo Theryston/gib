@@ -138,7 +138,7 @@ fn command(root: &Path, args: &[&str]) -> std::process::Output {
     output
 }
 
-fn json_output(root: &Path, args: &[&str]) -> Value {
+pub(super) fn json_output(root: &Path, args: &[&str]) -> Value {
     String::from_utf8(command(root, args).stdout)
         .unwrap()
         .lines()
@@ -221,7 +221,7 @@ fn log_backup_waits_for_cooperative_cancellation_and_returns_to_history() {
     terminal.wait_for_screen("Backup canceled");
     terminal.wait_for_screen("Canceled before publication.");
     assert_eq!(json_output(root, &args), before);
-    terminal.send("\r");
+    terminal.send("\x1b");
     terminal.wait_for_screen("Previous backup");
     terminal.click_text("N New backup");
     terminal.wait_for_screen("Source root");

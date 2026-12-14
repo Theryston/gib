@@ -1,10 +1,14 @@
+mod recovery;
 mod running;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-use gib_core::{BackupSelection, RepositoryAccess, SnapshotId, Storage, backup_with_progress};
+use gib_core::{
+    BackupOperationId, BackupSelection, ContinueBackupRequest, RepositoryAccess, SnapshotId,
+    Storage, backup_with_progress, continue_backup_with_progress,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -16,9 +20,10 @@ use super::super::components::{
 use super::super::pointer::{Gesture, Pointer};
 use super::super::theme::Theme;
 use crate::preferences::Preferences;
-use crate::snapshot_command::{backup_request, runtime};
+use crate::snapshot_command::backup_request;
 use crate::storage_command;
 use crate::terminal::{display_path, visible_text};
+use recovery::{Action, Outcome};
 use running::{Failure, Running};
 
 pub(crate) struct Defaults {
@@ -45,7 +50,7 @@ enum Step {
     Edit(Form),
     Review(Review),
     Running(Running),
-    Outcome(Failure),
+    Outcome(Outcome),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -56,6 +61,7 @@ enum Target {
     Edit,
     Run,
     Cancel,
+    Continue,
     Back,
 }
 
@@ -151,45 +157,68 @@ impl DashboardBackup {
                 }
                 Some(Step::Running(running))
             }
-            Some(Step::Outcome(failure)) => {
-                if target == Some(Target::Back)
-                    || matches!(code, Some(KeyCode::Esc | KeyCode::Enter))
-                {
-                    None
-                } else {
-                    Some(Step::Outcome(failure))
-                }
-            }
+            Some(Step::Outcome(outcome)) => match (outcome.action, target, code) {
+                (Some(action), Some(Target::Continue), _)
+                | (Some(action), _, Some(KeyCode::Enter)) => Some(Self::continue_backup(
+                    action.operation(),
+                    storage.clone(),
+                    access.clone(),
+                )),
+                (_, Some(Target::Back), _) | (_, _, Some(KeyCode::Esc | KeyCode::Enter)) => None,
+                _ => Some(Step::Outcome(outcome)),
+            },
             None => None,
         };
     }
 
     fn start(&self, input: Input, storage: Storage, access: RepositoryAccess) -> Step {
         let selection = Arc::clone(&self.defaults.selection);
-        match Running::start(move |cancellation, report| {
-            let preferences = Preferences::discover().map_err(Failure::setup)?;
-            let registrations =
-                storage_command::registrations(&preferences).map_err(Failure::setup)?;
-            let mut request = backup_request(
-                storage,
-                input.source,
-                &selection,
-                &preferences,
-                &registrations,
-            )
-            .map_err(Failure::setup)?
-            .with_access(access)
-            .with_cancellation(cancellation);
-            if let Some(comment) = input.comment {
-                request = request.with_message(comment);
-            }
-            runtime()?
-                .block_on(backup_with_progress(request, report))
-                .map_err(Failure::from)
-        }) {
-            Ok(running) => Step::Running(running),
-            Err(error) => Step::Outcome(Failure::setup(error)),
-        }
+        Running::start(
+            storage,
+            access,
+            move |runtime, storage, access, cancellation, report| {
+                let preferences = Preferences::discover().map_err(Failure::setup)?;
+                let registrations =
+                    storage_command::registrations(&preferences).map_err(Failure::setup)?;
+                let mut request = backup_request(
+                    storage,
+                    input.source,
+                    &selection,
+                    &preferences,
+                    &registrations,
+                )
+                .map_err(Failure::setup)?
+                .with_access(access)
+                .with_cancellation(cancellation);
+                if let Some(comment) = input.comment {
+                    request = request.with_message(comment);
+                }
+                runtime
+                    .block_on(backup_with_progress(request, report))
+                    .map_err(Failure::from)
+            },
+        )
+        .into()
+    }
+
+    fn continue_backup(
+        operation: BackupOperationId,
+        storage: Storage,
+        access: RepositoryAccess,
+    ) -> Step {
+        Running::start(
+            storage,
+            access,
+            move |runtime, storage, access, cancellation, report| {
+                let request = ContinueBackupRequest::new(storage, operation.to_string())
+                    .with_access(access)
+                    .with_cancellation(cancellation);
+                runtime
+                    .block_on(continue_backup_with_progress(request, report))
+                    .map_err(Failure::from)
+            },
+        )
+        .into()
     }
 
     pub(super) fn tick(&mut self) -> Update {
@@ -253,7 +282,20 @@ impl DashboardBackup {
                 "Backup in progress",
                 &[("C / Ctrl+C", "Cancel backup", Target::Cancel)],
             ),
-            Step::Outcome(failure) => (failure.title(), &[("Enter / Esc", "Back", Target::Back)]),
+            Step::Outcome(outcome) => (
+                outcome.title,
+                match outcome.action {
+                    Some(Action::Continue(_)) => &[
+                        ("Enter", "Continue backup", Target::Continue),
+                        ("Esc", "Back", Target::Back),
+                    ],
+                    Some(Action::Check(_)) => &[
+                        ("Enter", "Check and continue", Target::Continue),
+                        ("Esc", "Back", Target::Back),
+                    ],
+                    None => &[("Enter / Esc", "Back", Target::Back)],
+                },
+            ),
         };
         let area = frame.area();
         let [panel_area, controls] = Layout::vertical([
@@ -278,13 +320,26 @@ impl DashboardBackup {
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
             }
             Step::Running(running) => running.draw(frame, body),
-            Step::Outcome(failure) => frame.render_widget(
-                Paragraph::new(visible_text(&failure.detail())).wrap(Wrap { trim: false }),
-                body,
-            ),
+            Step::Outcome(outcome) => {
+                let lines = outcome
+                    .lines
+                    .iter()
+                    .map(|line| visible_text(line).into())
+                    .collect::<Vec<_>>();
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+            }
         }
         toolbar(frame, controls, theme, actions, &mut self.pointer);
         true
+    }
+}
+
+impl From<std::io::Result<Running>> for Step {
+    fn from(result: std::io::Result<Running>) -> Self {
+        match result {
+            Ok(running) => Self::Running(running),
+            Err(error) => Self::Outcome(Outcome::failed(error)),
+        }
     }
 }
 
