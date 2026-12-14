@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,16 +13,15 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use tokio::runtime::Runtime;
 
+use super::snapshot_directory::{DirectoryPageRequest, PAGE_SIZE};
 use super::{Screen, theme::Theme};
 use crate::command::CommandError;
 use crate::snapshot_command::runtime;
 use crate::terminal::{display_path, visible_text};
 
-const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).expect("a nonempty page");
-
 pub(crate) fn select(snapshot: &RestoreSnapshot) -> Result<Vec<PathBuf>, CommandError> {
     let runtime = runtime()?;
-    let root = runtime.block_on(PageRequest::root().fetch(snapshot))?;
+    let root = runtime.block_on(DirectoryPageRequest::default().fetch(snapshot))?;
     let mut screen = StandaloneSelector {
         selector: Selector::new(root, Vec::new()),
         snapshot,
@@ -56,8 +54,7 @@ impl Folder {
 
 #[derive(Clone)]
 pub(super) struct PageRequest {
-    path: PathBuf,
-    after: Option<PathBuf>,
+    pub(super) page: DirectoryPageRequest,
     purpose: PagePurpose,
 }
 
@@ -66,25 +63,6 @@ enum PagePurpose {
     Folder,
     More,
     Search,
-}
-
-impl PageRequest {
-    pub(super) fn root() -> Self {
-        Self {
-            path: PathBuf::new(),
-            after: None,
-            purpose: PagePurpose::Folder,
-        }
-    }
-
-    pub(super) async fn fetch(
-        &self,
-        snapshot: &RestoreSnapshot,
-    ) -> Result<SnapshotDirectoryPage, SnapshotError> {
-        snapshot
-            .directory_page(&self.path, self.after.as_deref(), PAGE_SIZE)
-            .await
-    }
 }
 
 pub(super) enum SelectorAction {
@@ -164,8 +142,7 @@ impl Selector {
         let search = self.search.as_mut().filter(|search| search.working())?;
         let (path, after) = search.pending.pop().expect("a pending search page");
         Some(PageRequest {
-            path,
-            after,
+            page: DirectoryPageRequest { path, after },
             purpose: PagePurpose::Search,
         })
     }
@@ -173,7 +150,7 @@ impl Selector {
     pub(super) fn apply_page(&mut self, request: PageRequest, page: SnapshotDirectoryPage) {
         match request.purpose {
             PagePurpose::Folder => {
-                self.folders.push(Folder::new(request.path, page));
+                self.folders.push(Folder::new(request.page.path, page));
                 self.search = None;
                 self.reset_cursor();
             }
@@ -186,7 +163,7 @@ impl Selector {
                 self.search
                     .as_mut()
                     .expect("active search")
-                    .apply(request.path, page);
+                    .apply(request.page.path, page);
             }
         }
     }
@@ -257,8 +234,10 @@ impl Selector {
                 } else {
                     let folder = self.folder();
                     return SelectorAction::Read(PageRequest {
-                        path: folder.path.clone(),
-                        after: folder.next.clone(),
+                        page: DirectoryPageRequest {
+                            path: folder.path.clone(),
+                            after: folder.next.clone(),
+                        },
                         purpose: PagePurpose::More,
                     });
                 }
@@ -268,8 +247,10 @@ impl Selector {
                     && entry.entry_type == PathEntryType::Directory
                 {
                     return SelectorAction::Read(PageRequest {
-                        path: entry.path.clone(),
-                        after: None,
+                        page: DirectoryPageRequest {
+                            path: entry.path.clone(),
+                            after: None,
+                        },
                         purpose: PagePurpose::Folder,
                     });
                 }
@@ -416,16 +397,30 @@ impl Selector {
             count
         };
         frame.render_widget(Paragraph::new(status_text).style(title), status);
-        frame.render_widget(
-            Paragraph::new("↑↓ Move · → Open · ← Back · Space Select").style(muted),
-            help,
-        );
-        let keys = if self.editing.is_some() {
-            "Enter Search  ·  Esc Cancel search"
-        } else if self.search.is_some() {
-            "/ Search  ·  Enter Review  ·  Esc Clear search"
+        let navigation = if loading {
+            "↑↓ Move · Space Select"
         } else {
-            "/ Search  ·  Enter Review  ·  Esc Cancel"
+            "↑↓ Move · → Open · ← Back · Space Select"
+        };
+        frame.render_widget(Paragraph::new(navigation).style(muted), help);
+        let keys = if loading {
+            let back = if self.search.is_some() {
+                "Esc Clear search"
+            } else {
+                "Esc Cancel"
+            };
+            let on_more = self.has_more() && self.list.selected() == Some(self.entries().len());
+            if !self.selected.is_empty() && !on_more {
+                format!("Enter Review  ·  {back}")
+            } else {
+                back.into()
+            }
+        } else if self.editing.is_some() {
+            "Enter Search  ·  Esc Cancel search".into()
+        } else if self.search.is_some() {
+            "/ Search  ·  Enter Review  ·  Esc Clear search".into()
+        } else {
+            "/ Search  ·  Enter Review  ·  Esc Cancel".into()
         };
         frame.render_widget(Paragraph::new(keys).style(muted), secondary);
     }
@@ -474,7 +469,7 @@ impl Screen for StandaloneSelector<'_> {
                 return false;
             }
             SelectorAction::Read(request) => {
-                match self.runtime.block_on(request.fetch(self.snapshot)) {
+                match self.runtime.block_on(request.page.fetch(self.snapshot)) {
                     Ok(page) => self.selector.apply_page(request, page),
                     Err(error) => {
                         self.result = Some(Err(error));
@@ -498,7 +493,7 @@ impl Screen for StandaloneSelector<'_> {
         let Some(request) = self.selector.next_search_page() else {
             return false;
         };
-        match self.runtime.block_on(request.fetch(self.snapshot)) {
+        match self.runtime.block_on(request.page.fetch(self.snapshot)) {
             Ok(page) => self.selector.apply_page(request, page),
             Err(error) => {
                 self.selector.read_failed(

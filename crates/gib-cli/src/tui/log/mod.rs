@@ -1,6 +1,7 @@
 pub(crate) mod backup;
 mod browse;
 mod details;
+mod password;
 mod restore;
 mod view;
 mod worker;
@@ -9,8 +10,8 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, MouseEvent};
 use gib_core::{
-    Repository, RepositoryAccess, RepositoryKey, RepositoryProtection, SnapshotError, SnapshotId,
-    SnapshotSummary, Storage,
+    BackupOutcome, Repository, RepositoryAccess, RepositoryError, RepositoryKey,
+    RepositoryProtection, SnapshotError, SnapshotId, SnapshotSummary, Storage,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -22,6 +23,7 @@ use super::{Screen, run};
 use crate::command::{CommandError, CommandOutput};
 use crate::log_command::read_inventory;
 use browse::Browser;
+use password::PasswordPrompt;
 pub(crate) use restore::Defaults as RestoreDefaults;
 use worker::Worker;
 
@@ -40,6 +42,7 @@ pub(crate) fn open(
         initial_access: access.clone(),
         access,
         repository: None,
+        unlock: None,
         can_initialize: false,
         first_backup_started: false,
         snapshots: Vec::new(),
@@ -59,7 +62,7 @@ pub(crate) fn open(
         job: None,
         error: None,
         backup: backup::DashboardBackup::new(backup_defaults),
-        backup_committed: false,
+        backup_outcome: None,
     };
     app.start_refresh(None);
     run(&mut app).map_err(CommandError::Terminal)?;
@@ -72,6 +75,11 @@ enum Inventory {
     Uninitialized,
 }
 
+struct Unlock {
+    prompt: PasswordPrompt,
+    preferred: Option<SnapshotId>,
+}
+
 struct InventoryRead {
     worker: Read<Inventory>,
     preferred: Option<SnapshotId>,
@@ -82,6 +90,7 @@ enum View {
     Inventory,
     Details,
     Browse,
+    BackupResult,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -94,6 +103,7 @@ enum Target {
     Details,
     DetailsBody,
     Browse,
+    BackupResult,
     FolderList,
     Entry(usize),
     OpenEntry,
@@ -104,6 +114,7 @@ enum Target {
     NewBackup,
     Back,
     Quit,
+    Unlock,
 }
 
 struct App {
@@ -113,6 +124,7 @@ struct App {
     initial_access: RepositoryAccess,
     access: RepositoryAccess,
     repository: Option<Repository>,
+    unlock: Option<Unlock>,
     can_initialize: bool,
     first_backup_started: bool,
     snapshots: Vec<SnapshotSummary>,
@@ -132,7 +144,7 @@ struct App {
     job: Option<InventoryRead>,
     error: Option<String>,
     backup: backup::DashboardBackup,
-    backup_committed: bool,
+    backup_outcome: Option<BackupOutcome>,
 }
 
 impl App {
@@ -178,14 +190,22 @@ impl App {
             return;
         }
         self.error = None;
-        self.backup_committed = preferred.is_some();
+        let repository = self.repository.clone();
         let storage = self.storage.clone();
         let access = self.access.clone();
-        let initial_access = self.initial_access.clone();
+        let clear_access = if self.can_initialize {
+            RepositoryAccess::default()
+        } else {
+            self.initial_access.clone()
+        };
         match Worker::read(move || async move {
+            if let Some(repository) = repository {
+                let snapshots = repository.snapshot_summaries().await?;
+                return Ok(Inventory::Initialized(repository, snapshots));
+            }
             let access = match Repository::protection(&storage).await? {
                 RepositoryProtection::Uninitialized => return Ok(Inventory::Uninitialized),
-                RepositoryProtection::Clear => &initial_access,
+                RepositoryProtection::Clear => &clear_access,
                 RepositoryProtection::Encrypted => &access,
             };
             let (repository, snapshots) = read_inventory(storage, access).await?;
@@ -203,8 +223,12 @@ impl App {
             Inventory::Uninitialized => (None, Vec::new()),
         };
         self.can_initialize = repository.is_none();
-        if !repository.as_ref().is_some_and(Repository::is_encrypted) {
-            self.access = self.initial_access.clone();
+        match &repository {
+            None => self.access = self.initial_access.clone(),
+            Some(repository) if !repository.is_encrypted() => {
+                self.access = RepositoryAccess::default()
+            }
+            _ => {}
         }
         self.repository = repository;
         self.snapshots = snapshots;
@@ -230,6 +254,33 @@ impl App {
             Some(id) => format!("Committed snapshot {id}. Could not refresh snapshots. {error}"),
             None => format!("Could not load snapshots. {error}"),
         });
+    }
+
+    fn handle_unlock(&mut self, event: Event) {
+        let target = match &event {
+            Event::Key(key) if key.code == KeyCode::Enter => Some(Target::Unlock),
+            Event::Key(key) if key.code == KeyCode::Esc => Some(Target::Back),
+            Event::Mouse(mouse) => match self.pointer.handle(*mouse) {
+                Some(Gesture::Click { target, .. }) => target,
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(unlock) = &mut self.unlock else {
+            return;
+        };
+        match target {
+            Some(Target::Back) => self.unlock = None,
+            Some(Target::Unlock) => {
+                if let Some(access) = unlock.prompt.submit() {
+                    self.access = access;
+                    let preferred = unlock.preferred;
+                    self.unlock = None;
+                    self.start_refresh(preferred);
+                }
+            }
+            _ => unlock.prompt.edit(event),
+        }
     }
 
     fn clear_filter(&mut self) {
@@ -288,6 +339,10 @@ impl App {
             Target::Details => self.show_details(),
             Target::Browse => self.show_browser(),
             Target::Restore => self.show_restore(),
+            Target::BackupResult if self.backup_outcome.is_some() => {
+                self.screen = View::BackupResult;
+                self.details_scroll = 0;
+            }
             Target::OpenEntry | Target::MoreEntries | Target::RetryDirectory => {
                 if let Some(browser) = self.browser.as_mut() {
                     match target {
@@ -298,7 +353,7 @@ impl App {
                 }
             }
             Target::NewBackup if self.can_start_backup() => {
-                self.backup_committed = false;
+                self.backup_outcome = None;
                 let protection = match &self.repository {
                     Some(repository) if repository.is_encrypted() => backup::Protection::Encrypted,
                     Some(_) => backup::Protection::Clear,
@@ -397,6 +452,10 @@ impl Screen for App {
     }
 
     fn handle(&mut self, event: Event) -> bool {
+        if self.unlock.is_some() {
+            self.handle_unlock(event);
+            return true;
+        }
         if let Some(restore) = self.restore.as_mut() {
             if !restore.handle(event) {
                 self.restore = None;
@@ -432,7 +491,9 @@ impl Screen for App {
         };
         match (self.screen, key.code) {
             (_, KeyCode::Char('q' | 'Q')) => self.act(Target::Quit),
-            (View::Details | View::Browse, KeyCode::Esc | KeyCode::Left) => self.act(Target::Back),
+            (View::Details | View::Browse | View::BackupResult, KeyCode::Esc | KeyCode::Left) => {
+                self.act(Target::Back)
+            }
             (View::Inventory | View::Details, KeyCode::Char('b' | 'B')) => self.act(Target::Browse),
             (View::Inventory | View::Details, KeyCode::Char('s' | 'S')) => {
                 self.act(Target::Restore)
@@ -446,7 +507,7 @@ impl Screen for App {
                 }
                 true
             }
-            (View::Details, code) => {
+            (View::Details | View::BackupResult, code) => {
                 self.scroll_details(code);
                 true
             }
@@ -461,6 +522,7 @@ impl Screen for App {
             (View::Inventory, KeyCode::Char('r' | 'R')) => self.act(Target::Refresh),
             (View::Inventory, KeyCode::Char('n' | 'N')) => self.act(Target::NewBackup),
             (View::Inventory, KeyCode::Enter) => self.act(Target::Details),
+            (View::Inventory, KeyCode::Char('o' | 'O')) => self.act(Target::BackupResult),
             (View::Inventory, code) => {
                 self.selection
                     .move_with(code, self.visible.len(), self.page_size);
@@ -471,6 +533,9 @@ impl Screen for App {
     }
 
     fn interrupt(&mut self) -> bool {
+        if self.unlock.take().is_some() {
+            return true;
+        }
         let Some(restore) = self.restore.as_mut() else {
             return self.backup.interrupt();
         };
@@ -499,8 +564,10 @@ impl Screen for App {
             return match self.backup.tick() {
                 backup::Update::Unchanged => false,
                 backup::Update::Redraw => true,
-                backup::Update::Committed(id) => {
+                backup::Update::Committed(outcome) => {
                     self.first_backup_started = false;
+                    let id = outcome.snapshot_id;
+                    self.backup_outcome = Some(outcome);
                     self.start_refresh(Some(id));
                     true
                 }
@@ -520,7 +587,24 @@ impl Screen for App {
         match result {
             Ok(Ok(Some(inventory))) => self.show_inventory(inventory, preferred),
             Ok(Ok(None)) => {}
-            Ok(Err(error)) => self.inventory_error(preferred, error),
+            Ok(Err(error)) => {
+                if let SnapshotError::Repository(
+                    RepositoryError::PasswordRequired { .. }
+                    | RepositoryError::AuthenticationFailed { .. },
+                ) = &error
+                {
+                    let message = matches!(
+                        error,
+                        SnapshotError::Repository(RepositoryError::AuthenticationFailed { .. })
+                    )
+                    .then(|| error.to_string());
+                    self.unlock = Some(Unlock {
+                        prompt: PasswordPrompt::unlock(message),
+                        preferred,
+                    });
+                }
+                self.inventory_error(preferred, error);
+            }
             Err(_) => self.inventory_error(preferred, "The background worker failed."),
         }
         true

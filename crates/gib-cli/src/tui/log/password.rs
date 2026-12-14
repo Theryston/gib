@@ -10,20 +10,16 @@ use crate::credentials::{password_length_error, valid_password_length};
 
 use super::Theme;
 
-pub(super) struct NewPassword {
+pub(super) struct PasswordPrompt {
     entered: Zeroizing<String>,
-    first: Option<Zeroizing<String>>,
+    confirmation: Confirmation,
     error: Option<String>,
 }
 
-impl Default for NewPassword {
-    fn default() -> Self {
-        Self {
-            entered: empty_password(),
-            first: None,
-            error: None,
-        }
-    }
+enum Confirmation {
+    None,
+    Required,
+    First(Zeroizing<String>),
 }
 
 fn empty_password() -> Zeroizing<String> {
@@ -33,12 +29,28 @@ fn empty_password() -> Zeroizing<String> {
     ))
 }
 
-impl NewPassword {
+impl PasswordPrompt {
+    pub(super) fn new_password() -> Self {
+        Self {
+            entered: empty_password(),
+            confirmation: Confirmation::Required,
+            error: None,
+        }
+    }
+
+    pub(super) fn unlock(error: Option<String>) -> Self {
+        Self {
+            entered: empty_password(),
+            confirmation: Confirmation::None,
+            error,
+        }
+    }
+
     pub(super) fn label(&self) -> &'static str {
-        if self.first.is_some() {
-            "Confirm repository password"
-        } else {
-            "New repository password"
+        match self.confirmation {
+            Confirmation::None => "Unlock repository",
+            Confirmation::Required => "New repository password",
+            Confirmation::First(_) => "Confirm repository password",
         }
     }
 
@@ -84,19 +96,17 @@ impl NewPassword {
             return None;
         }
         let entered = std::mem::replace(&mut self.entered, empty_password());
-        match &self.first {
-            None => {
-                self.first = Some(entered);
+        match &self.confirmation {
+            Confirmation::Required => {
+                self.confirmation = Confirmation::First(entered);
                 self.error = None;
                 None
             }
-            Some(first) if **first == *entered => {
-                Some(RepositoryAccess::default().with_password(entered.as_bytes()))
-            }
-            Some(_) => {
+            Confirmation::First(first) if **first != *entered => {
                 self.error = Some("Passwords do not match.".into());
                 None
             }
+            _ => Some(RepositoryAccess::default().with_password(entered.as_bytes())),
         }
     }
 

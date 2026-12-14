@@ -1,4 +1,3 @@
-mod password;
 mod recovery;
 mod running;
 
@@ -7,8 +6,9 @@ use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use gib_core::{
-    BackupOperationId, BackupSelection, ContinueBackupRequest, RepositoryAccess, SnapshotId,
-    Storage, backup_with_progress, continue_backup_with_progress,
+    BackupOperationId, BackupOutcome, BackupSelection, BackupTuningOverrides,
+    ContinueBackupRequest, RepositoryAccess, Storage, backup_with_progress,
+    continue_backup_with_progress,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -20,11 +20,11 @@ use super::super::components::{
 };
 use super::super::pointer::{Gesture, Pointer};
 use super::super::theme::Theme;
+use super::password::PasswordPrompt;
 use crate::preferences::Preferences;
 use crate::snapshot_command::backup_request;
 use crate::storage_command;
 use crate::terminal::{display_path, visible_text};
-use password::NewPassword;
 use recovery::{Action, Outcome};
 use running::{Failure, Running};
 
@@ -47,12 +47,12 @@ impl Defaults {
 pub(super) enum Update {
     Unchanged,
     Redraw,
-    Committed(SnapshotId),
+    Committed(BackupOutcome),
 }
 
 enum Step {
     Edit(Form),
-    Password(Form, Input, NewPassword),
+    Password(Form, Input, PasswordPrompt),
     Review(Review),
     Running(Running),
     Outcome(Outcome),
@@ -140,7 +140,7 @@ impl DashboardBackup {
                                 && form.password.is_none()
                                 && !self.defaults.password_file =>
                         {
-                            Some(Step::Password(form, input, NewPassword::default()))
+                            Some(Step::Password(form, input, PasswordPrompt::new_password()))
                         }
                         Some(input) => Some(Step::review(form, input)),
                         None => Some(Step::Edit(form)),
@@ -173,20 +173,24 @@ impl DashboardBackup {
                     _ => code.and_then(|key| review.confirm.handle(key)),
                 };
                 match decision {
-                    Some(true) => {
+                    Some(true) if review.reviewed => {
                         if let Some(password) = review.form.password {
                             *access = password;
                         }
-                        let access = access.clone();
-                        let access = if review.form.protection == Protection::CreateEncrypted {
-                            access.encrypt_on_creation()
-                        } else {
-                            access
+                        let access = match review.form.protection {
+                            Protection::CreateClear => RepositoryAccess::default(),
+                            Protection::CreateEncrypted => access.clone().encrypt_on_creation(),
+                            Protection::Clear | Protection::Encrypted => access.clone(),
                         };
                         Some(self.start(review.input, storage.clone(), access))
                     }
                     Some(false) => Some(Step::Edit(review.form)),
-                    None => Some(Step::Review(review)),
+                    _ => {
+                        if let Some(code) = code {
+                            review.scroll_with(code);
+                        }
+                        Some(Step::Review(review))
+                    }
                 }
             }
             Some(Step::Running(mut running)) => {
@@ -199,11 +203,9 @@ impl DashboardBackup {
             }
             Some(Step::Outcome(outcome)) => match (outcome.action, target, code) {
                 (Some(action), Some(Target::Continue), _)
-                | (Some(action), _, Some(KeyCode::Enter)) => Some(Self::continue_backup(
-                    action.operation(),
-                    storage.clone(),
-                    access.clone(),
-                )),
+                | (Some(action), _, Some(KeyCode::Enter)) => {
+                    Some(self.continue_backup(action.operation(), storage.clone(), access.clone()))
+                }
                 (_, Some(Target::Back), _) | (_, _, Some(KeyCode::Esc | KeyCode::Enter)) => None,
                 _ => Some(Step::Outcome(outcome)),
             },
@@ -216,6 +218,7 @@ impl DashboardBackup {
         Running::start(
             storage,
             access,
+            None,
             move |runtime, storage, access, cancellation, report| {
                 let preferences = Preferences::discover().map_err(Failure::setup)?;
                 let registrations =
@@ -242,16 +245,24 @@ impl DashboardBackup {
     }
 
     fn continue_backup(
+        &self,
         operation: BackupOperationId,
         storage: Storage,
         access: RepositoryAccess,
     ) -> Step {
+        let tuning = self.defaults.selection.tuning;
         Running::start(
             storage,
             access,
+            Some(operation),
             move |runtime, storage, access, cancellation, report| {
                 let request = ContinueBackupRequest::new(storage, operation.to_string())
                     .with_access(access)
+                    .with_tuning(BackupTuningOverrides {
+                        concurrency: Some(tuning.concurrency),
+                        memory_budget: Some(tuning.memory_budget),
+                        ..BackupTuningOverrides::default()
+                    })
                     .with_cancellation(cancellation);
                 runtime
                     .block_on(continue_backup_with_progress(request, report))
@@ -268,7 +279,7 @@ impl DashboardBackup {
         match running.poll() {
             Some(Ok(outcome)) => {
                 self.step = None;
-                Update::Committed(outcome.snapshot_id)
+                Update::Committed(outcome)
             }
             Some(Err(failure)) => {
                 self.step = Some(Step::Outcome(failure));
@@ -356,18 +367,7 @@ impl DashboardBackup {
         match step {
             Step::Edit(form) => form.draw(frame, body, theme, &mut self.pointer),
             Step::Password(_, _, prompt) => prompt.draw(frame, body, theme),
-            Step::Review(review) => {
-                let mut lines = vec![
-                    format!("Source root {}", display_path(&review.input.source)).into(),
-                    format!("Storage {}", visible_text(storage)).into(),
-                    format!("Repository key {key}").into(),
-                    format!("Protection {}", review.form.protection.label()).into(),
-                ];
-                if let Some(comment) = &review.input.comment {
-                    lines.push(format!("Comment {}", visible_text(comment)).into());
-                }
-                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
-            }
+            Step::Review(review) => review.draw(frame, body, theme, storage, key),
             Step::Running(running) => running.draw(frame, body),
             Step::Outcome(outcome) => {
                 let lines = outcome
@@ -378,6 +378,11 @@ impl DashboardBackup {
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
             }
         }
+        let actions = if matches!(step, Step::Review(review) if !review.reviewed) {
+            &[("Esc", "Edit", Target::Edit)]
+        } else {
+            actions
+        };
         toolbar(frame, controls, theme, actions, &mut self.pointer);
         true
     }
@@ -398,6 +403,9 @@ impl Step {
             form,
             input,
             confirm: Confirm::default(),
+            scroll: 0,
+            page_size: 1,
+            reviewed: false,
         })
     }
 }
@@ -432,6 +440,72 @@ struct Review {
     form: Form,
     input: Input,
     confirm: Confirm,
+    scroll: u16,
+    page_size: u16,
+    reviewed: bool,
+}
+
+impl Review {
+    fn scroll_with(&mut self, key: KeyCode) {
+        self.scroll = match key {
+            KeyCode::Up => self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll.saturating_add(1),
+            KeyCode::PageUp => self.scroll.saturating_sub(self.page_size),
+            KeyCode::PageDown => self.scroll.saturating_add(self.page_size),
+            KeyCode::Home => 0,
+            KeyCode::End => u16::MAX,
+            _ => self.scroll,
+        };
+    }
+
+    fn draw(&mut self, frame: &mut Frame<'_>, body: Rect, theme: Theme, storage: &str, key: &str) {
+        let wrap = Wrap { trim: false };
+        let mut destination = vec![
+            format!("Storage {}", visible_text(storage)).into(),
+            format!("Repository key {key}").into(),
+            format!("Protection {}", self.form.protection.label()).into(),
+        ];
+        let mut details = vec![format!("Source root {}", display_path(&self.input.source)).into()];
+        if let Some(comment) = &self.input.comment {
+            details.push(format!("Comment {}", visible_text(comment)).into());
+        }
+
+        let header = Paragraph::new(destination.clone()).wrap(wrap);
+        let header_rows = header.line_count(body.width);
+        let details_area = if header_rows < usize::from(body.height.saturating_sub(1)) {
+            let [header_area, details_area] =
+                Layout::vertical([Constraint::Length(header_rows as u16), Constraint::Min(0)])
+                    .areas(body);
+            frame.render_widget(header, header_area);
+            details_area
+        } else {
+            destination.append(&mut details);
+            details = destination;
+            body
+        };
+        let details = Paragraph::new(details).wrap(wrap);
+        let scrolling = details.line_count(body.width) > usize::from(details_area.height);
+        let [details_area, hint] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(u16::from(scrolling && details_area.height > 1)),
+        ])
+        .areas(details_area);
+        self.page_size = details_area.height.max(1);
+        let max_scroll = details
+            .line_count(body.width)
+            .saturating_sub(usize::from(details_area.height));
+        self.scroll = usize::from(self.scroll).min(max_scroll) as u16;
+        self.reviewed |= details_area.height > 0 && usize::from(self.scroll) == max_scroll;
+        frame.render_widget(details.scroll((self.scroll, 0)), details_area);
+        if scrolling {
+            let label = if self.reviewed {
+                "↑↓ Scroll review"
+            } else {
+                "↑↓ Scroll to review"
+            };
+            message(frame, hint, label, theme);
+        }
+    }
 }
 
 struct Form {

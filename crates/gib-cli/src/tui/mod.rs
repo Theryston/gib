@@ -2,6 +2,7 @@ mod components;
 pub(crate) mod log;
 mod pointer;
 pub(crate) mod restore;
+mod snapshot_directory;
 pub(crate) mod storage;
 mod theme;
 

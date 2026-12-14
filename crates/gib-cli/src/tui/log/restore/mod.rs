@@ -11,6 +11,7 @@ use ratatui::layout::Rect;
 use super::super::components::{Confirm, TextField};
 use super::super::pointer::{Gesture, Pointer};
 use super::super::restore::{PageRequest, Selector, SelectorAction};
+use super::super::snapshot_directory::DirectoryPageRequest;
 use super::{Read, Worker};
 use job::RunningRestore;
 
@@ -93,10 +94,9 @@ impl DashboardRestore {
         let id = self.snapshot;
         self.error = None;
         match Worker::read(move || async move {
-            let snapshot =
-                Arc::new(RestoreSnapshot::open_with_repository(repository, &id.to_string()).await?);
-            let root = PageRequest::root().fetch(&snapshot).await?;
-            Ok((snapshot, root))
+            DirectoryPageRequest::default()
+                .open_and_fetch(repository, id, None)
+                .await
         }) {
             Ok(worker) => self.phase = Phase::OpeningPaths(worker),
             Err(error) => self.error = Some(format!("Could not open snapshot paths. {error}")),
@@ -370,7 +370,7 @@ impl Selection {
         }
         let snapshot = Arc::clone(&self.snapshot);
         let fetch = request.clone();
-        match Worker::read(move || async move { fetch.fetch(&snapshot).await }) {
+        match Worker::read(move || async move { fetch.page.fetch(&snapshot).await }) {
             Ok(worker) => self.read = Some((request, worker)),
             Err(error) => self
                 .selector

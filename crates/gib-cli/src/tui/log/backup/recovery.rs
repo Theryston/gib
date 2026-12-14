@@ -40,13 +40,14 @@ impl Outcome {
 
     pub(super) async fn resolve(
         failure: Failure,
+        observed_operation: Option<BackupOperationId>,
         storage: Storage,
         access: &RepositoryAccess,
     ) -> Self {
         match failure {
             Failure::Snapshot(SnapshotError::BackupCanceled { operation_id }) => {
                 let outcome = Self::new("Backup canceled", "Canceled before publication.");
-                match operation_id {
+                match operation_id.or(observed_operation) {
                     Some(id) => outcome.check_checkpoint(storage, access, id).await,
                     None => outcome,
                 }
@@ -67,7 +68,13 @@ impl Outcome {
                 lines: vec![format!("Operation {operation_id}"), source.to_string()],
                 action: Some(Action::Check(operation_id)),
             },
-            Failure::Snapshot(error) => Self::failed(error),
+            Failure::Snapshot(error) => {
+                let outcome = Self::failed(error);
+                match observed_operation {
+                    Some(id) => outcome.check_checkpoint(storage, access, id).await,
+                    None => outcome,
+                }
+            }
             Failure::Other(message) => Self::failed(message),
         }
     }

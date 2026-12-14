@@ -1,3 +1,4 @@
+use gib_core::BackupWarning;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -5,13 +6,30 @@ use ratatui::widgets::{Block, ListItem, Paragraph, Wrap};
 
 use super::super::components::{Shortcut, message, panel, shortcut_rows, toolbar};
 use super::{App, Target, View, details};
-use crate::terminal::visible_text;
+use crate::terminal::{backup::Summary, display_path, visible_text};
 
 pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     app.pointer.clear_targets();
     let area = frame.area();
     let theme = app.theme;
     frame.render_widget(Block::default().style(Style::new().bg(theme.canvas)), area);
+    if let Some(unlock) = &app.unlock {
+        let actions = [
+            ("Enter", "Unlock", Target::Unlock),
+            ("Esc", "Back", Target::Back),
+        ];
+        let [content, controls] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(shortcut_rows(area.width, &actions)),
+        ])
+        .areas(area);
+        let border = panel(format!(" {} ", unlock.prompt.label()), theme, true);
+        let body = border.inner(content);
+        frame.render_widget(border, content);
+        unlock.prompt.draw(frame, body, theme);
+        toolbar(frame, controls, theme, &actions, &mut app.pointer);
+        return;
+    }
     if app.backup.draw(frame, theme, &app.name, app.key.as_str()) {
         return;
     }
@@ -69,6 +87,7 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         }
         View::Inventory => draw_list(app, frame, content),
         View::Details => draw_details(app, frame, content, true),
+        View::BackupResult => draw_backup_result(app, frame, content),
         View::Browse => {
             if let Some(browser) = app.browser.as_mut() {
                 browser.draw(frame, content, theme, &mut app.pointer);
@@ -105,8 +124,15 @@ fn status(app: &App) -> Option<(String, bool)> {
         };
         return Some((text.to_owned(), false));
     }
-    app.backup_committed
-        .then(|| ("Committed snapshot".into(), false))
+    app.backup_outcome.as_ref().map(|outcome| {
+        let warnings = outcome.warnings.len() + outcome.cleanup_warnings.len();
+        let status = match warnings {
+            0 => "Committed snapshot".into(),
+            1 => "Committed snapshot · 1 warning".into(),
+            _ => format!("Committed snapshot · {warnings} warnings"),
+        };
+        (status, false)
+    })
 }
 
 fn actions(app: &App) -> Vec<Shortcut<Target>> {
@@ -121,6 +147,9 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
         View::Inventory => {
             actions.push(("/", "Filter", Target::Filter));
             actions.push(("R", "Refresh", Target::Refresh));
+            if app.backup_outcome.is_some() {
+                actions.push(("O", "Backup result", Target::BackupResult));
+            }
             if app.can_start_backup() {
                 actions.push(("N", "New backup", Target::NewBackup));
             }
@@ -139,6 +168,7 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
                 actions.push(("S", "Restore", Target::Restore));
             }
         }
+        View::BackupResult => actions.push(("Esc", "Back", Target::Back)),
         View::Browse => {
             actions.push(("Esc", "Back", Target::Back));
             if let Some(browser) = &app.browser
@@ -158,6 +188,48 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
     }
     actions.push(("Q", "Quit", Target::Quit));
     actions
+}
+
+fn draw_backup_result(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
+    let Some(outcome) = &app.backup_outcome else {
+        return;
+    };
+    let border = panel(" Backup result ", app.theme, true);
+    let body = border.inner(area);
+    frame.render_widget(border, area);
+    let summary = Summary::from(outcome);
+    let mut lines = vec![
+        format!("Committed snapshot · {}", summary.elapsed).into(),
+        summary.snapshot.join(" · ").into(),
+        summary.transfer.join(" · ").into(),
+        "".into(),
+    ];
+    lines.extend(
+        summary
+            .ids
+            .into_iter()
+            .map(|(label, id)| format!("{label} {id}").into()),
+    );
+    for warning in &outcome.warnings {
+        if let BackupWarning::UnsupportedEntry { path, entry_type } = warning {
+            lines.push(format!("Skipped unsupported {entry_type} {}", display_path(path)).into());
+        }
+    }
+    lines.extend(
+        outcome
+            .cleanup_warnings
+            .iter()
+            .map(|warning| format!("Cleanup warning: {}", visible_text(warning)).into()),
+    );
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(body.width)
+        .saturating_sub(usize::from(body.height));
+    app.page_size = usize::from(body.height).max(1);
+    app.details_scroll = usize::from(app.details_scroll).min(max_scroll) as u16;
+    frame.render_widget(paragraph.scroll((app.details_scroll, 0)), body);
+    app.pointer.add(body, Target::DetailsBody);
 }
 
 fn draw_details(app: &mut App, frame: &mut Frame<'_>, area: Rect, focused: bool) {

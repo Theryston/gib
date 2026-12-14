@@ -8,7 +8,8 @@ fn log_dashboard_creates_its_first_clear_backup_only_after_confirmation() {
     let root = home.path();
     register(root);
     let repository = root.join("storage/work");
-    let mut terminal = open(root, LOG);
+    std::fs::write(root.join("password"), "unused-clear-creation-password").unwrap();
+    let mut terminal = open(root, &["log", "--password-file", "password"]);
 
     terminal.wait_for_screen("Repository is uninitialized");
     terminal.wait_for_screen("N New backup");
@@ -148,6 +149,7 @@ fn log_dashboard_shows_repository_errors_without_offering_initialization() {
     std::fs::remove_dir_all(&repository).unwrap();
     std::fs::write(&repository, "occupied path").unwrap();
     verify_unavailable(root, &args, "Not a directory");
+    verify_unavailable(root, LOG, "Not a directory");
     assert_eq!(
         std::fs::read_to_string(repository).unwrap(),
         "occupied path"
@@ -194,6 +196,92 @@ fn log_dashboard_reloads_the_winning_policy_after_concurrent_initialization() {
     terminal.send("q");
     assert!(terminal.finish().success(), "{}", terminal.output());
     assert!(!terminal.output().contains("competing-password"));
+}
+
+#[test]
+fn log_dashboard_unlocks_the_winning_concurrent_encrypted_repository() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    register(root);
+    let mut terminal = open(root, LOG);
+    terminal.wait_for_screen("N New backup");
+    terminal.send("n");
+    terminal.wait_for_screen("Protection Clear");
+    terminal.send("\t\t \r");
+    terminal.wait_for_screen("New repository password");
+    let attempted = "first-initializer-password";
+    terminal.send(&format!("{attempted}\r"));
+    terminal.wait_for_screen("Confirm repository password");
+    terminal.send(&format!("{attempted}\r"));
+    terminal.wait_for_screen("Review backup");
+
+    let password = "winning-repository-password";
+    let storage = gib_core::Storage::local(root.join("storage/work")).unwrap();
+    let access = gib_core::RepositoryAccess::default()
+        .encrypt_on_creation()
+        .with_password(password.as_bytes());
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(gib_core::Repository::init_with_access(storage, &access))
+        .unwrap();
+
+    terminal.send("y");
+    terminal.wait_for_screen("Backup failed");
+    terminal.send("\r");
+    terminal.wait_for_screen("Unlock repository");
+    terminal.wait_for_screen("Could not authenticate the repository key");
+    terminal.send(&format!("{password}\r"));
+    terminal.wait_for_screen("No snapshots yet");
+    terminal.send("n");
+    terminal.wait_for_screen("New backup");
+    terminal.send("\r");
+    terminal.wait_for_screen("Protection Encrypted");
+    terminal.send("y");
+    terminal.wait_for_screen("Committed snapshot");
+    terminal.send("q");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    for secret in [attempted, password] {
+        assert!(!terminal.output().contains(secret));
+    }
+
+    std::fs::write(root.join("password"), password).unwrap();
+    snapshot(root, &["log", "--password-file", "password"]);
+}
+
+#[test]
+fn log_backup_review_exposes_the_destination_and_a_long_source_in_a_short_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    register(root);
+    let source = format!("{}/review-source-end", "nested directory/".repeat(34));
+    std::fs::create_dir_all(root.join(&source)).unwrap();
+    std::fs::write(
+        root.join("gib.toml"),
+        format!("[repository]\nstorage='local'\nkey='work'\n[backup]\nroot_path='{source}'\n"),
+    )
+    .unwrap();
+    let mut terminal = Terminal::spawn_with_size(root, LOG, (46, 11), |command| {
+        command.current_dir(root);
+    });
+    terminal.wait_for_screen("N New backup");
+    terminal.send("n");
+    terminal.wait_for_screen("Source root");
+    terminal.send("\r");
+    terminal.wait_for_screen("Review backup");
+    terminal.wait_for_screen("Storage local");
+    terminal.wait_for_screen("Repository key work");
+    terminal.wait_for_screen("Protection Clear");
+
+    terminal.wait_for_screen("Scroll to review");
+    terminal.send("y\x1b[F");
+    terminal.wait_for_screen("review-source-end");
+    terminal.wait_for_screen("Repository key work");
+    assert!(!root.join("storage/work").exists());
+    terminal.send("y");
+    terminal.wait_for_screen("Committed snapshot");
+    terminal.send("q");
+    assert!(terminal.finish().success(), "{}", terminal.output());
 }
 
 fn verify_unavailable(root: &Path, args: &[&str], error: &str) {

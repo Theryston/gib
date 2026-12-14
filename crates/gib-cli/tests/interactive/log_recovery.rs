@@ -60,6 +60,74 @@ fn log_checks_an_uncertain_backup_that_has_already_committed() {
     assert_eq!(assert_committed(&mut terminal, root, operation), committed);
 }
 
+#[test]
+fn log_can_resume_after_a_storage_error_with_a_durable_checkpoint() {
+    let server = s3::S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let before = set_up_repository(root, &server);
+    let config = root.join("gib.toml");
+    let project = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{project}concurrency = 1\n")).unwrap();
+    for index in 0..8 {
+        std::fs::write(
+            root.join("source").join(format!("file-{index}")),
+            vec![index; 1024 * 1024],
+        )
+        .unwrap();
+    }
+    let mut terminal = spawn_dashboard(root);
+    terminal.deadline = Instant::now() + Duration::from_secs(10);
+    server.bucket.lock().unwrap().deny_pack_write = true;
+
+    start_backup(&mut terminal);
+    terminal.wait_for_screen("Backup failed");
+    terminal.wait_for_screen("HTTP 403");
+    terminal.wait_for_screen("Continue backup");
+    let pending = pending_backups(root);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["status"], "resumable");
+    let operation = pending[0]["operation_id"].as_str().unwrap();
+    terminal.wait_for_screen(operation);
+    assert_eq!(json_output(root, &["log"]), before);
+
+    server.bucket.lock().unwrap().deny_pack_write = false;
+    terminal.click_text("Enter Continue backup");
+    assert_committed(&mut terminal, root, operation);
+}
+
+#[test]
+fn log_reports_backup_metrics_and_warnings_after_publication() {
+    let server = s3::S3Fixture::start();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    set_up_repository(root, &server);
+    let _socket =
+        std::os::unix::net::UnixListener::bind(root.join("source/ignored\x1b[31m")).unwrap();
+    let mut terminal = spawn_dashboard(root);
+    terminal.deadline = Instant::now() + Duration::from_secs(10);
+    server.bucket.lock().unwrap().deny_pending_removal = true;
+
+    start_backup(&mut terminal);
+    terminal.wait_for_screen("Committed snapshot");
+    terminal.wait_for_screen("warnings");
+    terminal.click_text("O Backup result");
+    terminal.wait_for_screen("1 file");
+    terminal.wait_for_screen("in snapshot");
+    terminal.wait_for_screen("Operation ");
+    terminal.wait_for_screen("Skipped unsupported socket ignored");
+    terminal.wait_for_screen("Cleanup warning");
+    terminal.wait_for_screen("HTTP 403");
+
+    terminal.send("\x1b");
+    terminal.text_position_on_line("Dashboard backup", |line| line.contains('›'));
+    let inventory = json_output(root, &["log"]);
+    assert_eq!(inventory[0]["comment"], "Dashboard backup");
+    terminal.send("q");
+    assert!(terminal.finish().success(), "{}", terminal.output());
+    assert!(!terminal.output().contains("ignored\x1b[31m"));
+}
+
 fn set_up_repository(root: &Path, server: &s3::S3Fixture) -> Value {
     json_output(
         root,
@@ -148,6 +216,9 @@ fn assert_committed(terminal: &mut Terminal, root: &Path, operation: &str) -> Va
     assert_eq!(confirmation["operation_id"], operation);
     assert_eq!(confirmation["snapshot_id"], *published);
     assert_eq!(json_output(root, &["log"]), inventory);
+    terminal.send("o");
+    terminal.wait_for_screen(&format!("Operation {operation}"));
+    terminal.send("\x1b");
     terminal.send("q");
     assert!(terminal.finish().success(), "{}", terminal.output());
     inventory

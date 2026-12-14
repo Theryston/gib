@@ -152,7 +152,7 @@ fn log_dashboard_cancels_between_files_and_returns_to_the_selected_snapshot() {
             &server.endpoint,
         ],
     );
-    fs::create_dir(root.join("source")).unwrap();
+    fs::create_dir_all(root.join("source/0-folder")).unwrap();
     fs::create_dir(root.join("target")).unwrap();
     fs::write(
         root.join("gib.toml"),
@@ -169,7 +169,19 @@ fn log_dashboard_cancels_between_files_and_returns_to_the_selected_snapshot() {
         cli.current_dir(root);
     });
     terminal.wait_for_screen("snapshot for cancellation");
-    terminal.send("s\r");
+    terminal.send("s\t");
+    terminal.wait_for_screen("0-folder/");
+    let (entered, release) = server.hold_next_directory_read();
+    terminal.send("\x1b[C");
+    entered.recv_timeout(Duration::from_secs(4)).unwrap();
+    terminal.wait_for_screen("Reading snapshot paths");
+    terminal.text_position_on_line("Esc Cancel", |line| !line.contains("/ Search"));
+    terminal.text_position_on_line("Space Select", |line| !line.contains("Open"));
+    release.send(()).unwrap();
+    terminal.wait_for_screen("Empty directory");
+    terminal.send("\x1b");
+    terminal.wait_for_screen("Restore target");
+    terminal.send("\r");
     terminal.wait_for_screen("Approve overwrite");
     let (entered, release) = server.hold_next_pack_read();
     terminal.send("y");

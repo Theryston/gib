@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use time::{UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::command::{CommandError, CommandOutput};
-use crate::credentials::{PASSWORD_FILE, repository_access};
+use crate::credentials::{PASSWORD_FILE, read_password_file, repository_access};
 use crate::mode::Mode;
 use crate::project_config;
 use crate::snapshot_command::{
@@ -46,8 +46,12 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
     )
     .map_err(CommandError::ProjectConfig)?;
     let (name, key, storage) = resolve_query_repository(mode, "log", args, &project, &cwd)?;
-    let access = repository_access(mode, args, &storage, false)?;
     if mode == Mode::Interactive {
+        let password_file = args.get_one::<PathBuf>(PASSWORD_FILE);
+        let access = match password_file {
+            Some(path) => RepositoryAccess::default().with_password(read_password_file(path)?),
+            None => RepositoryAccess::default(),
+        };
         let target = project
             .restore_target(&project_directory)
             .unwrap_or_else(|| cwd.clone());
@@ -63,14 +67,11 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
             key,
             storage,
             access,
-            crate::tui::log::backup::Defaults::new(
-                cwd,
-                selection,
-                args.get_one::<PathBuf>(PASSWORD_FILE).is_some(),
-            ),
+            crate::tui::log::backup::Defaults::new(cwd, selection, password_file.is_some()),
             restore,
         );
     }
+    let access = repository_access(mode, args, &storage, false)?;
     let (_, snapshots) = run(read_inventory(storage, &access))?;
     let entries = snapshots
         .into_iter()

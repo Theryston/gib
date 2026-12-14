@@ -25,9 +25,11 @@ pub struct Bucket {
     pub ordinary_http: bool,
     pub write_conditions: WriteConditions,
     pub pack_fault: PackFault,
+    pub deny_pack_write: bool,
     pub ignore_probe_ranges: bool,
     pub pack_ranges: Vec<(usize, usize, usize)>,
     held_generation: Option<HeldRequest>,
+    held_directory: Option<HeldRequest>,
     held_pack_read: Option<HeldRequest>,
     held_pack_write: Option<HeldRequest>,
     held_pending_removal: Option<HeldRequest>,
@@ -126,6 +128,20 @@ impl S3Fixture {
         assert!(previous.is_none());
         (observed, resume)
     }
+    #[allow(dead_code)]
+    pub fn hold_next_directory_read(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let previous = self
+            .bucket
+            .lock()
+            .unwrap()
+            .held_directory
+            .replace(HeldRequest { entered, held });
+        assert!(previous.is_none());
+        (observed, resume)
+    }
+
     #[allow(dead_code)]
     pub fn hold_next_pack_read(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered, observed) = mpsc::channel();
@@ -431,11 +447,18 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                     PackFault::Missing => return self::reply("404 Not Found", Vec::new()),
                 }
                 bucket.pack_ranges.push((start, end, total));
-                if let Some(held) = bucket.held_pack_read.take() {
-                    drop(bucket);
-                    let _ = held.entered.send(());
-                    let _ = held.held.recv_timeout(Duration::from_secs(10));
-                }
+            }
+            let held = if request.target.contains("/pack-") {
+                bucket.held_pack_read.take()
+            } else if request.target.contains("/tree-") {
+                bucket.held_directory.take()
+            } else {
+                None
+            };
+            if let Some(held) = held {
+                drop(bucket);
+                let _ = held.entered.send(());
+                let _ = held.held.recv_timeout(Duration::from_secs(10));
             }
             reply
         }
@@ -462,6 +485,9 @@ fn respond(state: &Mutex<Bucket>, request: Request) -> Reply {
                 let _ = held.entered.send(());
                 let _ = held.held.recv_timeout(Duration::from_secs(10));
                 bucket = state.lock().unwrap();
+            }
+            if bucket.deny_pack_write && request.target.contains("/pack-") {
+                return reply("403 Forbidden", Vec::new());
             }
             if bucket.conflict_once {
                 bucket.conflict_once = false;

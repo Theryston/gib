@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,17 +11,10 @@ use ratatui::widgets::ListItem;
 
 use super::super::components::{Select, message, panel};
 use super::super::pointer::Pointer;
+use super::super::snapshot_directory::DirectoryPageRequest;
 use super::super::theme::Theme;
 use super::{Read, Target, View, Worker};
 use crate::terminal::display_path;
-
-const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).expect("nonempty directory page");
-
-#[derive(Clone, Default)]
-struct Request {
-    path: PathBuf,
-    after: Option<PathBuf>,
-}
 
 struct Folder {
     path: PathBuf,
@@ -45,7 +37,7 @@ pub(super) struct Browser {
     snapshot: Option<Arc<RestoreSnapshot>>,
     folders: Vec<Folder>,
     read: Option<Read<(Arc<RestoreSnapshot>, SnapshotDirectoryPage)>>,
-    request: Request,
+    request: DirectoryPageRequest,
     page_size: usize,
 }
 
@@ -59,10 +51,10 @@ impl Browser {
             snapshot: None,
             folders: Vec::new(),
             read: None,
-            request: Request::default(),
+            request: DirectoryPageRequest::default(),
             page_size: 1,
         };
-        browser.start(Request::default());
+        browser.start(DirectoryPageRequest::default());
         browser
     }
 
@@ -105,25 +97,16 @@ impl Browser {
         true
     }
 
-    fn start(&mut self, request: Request) {
+    fn start(&mut self, request: DirectoryPageRequest) {
         let snapshot = self.snapshot.clone();
         let repository = self.repository.clone();
         let id = self.id;
         let page = request.clone();
         self.request = request;
         self.error = None;
-        match Worker::read(move || async move {
-            let snapshot = match snapshot {
-                Some(snapshot) => snapshot,
-                None => Arc::new(
-                    RestoreSnapshot::open_with_repository(repository, &id.to_string()).await?,
-                ),
-            };
-            let result = snapshot
-                .directory_page(&page.path, page.after.as_deref(), PAGE_SIZE)
-                .await?;
-            Ok((snapshot, result))
-        }) {
+        match Worker::read(
+            move || async move { page.open_and_fetch(repository, id, snapshot).await },
+        ) {
             Ok(read) => self.read = Some(read),
             Err(error) => self.show_error(&error.to_string()),
         }
@@ -143,7 +126,7 @@ impl Browser {
             return;
         };
         if let Some(after) = &folder.next {
-            self.start(Request {
+            self.start(DirectoryPageRequest {
                 path: folder.path.clone(),
                 after: Some(after.clone()),
             });
@@ -162,7 +145,7 @@ impl Browser {
         };
         match folder.entries.get(index) {
             Some(entry) if entry.entry_type == PathEntryType::Directory => {
-                self.start(Request {
+                self.start(DirectoryPageRequest {
                     path: entry.path.clone(),
                     after: None,
                 });

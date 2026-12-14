@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use gib_core::{
-    BackupCancellation, BackupOutcome, BackupPhase, BackupProgress, RepositoryAccess,
-    SnapshotError, Storage,
+    BackupCancellation, BackupOperationId, BackupOutcome, BackupPhase, BackupProgress,
+    RepositoryAccess, SnapshotError, Storage,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -25,6 +25,7 @@ impl Running {
     pub(super) fn start(
         storage: Storage,
         access: RepositoryAccess,
+        mut operation: Option<BackupOperationId>,
         task: impl FnOnce(
             &Runtime,
             Storage,
@@ -48,11 +49,14 @@ impl Running {
                     access.clone(),
                     worker_token,
                     &mut |progress| {
+                        if progress.phase != BackupPhase::Preparing {
+                            operation = Some(progress.operation_id);
+                        }
                         *writer.lock().expect("backup progress lock") = Some(progress);
                     },
                 );
                 result.map_err(|failure| {
-                    runtime.block_on(Outcome::resolve(failure, storage, &access))
+                    runtime.block_on(Outcome::resolve(failure, operation, storage, &access))
                 })
             },
             move || cancellation.cancel(),

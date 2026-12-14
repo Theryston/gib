@@ -61,7 +61,7 @@ pub(crate) fn repository_access(
     Ok(access.with_password(password.into_bytes()))
 }
 
-fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
+pub(crate) fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
     let mut bytes = Zeroizing::new(Vec::new());
     let unreadable = |_| CommandError::Usage("Could not read --password-file".into());
     let limit = (MAX_PASSWORD_SIZE + 3) as u64;
