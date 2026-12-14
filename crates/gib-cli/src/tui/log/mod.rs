@@ -1,6 +1,7 @@
 pub(crate) mod backup;
 mod browse;
 mod details;
+mod restore;
 mod view;
 mod worker;
 
@@ -21,6 +22,7 @@ use super::{Screen, run};
 use crate::command::{CommandError, CommandOutput};
 use crate::log_command::read_inventory;
 use browse::Browser;
+pub(crate) use restore::Defaults as RestoreDefaults;
 use worker::Worker;
 
 pub(crate) fn open(
@@ -29,6 +31,7 @@ pub(crate) fn open(
     storage: Storage,
     access: RepositoryAccess,
     backup_defaults: backup::Defaults,
+    restore_defaults: RestoreDefaults,
 ) -> Result<CommandOutput, CommandError> {
     let mut app = App {
         name,
@@ -44,6 +47,8 @@ pub(crate) fn open(
         filter_area: Rect::ZERO,
         screen: View::Inventory,
         browser: None,
+        restore_defaults,
+        restore: None,
         details_scroll: 0,
         theme: Theme::terminal(),
         pointer: Pointer::new(),
@@ -88,6 +93,7 @@ enum Target {
     OpenEntry,
     MoreEntries,
     RetryDirectory,
+    Restore,
     Refresh,
     NewBackup,
     Back,
@@ -108,6 +114,8 @@ struct App {
     filter_area: Rect,
     screen: View,
     browser: Option<Browser>,
+    restore_defaults: RestoreDefaults,
+    restore: Option<restore::DashboardRestore>,
     details_scroll: u16,
     theme: Theme,
     pointer: Pointer<Target>,
@@ -221,6 +229,18 @@ impl App {
         }
     }
 
+    fn show_restore(&mut self) {
+        if self.job.is_none()
+            && let (Some(repository), Some(snapshot)) = (&self.repository, self.selected())
+        {
+            self.restore = Some(restore::DashboardRestore::new(
+                repository.clone(),
+                snapshot.id,
+                &self.restore_defaults,
+            ));
+        }
+    }
+
     fn back(&mut self) {
         if let Some(browser) = self.browser.as_mut() {
             if browser.back() {
@@ -240,6 +260,7 @@ impl App {
             Target::ClearFilter => self.clear_filter(),
             Target::Details => self.show_details(),
             Target::Browse => self.show_browser(),
+            Target::Restore => self.show_restore(),
             Target::OpenEntry | Target::MoreEntries | Target::RetryDirectory => {
                 if let Some(browser) = self.browser.as_mut() {
                     match target {
@@ -336,10 +357,20 @@ impl App {
 
 impl Screen for App {
     fn draw(&mut self, frame: &mut Frame<'_>) {
-        view::draw(self, frame);
+        if let Some(restore) = self.restore.as_mut() {
+            restore.draw(frame, self.theme);
+        } else {
+            view::draw(self, frame);
+        }
     }
 
     fn handle(&mut self, event: Event) -> bool {
+        if let Some(restore) = self.restore.as_mut() {
+            if !restore.handle(event) {
+                self.restore = None;
+            }
+            return true;
+        }
         if self.backup.is_open() {
             self.backup.handle(event, &self.storage, &self.access);
             return true;
@@ -367,6 +398,9 @@ impl Screen for App {
             (_, KeyCode::Char('q' | 'Q')) => self.act(Target::Quit),
             (View::Details | View::Browse, KeyCode::Esc | KeyCode::Left) => self.act(Target::Back),
             (View::Inventory | View::Details, KeyCode::Char('b' | 'B')) => self.act(Target::Browse),
+            (View::Inventory | View::Details, KeyCode::Char('s' | 'S')) => {
+                self.act(Target::Restore)
+            }
             (View::Browse, KeyCode::Enter | KeyCode::Right) => self.act(Target::OpenEntry),
             (View::Browse, KeyCode::Char('m' | 'M')) => self.act(Target::MoreEntries),
             (View::Browse, KeyCode::Char('r' | 'R')) => self.act(Target::RetryDirectory),
@@ -401,17 +435,30 @@ impl Screen for App {
     }
 
     fn interrupt(&mut self) -> bool {
-        self.backup.interrupt()
+        let Some(restore) = self.restore.as_mut() else {
+            return self.backup.interrupt();
+        };
+        if !restore.interrupt() {
+            self.restore = None;
+        }
+        true
     }
 
     fn poll_interval(&self) -> Duration {
         let loading = self.job.is_some()
             || self.backup.is_running()
-            || self.browser.as_ref().is_some_and(Browser::is_loading);
+            || self.browser.as_ref().is_some_and(Browser::is_loading)
+            || self
+                .restore
+                .as_ref()
+                .is_some_and(restore::DashboardRestore::is_loading);
         Duration::from_millis(if loading { 50 } else { 120 })
     }
 
     fn tick(&mut self) -> bool {
+        if let Some(restore) = self.restore.as_mut() {
+            return restore.tick();
+        }
         if self.backup.is_open() {
             return match self.backup.tick() {
                 backup::Update::Unchanged => false,

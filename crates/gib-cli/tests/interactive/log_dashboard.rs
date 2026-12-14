@@ -236,3 +236,6 @@ fn log_dashboard_reports_a_directory_read_failure_and_retries_in_place() {
     terminal.send("q");
     assert!(terminal.finish().success(), "{}", terminal.output());
 }
+
+#[path = "log_dashboard_restore.rs"]
+mod restore;
