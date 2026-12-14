@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Command};
-use gib_core::{Repository, SnapshotError, SnapshotSummary};
+use gib_core::{Repository, RepositoryAccess, SnapshotError, SnapshotSummary, Storage};
 use serde_json::{Value, json};
 use time::{UtcOffset, format_description::well_known::Rfc3339};
 
@@ -15,7 +15,7 @@ use crate::snapshot_command::{
 
 pub(crate) fn command() -> Command {
     repository_command("log")
-        .about("List committed snapshots")
+        .about("Browse backup history or list committed snapshots in JSON")
         .arg(
             path("config")
                 .conflicts_with("no-config")
@@ -25,7 +25,7 @@ pub(crate) fn command() -> Command {
 }
 
 pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, CommandError> {
-    if mode == Mode::Interactive {
+    if mode == Mode::Interactive && !crate::terminal::interactive_output() {
         return Err(CommandError::Usage(
             "Use 'gib log --mode json' to query snapshot history.".into(),
         ));
@@ -42,17 +42,26 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
         args.get_flag("no-config"),
     )
     .map_err(CommandError::ProjectConfig)?;
-    let (_, _, storage) = resolve_query_repository(mode, "log", args, &project, &cwd)?;
+    let (name, key, storage) = resolve_query_repository(mode, "log", args, &project, &cwd)?;
     let access = repository_access(mode, args, &storage, false)?;
-    let snapshots = run(async {
-        let repository = Repository::open_with_access(storage, &access).await?;
-        repository.snapshot_summaries().await
-    })?;
+    if mode == Mode::Interactive {
+        return crate::tui::log::open(name, key, storage, access);
+    }
+    let (_, snapshots) = run(read_inventory(storage, &access))?;
     let entries = snapshots
         .into_iter()
         .map(json_entry)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(CommandOutput::SnapshotInventory(entries))
+}
+
+pub(crate) async fn read_inventory(
+    storage: Storage,
+    access: &RepositoryAccess,
+) -> Result<(Repository, Vec<SnapshotSummary>), SnapshotError> {
+    let repository = Repository::open_with_access(storage, access).await?;
+    let snapshots = repository.snapshot_summaries().await?;
+    Ok((repository, snapshots))
 }
 
 fn json_entry(snapshot: SnapshotSummary) -> Result<Value, SnapshotError> {

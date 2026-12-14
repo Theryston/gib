@@ -14,6 +14,9 @@ use rustix::termios::{Winsize, tcsetwinsize};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
+#[path = "interactive/log_dashboard.rs"]
+mod log_dashboard;
+
 #[test]
 fn corrects_an_invalid_prompt_value_in_place_and_saves_it() {
     let home = tempfile::tempdir().unwrap();
