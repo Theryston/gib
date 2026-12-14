@@ -36,7 +36,7 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
             "Could not determine the working directory: {error}"
         ))
     })?;
-    let (project, _) = project_config::load(
+    let (project, project_directory) = project_config::load(
         &cwd,
         args.get_one::<PathBuf>("config").map(Path::new),
         args.get_flag("no-config"),
@@ -45,7 +45,14 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
     let (name, key, storage) = resolve_query_repository(mode, "log", args, &project, &cwd)?;
     let access = repository_access(mode, args, &storage, false)?;
     if mode == Mode::Interactive {
-        return crate::tui::log::open(name, key, storage, access);
+        let target = project
+            .restore_target(&project_directory)
+            .unwrap_or_else(|| cwd.clone());
+        let restore = crate::tui::log::RestoreDefaults {
+            working_directory: cwd,
+            target,
+        };
+        return crate::tui::log::open(name, key, storage, access, restore);
     }
     let (_, snapshots) = run(read_inventory(storage, &access))?;
     let entries = snapshots

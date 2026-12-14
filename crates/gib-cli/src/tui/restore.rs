@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
-use gib_core::{DirectoryEntry, PathEntryType, RestoreSnapshot, SnapshotError};
+use gib_core::{
+    DirectoryEntry, PathEntryType, RestoreSnapshot, SnapshotDirectoryPage, SnapshotError,
+};
 use inquire::InquireError;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use tokio::runtime::Runtime;
@@ -15,22 +17,17 @@ use tokio::runtime::Runtime;
 use super::{Screen, theme::Theme};
 use crate::command::CommandError;
 use crate::snapshot_command::runtime;
-use crate::terminal::display_path;
+use crate::terminal::{display_path, visible_text};
 
 const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).expect("a nonempty page");
 
 pub(crate) fn select(snapshot: &RestoreSnapshot) -> Result<Vec<PathBuf>, CommandError> {
     let runtime = runtime()?;
-    let root = Folder::open(&runtime, snapshot, PathBuf::new())?;
-    let mut screen = Selector {
+    let root = runtime.block_on(PageRequest::root().fetch(snapshot))?;
+    let mut screen = StandaloneSelector {
+        selector: Selector::new(root, Vec::new()),
         snapshot,
         runtime,
-        folders: vec![root],
-        selected: BTreeSet::new(),
-        list: ListState::default().with_selected(Some(0)),
-        search: None,
-        editing: None,
-        message: None,
         result: None,
         theme: Theme::terminal(),
     };
@@ -48,29 +45,53 @@ struct Folder {
 }
 
 impl Folder {
-    fn open(
-        runtime: &Runtime,
-        snapshot: &RestoreSnapshot,
-        path: PathBuf,
-    ) -> Result<Self, SnapshotError> {
-        let page = runtime.block_on(snapshot.directory_page(&path, None, PAGE_SIZE))?;
-        Ok(Self {
+    fn new(path: PathBuf, page: SnapshotDirectoryPage) -> Self {
+        Self {
             path,
             entries: page.entries,
             next: page.next,
-        })
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PageRequest {
+    path: PathBuf,
+    after: Option<PathBuf>,
+    purpose: PagePurpose,
+}
+
+#[derive(Clone, Copy)]
+enum PagePurpose {
+    Folder,
+    More,
+    Search,
+}
+
+impl PageRequest {
+    pub(super) fn root() -> Self {
+        Self {
+            path: PathBuf::new(),
+            after: None,
+            purpose: PagePurpose::Folder,
+        }
     }
 
-    fn more(&mut self, runtime: &Runtime, snapshot: &RestoreSnapshot) -> Result<(), SnapshotError> {
-        let page = runtime.block_on(snapshot.directory_page(
-            &self.path,
-            self.next.as_deref(),
-            PAGE_SIZE,
-        ))?;
-        self.entries.extend(page.entries);
-        self.next = page.next;
-        Ok(())
+    pub(super) async fn fetch(
+        &self,
+        snapshot: &RestoreSnapshot,
+    ) -> Result<SnapshotDirectoryPage, SnapshotError> {
+        snapshot
+            .directory_page(&self.path, self.after.as_deref(), PAGE_SIZE)
+            .await
     }
+}
+
+pub(super) enum SelectorAction {
+    Stay,
+    Back,
+    Review(Vec<PathBuf>),
+    Read(PageRequest),
 }
 
 struct Search {
@@ -94,9 +115,7 @@ impl Search {
         !self.pending.is_empty() && self.entries.len() < self.limit
     }
 
-    fn step(&mut self, runtime: &Runtime, snapshot: &RestoreSnapshot) -> Result<(), SnapshotError> {
-        let (path, after) = self.pending.pop().expect("a pending search page");
-        let page = runtime.block_on(snapshot.directory_page(&path, after.as_deref(), PAGE_SIZE))?;
+    fn apply(&mut self, path: PathBuf, page: SnapshotDirectoryPage) {
         if let Some(after) = page.next {
             self.pending.push((path, Some(after)));
         }
@@ -113,24 +132,72 @@ impl Search {
                 self.entries.push(entry);
             }
         }
-        Ok(())
     }
 }
 
-struct Selector<'a> {
-    snapshot: &'a RestoreSnapshot,
-    runtime: Runtime,
+pub(super) struct Selector {
     folders: Vec<Folder>,
     selected: BTreeSet<PathBuf>,
     list: ListState,
     search: Option<Search>,
     editing: Option<String>,
-    message: Option<&'static str>,
-    result: Option<Result<Vec<PathBuf>, SnapshotError>>,
-    theme: Theme,
+    message: Option<String>,
 }
 
-impl Selector<'_> {
+impl Selector {
+    pub(super) fn new(root: SnapshotDirectoryPage, selected: Vec<PathBuf>) -> Self {
+        Self {
+            folders: vec![Folder::new(PathBuf::new(), root)],
+            selected: selected.into_iter().collect(),
+            list: ListState::default().with_selected(Some(0)),
+            search: None,
+            editing: None,
+            message: None,
+        }
+    }
+
+    pub(super) fn is_searching(&self) -> bool {
+        self.search.as_ref().is_some_and(Search::working)
+    }
+
+    pub(super) fn next_search_page(&mut self) -> Option<PageRequest> {
+        let search = self.search.as_mut().filter(|search| search.working())?;
+        let (path, after) = search.pending.pop().expect("a pending search page");
+        Some(PageRequest {
+            path,
+            after,
+            purpose: PagePurpose::Search,
+        })
+    }
+
+    pub(super) fn apply_page(&mut self, request: PageRequest, page: SnapshotDirectoryPage) {
+        match request.purpose {
+            PagePurpose::Folder => {
+                self.folders.push(Folder::new(request.path, page));
+                self.search = None;
+                self.reset_cursor();
+            }
+            PagePurpose::More => {
+                let folder = self.folders.last_mut().expect("open folder");
+                folder.entries.extend(page.entries);
+                folder.next = page.next;
+            }
+            PagePurpose::Search => {
+                self.search
+                    .as_mut()
+                    .expect("active search")
+                    .apply(request.path, page);
+            }
+        }
+    }
+
+    pub(super) fn read_failed(&mut self, request: &PageRequest, message: String) {
+        if matches!(request.purpose, PagePurpose::Search) {
+            self.search.as_mut().expect("active search").pending.clear();
+        }
+        self.message = Some(message);
+    }
+
     fn folder(&self) -> &Folder {
         self.folders.last().expect("the root directory is open")
     }
@@ -163,7 +230,7 @@ impl Selector<'_> {
         self.list = ListState::default().with_selected(Some(0));
     }
 
-    fn action(&mut self, key: KeyCode) -> Result<bool, SnapshotError> {
+    fn action(&mut self, key: KeyCode) -> SelectorAction {
         self.message = None;
         let cursor = self.list.selected().unwrap_or_default();
         let more_row = self.has_more() && cursor == self.entries().len();
@@ -172,7 +239,7 @@ impl Selector<'_> {
                 self.search = None;
                 self.reset_cursor();
             }
-            KeyCode::Esc => return Ok(false),
+            KeyCode::Esc => return SelectorAction::Back,
             KeyCode::Left | KeyCode::Backspace
                 if self.search.is_none() && self.folders.len() > 1 =>
             {
@@ -188,31 +255,34 @@ impl Selector<'_> {
                 if let Some(search) = &mut self.search {
                     search.limit += PAGE_SIZE.get();
                 } else {
-                    self.folders
-                        .last_mut()
-                        .expect("open folder")
-                        .more(&self.runtime, self.snapshot)?;
+                    let folder = self.folder();
+                    return SelectorAction::Read(PageRequest {
+                        path: folder.path.clone(),
+                        after: folder.next.clone(),
+                        purpose: PagePurpose::More,
+                    });
                 }
             }
             KeyCode::Right | KeyCode::Tab => {
                 if let Some(entry) = self.entries().get(cursor)
                     && entry.entry_type == PathEntryType::Directory
                 {
-                    let path = entry.path.clone();
-                    self.folders
-                        .push(Folder::open(&self.runtime, self.snapshot, path)?);
-                    self.search = None;
-                    self.reset_cursor();
+                    return SelectorAction::Read(PageRequest {
+                        path: entry.path.clone(),
+                        after: None,
+                        purpose: PagePurpose::Folder,
+                    });
                 }
             }
             KeyCode::Char(' ') => {
                 if let Some(entry) = self.entries().get(cursor) {
                     let path = entry.path.clone();
                     if self.selected.remove(&path) {
-                        return Ok(true);
+                        return SelectorAction::Stay;
                     }
                     if self.selected.iter().any(|parent| path.starts_with(parent)) {
-                        self.message = Some("This path is included by a selected directory.");
+                        self.message =
+                            Some("This path is included by a selected directory.".into());
                     } else {
                         self.selected.retain(|child| !child.starts_with(&path));
                         self.selected.insert(path);
@@ -220,15 +290,16 @@ impl Selector<'_> {
                 }
             }
             KeyCode::Enter if self.selected.is_empty() => {
-                self.message = Some("Select at least one path with Space.");
+                self.message = Some("Select at least one path with Space.".into());
             }
             KeyCode::Enter => {
-                self.result = Some(Ok(std::mem::take(&mut self.selected).into_iter().collect()));
-                return Ok(false);
+                return SelectorAction::Review(
+                    std::mem::take(&mut self.selected).into_iter().collect(),
+                );
             }
             _ => {}
         }
-        Ok(true)
+        SelectorAction::Stay
     }
 
     fn edit_search(&mut self, code: KeyCode) {
@@ -266,10 +337,8 @@ impl Selector<'_> {
             "[ ]"
         }
     }
-}
 
-impl Screen for Selector<'_> {
-    fn draw(&mut self, frame: &mut Frame<'_>) {
+    pub(super) fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, theme: Theme, loading: bool) {
         let [heading, context, filter, body, status, help, secondary] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -279,11 +348,9 @@ impl Screen for Selector<'_> {
             Constraint::Length(1),
             Constraint::Length(1),
         ])
-        .areas(frame.area());
-        let title = Style::new()
-            .fg(self.theme.accent)
-            .add_modifier(Modifier::BOLD);
-        let muted = Style::new().fg(self.theme.muted);
+        .areas(area);
+        let title = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+        let muted = Style::new().fg(theme.muted);
         frame.render_widget(Paragraph::new("Select restore paths").style(title), heading);
         let directory = &self.folder().path;
         let location = if directory.as_os_str().is_empty() {
@@ -327,7 +394,7 @@ impl Screen for Selector<'_> {
         if self.has_more() {
             rows.push(ListItem::new("Load more…").style(title));
         }
-        if rows.is_empty() && self.search.as_ref().is_none_or(|search| !search.working()) {
+        if rows.is_empty() && !loading && !self.is_searching() {
             let hint = if self.search.is_some() {
                 "No matches"
             } else {
@@ -336,21 +403,21 @@ impl Screen for Selector<'_> {
             rows.push(ListItem::new(hint).style(muted));
         }
         let list = List::new(rows)
-            .highlight_style(self.theme.selection())
+            .highlight_style(theme.selection())
             .highlight_symbol("› ");
         frame.render_stateful_widget(list, body, &mut self.list);
 
         let count = format!("{} selected", self.selected.len());
-        let status_text = if let Some(message) = self.message {
-            format!("{count}  ·  {message}")
-        } else if self.search.as_ref().is_some_and(Search::working) {
+        let status_text = if let Some(message) = &self.message {
+            format!("{count}  ·  {}", visible_text(message))
+        } else if loading || self.is_searching() {
             format!("{count}  ·  Reading snapshot paths…")
         } else {
             count
         };
         frame.render_widget(Paragraph::new(status_text).style(title), status);
         frame.render_widget(
-            Paragraph::new("↑↓ Move  ·  → Open folder  ·  ← Back  ·  Space Select").style(muted),
+            Paragraph::new("↑↓ Move · → Open · ← Back · Space Select").style(muted),
             help,
         );
         let keys = if self.editing.is_some() {
@@ -363,34 +430,64 @@ impl Screen for Selector<'_> {
         frame.render_widget(Paragraph::new(keys).style(muted), secondary);
     }
 
-    fn handle(&mut self, event: Event) -> bool {
+    pub(super) fn handle(&mut self, event: Event) -> SelectorAction {
         match event {
             Event::Paste(text) if self.editing.is_some() => {
                 self.editing
                     .as_mut()
                     .expect("editing the search")
                     .extend(text.chars().filter(|character| !character.is_control()));
-                true
+                SelectorAction::Stay
             }
             Event::Key(key) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.editing.is_some() {
                     self.edit_search(key.code);
-                    return true;
+                    SelectorAction::Stay
+                } else {
+                    self.action(key.code)
                 }
-                match self.action(key.code) {
-                    Ok(keep_open) => keep_open,
+            }
+            _ => SelectorAction::Stay,
+        }
+    }
+}
+
+struct StandaloneSelector<'a> {
+    selector: Selector,
+    snapshot: &'a RestoreSnapshot,
+    runtime: Runtime,
+    result: Option<Result<Vec<PathBuf>, SnapshotError>>,
+    theme: Theme,
+}
+
+impl Screen for StandaloneSelector<'_> {
+    fn draw(&mut self, frame: &mut Frame<'_>) {
+        self.selector.draw(frame, frame.area(), self.theme, false);
+    }
+
+    fn handle(&mut self, event: Event) -> bool {
+        match self.selector.handle(event) {
+            SelectorAction::Stay => {}
+            SelectorAction::Back => return false,
+            SelectorAction::Review(paths) => {
+                self.result = Some(Ok(paths));
+                return false;
+            }
+            SelectorAction::Read(request) => {
+                match self.runtime.block_on(request.fetch(self.snapshot)) {
+                    Ok(page) => self.selector.apply_page(request, page),
                     Err(error) => {
                         self.result = Some(Err(error));
-                        false
+                        return false;
                     }
                 }
             }
-            _ => true,
         }
+        true
     }
 
     fn poll_interval(&self) -> Duration {
-        if self.search.as_ref().is_some_and(Search::working) {
+        if self.selector.is_searching() {
             Duration::ZERO
         } else {
             Duration::from_millis(120)
@@ -398,19 +495,19 @@ impl Screen for Selector<'_> {
     }
 
     fn tick(&mut self) -> bool {
-        let Some(search) = self.search.as_mut().filter(|search| search.working()) else {
+        let Some(request) = self.selector.next_search_page() else {
             return false;
         };
-        match search.step(&self.runtime, self.snapshot) {
-            Ok(()) => true,
+        match self.runtime.block_on(request.fetch(self.snapshot)) {
+            Ok(page) => self.selector.apply_page(request, page),
             Err(error) => {
-                self.message =
-                    Some("Could not read more snapshot paths. Enter to review or Esc to cancel.");
-                // Preserve the exact storage error if the user cannot continue the selection.
+                self.selector.read_failed(
+                    &request,
+                    "Could not read more snapshot paths. Enter to review or Esc to cancel.".into(),
+                );
                 self.result = Some(Err(error));
-                search.pending.clear();
-                true
             }
         }
+        true
     }
 }

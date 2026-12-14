@@ -120,6 +120,7 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
                 actions.push(("Enter", "Details", Target::Details));
                 if app.job.is_none() {
                     actions.push(("B", "Browse files", Target::Browse));
+                    actions.push(("S", "Restore", Target::Restore));
                 }
             }
         }
@@ -127,6 +128,7 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
             actions.push(("Esc", "Back", Target::Back));
             if app.selected().is_some() && app.job.is_none() {
                 actions.push(("B", "Browse files", Target::Browse));
+                actions.push(("S", "Restore", Target::Restore));
             }
         }
         View::Browse => {
