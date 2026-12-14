@@ -23,6 +23,9 @@ mod log_dashboard;
 #[path = "interactive/log_backup.rs"]
 mod log_backup;
 
+#[path = "interactive/log_recovery.rs"]
+mod log_recovery;
+
 #[test]
 fn corrects_an_invalid_prompt_value_in_place_and_saves_it() {
     let home = tempfile::tempdir().unwrap();
