@@ -61,9 +61,13 @@ fn log_backup_reviews_changes_then_selects_the_committed_snapshot() {
     let mut terminal = Terminal::spawn_with_width(root, &args, 148, |cli| {
         cli.current_dir(root);
     });
+    terminal.deadline = Instant::now() + Duration::from_secs(30);
     terminal.wait_for_screen("No snapshots yet");
-    terminal.send("/hide results\r");
-    terminal.click_text("N New backup");
+    terminal.send("/");
+    terminal.wait_for_screen("Enter Done");
+    terminal.send("hide results\r");
+    terminal.wait_for_screen("N New backup");
+    terminal.send("n");
     terminal.wait_for_screen("settings/initial");
     terminal.wait_for_screen("Initial comment");
     terminal.send("\x01chosen\t\x01Reviewed report\r");
@@ -200,11 +204,16 @@ fn log_backup_waits_for_cooperative_cancellation_and_returns_to_history() {
     let mut terminal = Terminal::spawn_with(root, &args, |cli| {
         cli.current_dir(root);
     });
+    terminal.deadline = Instant::now() + Duration::from_secs(15);
     terminal.wait_for_screen("Previous backup");
     let (entered, release) = server.hold_next_pack_write();
-    terminal.send("n\ry");
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    terminal.send("n");
+    terminal.wait_for_screen("Source root");
+    terminal.send("\r");
+    terminal.wait_for_screen("Review backup");
+    terminal.send("y");
     terminal.wait_for_screen("Storing data");
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
     terminal.wait_for_screen("Files checked 1");
     terminal.send("qn\x03");
     terminal.wait_for_screen("Canceling backup. Waiting for the operation to finish");
