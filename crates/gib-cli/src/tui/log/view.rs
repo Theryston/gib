@@ -30,11 +30,16 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         toolbar(frame, controls, theme, &actions, &mut app.pointer);
         return;
     }
-    if app.backup.draw(frame, theme, &app.name, app.key.as_str()) {
-        return;
-    }
-    let actions = actions(app);
-    let status = status(app);
+    let actions = if app.backup.is_open() || app.restore.is_some() {
+        Vec::new()
+    } else {
+        actions(app)
+    };
+    let selecting = app
+        .restore
+        .as_ref()
+        .is_some_and(super::restore::DashboardRestore::is_selecting);
+    let status = if selecting { None } else { status(app) };
     let status_rows = status
         .as_ref()
         .map_or(0, |(_, error)| if *error { 3 } else { 1 });
@@ -46,7 +51,11 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         Constraint::Length(u16::from(show_filter)),
         Constraint::Min(0),
         Constraint::Length(status_rows),
-        Constraint::Length(shortcut_rows(area.width, &actions)),
+        Constraint::Length(if selecting {
+            3
+        } else {
+            shortcut_rows(area.width, &actions)
+        }),
     ])
     .areas(area);
     frame.render_widget(
@@ -85,9 +94,19 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
             draw_list(app, frame, list);
             draw_details(app, frame, details, false);
         }
+        View::Inventory if content.height >= 14 => {
+            let [list, details] =
+                Layout::vertical([Constraint::Min(6), Constraint::Length(8)]).areas(content);
+            draw_list(app, frame, list);
+            draw_details(app, frame, details, true);
+        }
         View::Inventory => draw_list(app, frame, content),
-        View::Details => draw_details(app, frame, content, true),
         View::BackupResult => draw_backup_result(app, frame, content),
+        View::Browse if selecting => {
+            if let Some(restore) = app.restore.as_mut() {
+                restore.draw_selection(frame, content, controls, theme);
+            }
+        }
         View::Browse => {
             if let Some(browser) = app.browser.as_mut() {
                 browser.draw(frame, content, theme, &mut app.pointer);
@@ -104,6 +123,7 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         );
     }
     toolbar(frame, controls, theme, &actions, &mut app.pointer);
+    app.backup.draw(frame, theme);
 }
 
 fn status(app: &App) -> Option<(String, bool)> {
@@ -152,19 +172,12 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
             }
             if app.can_start_backup() {
                 actions.push(("N", "New backup", Target::NewBackup));
-            }
-            if app.selected().is_some() {
-                actions.push(("Enter", "Details", Target::Details));
-                if app.job.is_none() {
-                    actions.push(("B", "Browse files", Target::Browse));
-                    actions.push(("S", "Restore", Target::Restore));
+                if app.can_initialize {
+                    actions.push(("E", "New encrypted backup", Target::NewEncryptedBackup));
                 }
             }
-        }
-        View::Details => {
-            actions.push(("Esc", "Back", Target::Back));
             if app.selected().is_some() && app.job.is_none() {
-                actions.push(("B", "Browse files", Target::Browse));
+                actions.push(("Enter / →", "Browse files", Target::Browse));
                 actions.push(("S", "Restore", Target::Restore));
             }
         }
@@ -174,6 +187,9 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
             if let Some(browser) = &app.browser
                 && !browser.is_loading()
             {
+                if browser.has_directory() {
+                    actions.push(("S", "Restore selected paths", Target::Restore));
+                }
                 if browser.can_open() {
                     actions.push(("Enter", "Open", Target::OpenEntry));
                 }

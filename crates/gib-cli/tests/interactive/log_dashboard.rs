@@ -122,12 +122,9 @@ fn log_dashboard_filters_and_preserves_selection_during_refresh_at_narrow_width(
     let newest = log_fixture_backup(root, "second backup");
     terminal.click_text("R Refresh");
     terminal.wait_for_screen("second backup");
-    terminal.wait_for_screen("Enter Details");
-    terminal.send("\r");
     terminal.wait_for_screen("Snapshot details");
     terminal.wait_for_screen(&older);
-    terminal.send("\x1b");
-    terminal.wait_for_screen("Enter Details");
+    terminal.wait_for_screen("Browse files");
     terminal.send("/");
     terminal.wait_for_screen("Filter by snapshot ID or comment");
     terminal.send("missing");
@@ -136,7 +133,7 @@ fn log_dashboard_filters_and_preserves_selection_during_refresh_at_narrow_width(
     terminal.wait_for_screen("second backup");
     terminal.send("/SECOND\r");
     terminal.wait_for_screen("/ SECOND");
-    terminal.wait_for_screen("Enter Details");
+    terminal.wait_for_screen("Browse files");
     terminal.text_position_on_line("second backup", |line| line.contains('›'));
     terminal.send("\x1b");
     terminal.wait_for_screen("first backup");
@@ -168,7 +165,7 @@ fn log_dashboard_browses_folder_pages_in_the_exact_selected_snapshot() {
     std::fs::write(source.join("new-only"), b"published later").unwrap();
     log_fixture_backup(root, "another snapshot");
 
-    terminal.click_text("B Browse files");
+    terminal.send("\x1b[C");
     terminal.wait_for_screen(&saved);
     terminal.wait_for_screen("folder-00/");
     terminal.send("\x1b[F");
@@ -176,7 +173,23 @@ fn log_dashboard_browses_folder_pages_in_the_exact_selected_snapshot() {
     terminal.send("\r");
     terminal.wait_for_screen("saved-folder/");
     terminal.click_text("saved-folder/");
+    terminal.send("s");
+    terminal.wait_for_screen("0 selected");
+    terminal.text_position_on_line("[ ] saved-folder/", |line| line.contains('›'));
+    terminal.send("\x1b");
+    terminal.wait_for_screen("S Restore selected paths");
+    terminal.text_position_on_line("saved-folder/", |line| line.contains('›'));
     terminal.send("\r");
+    terminal.wait_for_screen("Path /saved-folder");
+    terminal.wait_for_screen("saved-file.txt");
+
+    terminal.send("s");
+    terminal.wait_for_screen("Path /saved-folder");
+    terminal.wait_for_screen("[ ] saved-file.txt");
+    terminal.send("\x1b[D");
+    terminal.text_position_on_line("[ ] saved-folder/", |line| line.contains('›'));
+    terminal.send("\x1b");
+    terminal.wait_for_screen("S Restore selected paths");
     terminal.wait_for_screen("Path /saved-folder");
     terminal.wait_for_screen("saved-file.txt");
     terminal.send("\x1b");
@@ -222,7 +235,7 @@ fn log_dashboard_reports_a_directory_read_failure_and_retries_in_place() {
         cli.current_dir(root);
     });
     terminal.wait_for_screen("reports snapshot");
-    terminal.send("b");
+    terminal.send("\r");
     terminal.wait_for_screen("reports/");
     server.bucket.lock().unwrap().deny_read = true;
     terminal.send("\r");

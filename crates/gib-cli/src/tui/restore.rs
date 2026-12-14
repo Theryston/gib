@@ -10,10 +10,11 @@ use inquire::InquireError;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 use tokio::runtime::Runtime;
 
-use super::snapshot_directory::{DirectoryPageRequest, PAGE_SIZE};
+use super::components::Select;
+use super::snapshot_directory::{DirectoryListing, DirectoryPageRequest, PAGE_SIZE, entry_label};
 use super::{Screen, theme::Theme};
 use crate::command::CommandError;
 use crate::snapshot_command::runtime;
@@ -34,22 +35,6 @@ pub(crate) fn select(snapshot: &RestoreSnapshot) -> Result<Vec<PathBuf>, Command
         .result
         .ok_or(CommandError::Prompt(InquireError::OperationCanceled))?
         .map_err(Into::into)
-}
-
-struct Folder {
-    path: PathBuf,
-    entries: Vec<DirectoryEntry>,
-    next: Option<PathBuf>,
-}
-
-impl Folder {
-    fn new(path: PathBuf, page: SnapshotDirectoryPage) -> Self {
-        Self {
-            path,
-            entries: page.entries,
-            next: page.next,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -77,6 +62,7 @@ struct Search {
     entries: Vec<DirectoryEntry>,
     pending: Vec<(PathBuf, Option<PathBuf>)>,
     limit: usize,
+    selection: Select,
 }
 
 impl Search {
@@ -86,6 +72,7 @@ impl Search {
             entries: Vec::new(),
             pending: vec![(path, None)],
             limit: PAGE_SIZE.get(),
+            selection: Select::default(),
         }
     }
 
@@ -110,13 +97,15 @@ impl Search {
                 self.entries.push(entry);
             }
         }
+        if self.selection.selected().is_none() && !self.entries.is_empty() {
+            self.selection.select(Some(0));
+        }
     }
 }
 
 pub(super) struct Selector {
-    folders: Vec<Folder>,
+    folders: Vec<DirectoryListing>,
     selected: BTreeSet<PathBuf>,
-    list: ListState,
     search: Option<Search>,
     editing: Option<String>,
     message: Option<String>,
@@ -124,10 +113,13 @@ pub(super) struct Selector {
 
 impl Selector {
     pub(super) fn new(root: SnapshotDirectoryPage, selected: Vec<PathBuf>) -> Self {
+        Self::from_listing(vec![DirectoryListing::new(PathBuf::new(), root)], selected)
+    }
+
+    pub(super) fn from_listing(folders: Vec<DirectoryListing>, selected: Vec<PathBuf>) -> Self {
         Self {
-            folders: vec![Folder::new(PathBuf::new(), root)],
+            folders,
             selected: selected.into_iter().collect(),
-            list: ListState::default().with_selected(Some(0)),
             search: None,
             editing: None,
             message: None,
@@ -150,14 +142,13 @@ impl Selector {
     pub(super) fn apply_page(&mut self, request: PageRequest, page: SnapshotDirectoryPage) {
         match request.purpose {
             PagePurpose::Folder => {
-                self.folders.push(Folder::new(request.page.path, page));
+                self.folders
+                    .push(DirectoryListing::new(request.page.path, page));
                 self.search = None;
-                self.reset_cursor();
             }
             PagePurpose::More => {
                 let folder = self.folders.last_mut().expect("open folder");
-                folder.entries.extend(page.entries);
-                folder.next = page.next;
+                folder.append(page);
             }
             PagePurpose::Search => {
                 self.search
@@ -175,7 +166,7 @@ impl Selector {
         self.message = Some(message);
     }
 
-    fn folder(&self) -> &Folder {
+    fn folder(&self) -> &DirectoryListing {
         self.folders.last().expect("the root directory is open")
     }
 
@@ -192,41 +183,47 @@ impl Selector {
         )
     }
 
-    fn move_cursor(&mut self, amount: isize) {
-        let count = self.entries().len() + usize::from(self.has_more());
-        let next = self
-            .list
-            .selected()
-            .unwrap_or_default()
-            .saturating_add_signed(amount)
-            .min(count.saturating_sub(1));
-        self.list.select(Some(next));
+    pub(super) fn directory(&self) -> &Path {
+        &self.folder().path
     }
 
-    fn reset_cursor(&mut self) {
-        self.list = ListState::default().with_selected(Some(0));
+    fn selection(&self) -> &Select {
+        self.search
+            .as_ref()
+            .map_or(&self.folder().selection, |search| &search.selection)
+    }
+
+    fn selection_mut(&mut self) -> &mut Select {
+        if let Some(search) = &mut self.search {
+            &mut search.selection
+        } else {
+            &mut self.folders.last_mut().expect("open folder").selection
+        }
+    }
+
+    fn move_cursor(&mut self, key: KeyCode) {
+        let count = self.entries().len() + usize::from(self.has_more());
+        self.selection_mut().move_with(key, count, 10);
     }
 
     fn action(&mut self, key: KeyCode) -> SelectorAction {
         self.message = None;
-        let cursor = self.list.selected().unwrap_or_default();
+        let cursor = self.selection().selected().unwrap_or_default();
         let more_row = self.has_more() && cursor == self.entries().len();
         match key {
             KeyCode::Esc if self.search.is_some() => {
                 self.search = None;
-                self.reset_cursor();
             }
             KeyCode::Esc => return SelectorAction::Back,
             KeyCode::Left | KeyCode::Backspace
                 if self.search.is_none() && self.folders.len() > 1 =>
             {
                 self.folders.pop();
-                self.reset_cursor();
             }
-            KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Down => self.move_cursor(1),
-            KeyCode::PageUp => self.move_cursor(-10),
-            KeyCode::PageDown if !more_row => self.move_cursor(10),
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::PageUp => {
+                self.move_cursor(key);
+            }
+            KeyCode::PageDown if !more_row => self.move_cursor(key),
             KeyCode::Char('/') => self.editing = Some(String::new()),
             KeyCode::Enter | KeyCode::Right | KeyCode::Tab | KeyCode::PageDown if more_row => {
                 if let Some(search) = &mut self.search {
@@ -291,7 +288,6 @@ impl Selector {
                 let input = self.editing.take().expect("editing the search");
                 self.search =
                     (!input.is_empty()).then(|| Search::new(self.folder().path.clone(), input));
-                self.reset_cursor();
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -320,27 +316,40 @@ impl Selector {
     }
 
     pub(super) fn draw(&mut self, frame: &mut Frame<'_>, area: Rect, theme: Theme, loading: bool) {
-        let [heading, context, filter, body, status, help, secondary] = Layout::vertical([
+        let [heading, context, body, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(3),
         ])
         .areas(area);
         let title = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
         let muted = Style::new().fg(theme.muted);
         frame.render_widget(Paragraph::new("Select restore paths").style(title), heading);
-        let directory = &self.folder().path;
+        let directory = self.directory();
         let location = if directory.as_os_str().is_empty() {
             "/".to_owned()
         } else {
             display_path(directory)
         };
         frame.render_widget(Paragraph::new(location).style(muted), context);
+        self.draw_listing(frame, body, theme, loading);
+        self.draw_footer(frame, footer, theme, loading);
+    }
 
+    pub(super) fn draw_listing(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: Theme,
+        loading: bool,
+    ) {
+        let searching = self.editing.is_some() || self.search.is_some();
+        let [filter, body] =
+            Layout::vertical([Constraint::Length(u16::from(searching)), Constraint::Min(0)])
+                .areas(area);
+        let title = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+        let muted = Style::new().fg(theme.muted);
         let filter_text = if let Some(input) = &self.editing {
             format!("Search paths: {input}▏")
         } else if let Some(search) = &self.search {
@@ -354,26 +363,15 @@ impl Selector {
             .entries()
             .iter()
             .map(|entry| {
-                let name = if self.search.is_some() {
-                    entry.path.as_os_str()
-                } else {
-                    entry
-                        .path
-                        .file_name()
-                        .expect("a directory entry has a name")
-                };
                 let marker = self.checkmark(&entry.path);
-                let suffix = if entry.entry_type == PathEntryType::Directory {
-                    "/"
-                } else {
-                    ""
-                };
-                let label = format!("{marker} {}{suffix}", display_path(Path::new(name)));
-                ListItem::new(label)
+                ListItem::new(format!(
+                    "{marker} {}",
+                    entry_label(entry, self.search.is_some())
+                ))
             })
             .collect();
         if self.has_more() {
-            rows.push(ListItem::new("Load more…").style(title));
+            rows.push(ListItem::new("Load more entries").style(title));
         }
         if rows.is_empty() && !loading && !self.is_searching() {
             let hint = if self.search.is_some() {
@@ -383,11 +381,24 @@ impl Selector {
             };
             rows.push(ListItem::new(hint).style(muted));
         }
-        let list = List::new(rows)
-            .highlight_style(theme.selection())
-            .highlight_symbol("› ");
-        frame.render_stateful_widget(list, body, &mut self.list);
+        self.selection_mut().render(frame, body, rows, theme);
+    }
 
+    pub(super) fn draw_footer(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: Theme,
+        loading: bool,
+    ) {
+        let [status, help, secondary] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let title = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+        let muted = Style::new().fg(theme.muted);
         let count = format!("{} selected", self.selected.len());
         let status_text = if let Some(message) = &self.message {
             format!("{count}  ·  {}", visible_text(message))
@@ -409,7 +420,8 @@ impl Selector {
             } else {
                 "Esc Cancel"
             };
-            let on_more = self.has_more() && self.list.selected() == Some(self.entries().len());
+            let on_more =
+                self.has_more() && self.selection().selected() == Some(self.entries().len());
             if !self.selected.is_empty() && !on_more {
                 format!("Enter Review  ·  {back}")
             } else {

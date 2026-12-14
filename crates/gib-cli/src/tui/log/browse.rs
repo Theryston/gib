@@ -1,50 +1,34 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crossterm::event::KeyCode;
-use gib_core::{
-    DirectoryEntry, PathEntryType, Repository, RestoreSnapshot, SnapshotDirectoryPage, SnapshotId,
-};
+use gib_core::{PathEntryType, Repository, RestoreSnapshot, SnapshotDirectoryPage, SnapshotId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::widgets::ListItem;
 
-use super::super::components::{Select, message, panel};
+use super::super::components::{message, panel};
 use super::super::pointer::Pointer;
-use super::super::snapshot_directory::DirectoryPageRequest;
+use super::super::restore::Selector;
+use super::super::snapshot_directory::{DirectoryListing, DirectoryPageRequest, entry_label};
 use super::super::theme::Theme;
-use super::{Read, Target, View, Worker};
+use super::{Read, Target, Worker};
 use crate::terminal::display_path;
 
-struct Folder {
-    path: PathBuf,
-    entries: Vec<DirectoryEntry>,
-    next: Option<PathBuf>,
-    selection: Select,
-}
-
-impl Folder {
-    fn len(&self) -> usize {
-        self.entries.len() + usize::from(self.next.is_some())
-    }
-}
-
 pub(super) struct Browser {
-    pub(super) previous_view: View,
     pub(super) error: Option<String>,
     id: SnapshotId,
     repository: Repository,
     snapshot: Option<Arc<RestoreSnapshot>>,
-    folders: Vec<Folder>,
+    folders: Vec<DirectoryListing>,
     read: Option<Read<(Arc<RestoreSnapshot>, SnapshotDirectoryPage)>>,
     request: DirectoryPageRequest,
     page_size: usize,
 }
 
 impl Browser {
-    pub(super) fn new(repository: Repository, id: SnapshotId, previous_view: View) -> Self {
+    pub(super) fn new(repository: Repository, id: SnapshotId) -> Self {
         let mut browser = Self {
-            previous_view,
             error: None,
             id,
             repository,
@@ -56,6 +40,21 @@ impl Browser {
         };
         browser.start(DirectoryPageRequest::default());
         browser
+    }
+
+    pub(super) fn has_directory(&self) -> bool {
+        !self.folders.is_empty()
+    }
+
+    pub(super) fn restore_selection(&self) -> Option<(Arc<RestoreSnapshot>, Selector)> {
+        let snapshot = self.snapshot.as_ref()?;
+        if self.is_loading() || !self.has_directory() {
+            return None;
+        }
+        Some((
+            Arc::clone(snapshot),
+            Selector::from_listing(self.folders.clone(), Vec::new()),
+        ))
     }
 
     pub(super) fn is_loading(&self) -> bool {
@@ -195,20 +194,11 @@ impl Browser {
     fn apply(&mut self, page: SnapshotDirectoryPage) {
         if self.request.after.is_some() {
             if let Some(folder) = self.folders.last_mut() {
-                folder.entries.extend(page.entries);
-                folder.next = page.next;
+                folder.append(page);
             }
         } else {
-            let mut folder = Folder {
-                path: self.request.path.clone(),
-                entries: page.entries,
-                next: page.next,
-                selection: Select::default(),
-            };
-            if folder.len() != 0 {
-                folder.selection.select(Some(0));
-            }
-            self.folders.push(folder);
+            self.folders
+                .push(DirectoryListing::new(self.request.path.clone(), page));
         }
     }
 
@@ -219,26 +209,14 @@ impl Browser {
         theme: Theme,
         pointer: &mut Pointer<Target>,
     ) {
-        let border = panel(" Snapshot files ", theme, true);
-        let inner = border.inner(area);
-        frame.render_widget(border, area);
-        let [id, path, rows] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(inner);
-        message(frame, id, format!("ID {}", self.id), theme);
+        let path = self
+            .folders
+            .last()
+            .map_or(Path::new(""), |folder| folder.path.as_path());
+        let rows = snapshot_panel(frame, area, theme, self.id, path);
         let Some(folder) = self.folders.last_mut() else {
-            message(frame, path, "Path /", theme);
             return;
         };
-        message(
-            frame,
-            path,
-            format!("Path {}", shown_path(&folder.path)),
-            theme,
-        );
         self.page_size = usize::from(rows.height).max(1);
         if folder.len() == 0 {
             message(frame, rows, "Empty directory", theme);
@@ -247,15 +225,7 @@ impl Browser {
         let mut items: Vec<_> = folder
             .entries
             .iter()
-            .map(|entry| {
-                let name = entry.path.file_name().map(Path::new).unwrap_or(&entry.path);
-                let suffix = match entry.entry_type {
-                    PathEntryType::Directory => "/",
-                    PathEntryType::Symlink => " (link)",
-                    _ => "",
-                };
-                ListItem::new(format!("{}{suffix}", display_path(name)))
-            })
+            .map(|entry| ListItem::new(entry_label(entry, false)))
             .collect();
         if folder.next.is_some() {
             items.push(ListItem::new("Load more entries"));
@@ -267,6 +237,32 @@ impl Browser {
             .selection
             .target_rows(frame, rows, len, theme, pointer, Target::Entry);
     }
+}
+
+pub(super) fn snapshot_panel(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: Theme,
+    snapshot: SnapshotId,
+    directory: &Path,
+) -> Rect {
+    let border = panel(" Snapshot files ", theme, true);
+    let inner = border.inner(area);
+    frame.render_widget(border, area);
+    let [id, path, rows] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    message(frame, id, format!("ID {snapshot}"), theme);
+    message(
+        frame,
+        path,
+        format!("Path {}", shown_path(directory)),
+        theme,
+    );
+    rows
 }
 
 fn shown_path(path: &Path) -> String {

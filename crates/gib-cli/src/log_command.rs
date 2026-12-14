@@ -55,10 +55,6 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
         let target = project
             .restore_target(&project_directory)
             .unwrap_or_else(|| cwd.clone());
-        let restore = crate::tui::log::RestoreDefaults {
-            working_directory: cwd.clone(),
-            target,
-        };
         let selection = project
             .resolve_backup(&cwd, &project_directory, BackupOverrides::default())
             .map_err(invalid_storage_name)?;
@@ -68,7 +64,7 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
             storage,
             access,
             crate::tui::log::backup::Defaults::new(cwd, selection, password_file.is_some()),
-            restore,
+            target,
         );
     }
     let access = repository_access(mode, args, &storage, false)?;

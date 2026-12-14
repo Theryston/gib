@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gib_core::{
     BackupCancellation, BackupOperationId, BackupOutcome, BackupPhase, BackupProgress,
@@ -6,10 +7,10 @@ use gib_core::{
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::text::Line;
 use tokio::runtime::Runtime;
 
-use super::super::worker::Worker;
+use super::super::{super::theme::Theme, progress, worker::Worker};
 use super::recovery::Outcome;
 use crate::snapshot_command::runtime;
 use crate::terminal::size;
@@ -19,6 +20,7 @@ pub(super) struct Running {
     updates: Arc<Mutex<Option<BackupProgress>>>,
     progress: Option<BackupProgress>,
     cancel_requested: bool,
+    started: Instant,
 }
 
 impl Running {
@@ -64,6 +66,7 @@ impl Running {
             updates,
             progress: None,
             cancel_requested: false,
+            started: Instant::now(),
         })
     }
 
@@ -92,25 +95,55 @@ impl Running {
         self.worker.cancel();
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame<'_>, body: Rect) {
-        let phase = match self.progress.map(|progress| progress.phase) {
-            Some(BackupPhase::Scanning) => "Scanning source",
-            Some(BackupPhase::Storing) => "Storing data",
-            Some(BackupPhase::Publishing) => "Publishing snapshot",
-            Some(BackupPhase::Preparing) | None => "Opening repository",
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, body: Rect, theme: Theme) {
+        let phase = if self.cancel_requested {
+            "Canceling backup…"
+        } else {
+            match self.progress.map(|progress| progress.phase) {
+                Some(BackupPhase::Scanning) => "Scanning source",
+                Some(BackupPhase::Storing) => "Storing data",
+                Some(BackupPhase::Publishing) => "Publishing snapshot",
+                Some(BackupPhase::Preparing) | None => "Opening repository",
+            }
         };
-        let mut lines = vec![phase.into()];
-        if let Some(progress) = self.progress
-            && progress.phase != BackupPhase::Preparing
-        {
-            lines.push(format!("Files checked {}", progress.file_count).into());
-            lines.push(format!("Data read {}", size(progress.source_bytes_read)).into());
-            lines.push(format!("Data written {}", size(progress.uploaded_bytes)).into());
+        let mut lines = Vec::<Line<'static>>::new();
+        let mut fraction = None;
+        if let Some(state) = self.progress {
+            if state.phase == BackupPhase::Storing && state.total_work_bytes > 0 {
+                fraction = Some(state.stored_work_bytes as f64 / state.total_work_bytes as f64);
+            }
+            lines.push(
+                format!(
+                    "Files checked {}  ·  Data read {}  ·  Data written {}",
+                    state.file_count,
+                    size(state.source_bytes_read),
+                    size(state.uploaded_bytes)
+                )
+                .into(),
+            );
+            if state.phase == BackupPhase::Storing && state.total_work_bytes > 0 {
+                lines.push(
+                    format!(
+                        "{} of {} processed in this phase",
+                        size(state.stored_work_bytes),
+                        size(state.total_work_bytes)
+                    )
+                    .into(),
+                );
+            }
         }
         if self.cancel_requested {
-            lines.push("Canceling backup. Waiting for the operation to finish…".into());
+            lines.push("Waiting for the operation to finish…".into());
         }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+        progress::draw(
+            frame,
+            body,
+            theme,
+            phase,
+            fraction,
+            self.started.elapsed(),
+            lines,
+        );
     }
 }
 

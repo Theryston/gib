@@ -32,23 +32,21 @@ fn log_dashboard_reviews_and_restores_the_exact_selected_snapshot() {
     log_fixture_backup(root, "newer snapshot");
 
     terminal.click_text("S Restore");
-    terminal.wait_for_screen("Restore target");
+    terminal.wait_for_screen("Confirm restore");
     terminal.wait_for_screen(&root.join("restored").display().to_string());
-    terminal.send("\r");
-    terminal.wait_for_screen("Restore review");
     terminal.wait_for_screen(&saved);
     terminal.wait_for_screen("Entire snapshot");
     terminal.wait_for_screen("1 existing entry differs");
     terminal.wait_for_screen("readme");
     terminal.send("n");
-    terminal.wait_for_screen("Restore target");
+    terminal.wait_for_screen("S Restore");
     assert_eq!(
         fs::read(root.join("restored/readme")).unwrap(),
         b"existing copy"
     );
     assert!(!root.join("restored/folder").exists());
 
-    terminal.send("\r");
+    terminal.send("s");
     terminal.wait_for_screen("Approve overwrite");
     terminal.send("y");
     terminal.wait_for_screen("Restore complete");
@@ -70,15 +68,21 @@ fn log_dashboard_reviews_and_restores_the_exact_selected_snapshot() {
 }
 
 #[test]
-fn log_dashboard_restores_selected_paths_to_an_edited_target() {
+fn log_dashboard_restores_only_the_paths_selected_from_the_file_browser() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     register_log_storage(root);
     fs::create_dir_all(root.join("source/docs")).unwrap();
-    fs::create_dir_all(root.join("source/photos")).unwrap();
+    fs::create_dir_all(root.join("source/photos/deep")).unwrap();
     fs::write(root.join("source/docs/quarterly"), b"saved report").unwrap();
     fs::write(root.join("source/photos/print"), b"saved photo").unwrap();
+    fs::write(root.join("source/photos/deep/other"), b"nested photo").unwrap();
     fs::write(root.join("source/unselected"), b"unused").unwrap();
+    fs::write(
+        root.join("gib.toml"),
+        "[restore]\ntarget_path = 'recovered files'\n",
+    )
+    .unwrap();
     log_fixture_backup(root, "snapshot for partial restore");
 
     let mut terminal =
@@ -86,29 +90,34 @@ fn log_dashboard_restores_selected_paths_to_an_edited_target() {
             cli.current_dir(root);
         });
     terminal.wait_for_screen("snapshot for partial restore");
+    terminal.send("\x1b[C");
+    terminal.wait_for_screen("S Restore selected paths");
+    terminal.send("\x1b[B");
+    let (_, row) = terminal.text_position_on_line("photos/", |line| line.contains('›'));
     terminal.send("s");
-    terminal.wait_for_screen("Restore target");
-    terminal.wait_for_screen(&root.display().to_string());
-    terminal.send("\x01\x1b[200~recovered files\x1b[201~");
-    terminal.wait_for_screen("recovered files");
-    terminal.send("\t");
-    terminal.wait_for_screen("Select restore paths");
-    terminal.wait_for_screen("photos/");
-    terminal.send("\x1b[B ");
+    terminal.wait_for_screen("0 selected");
+    terminal.wait_for_screen("Backup dashboard");
+    terminal.wait_for_screen("Storage local");
+    terminal.wait_for_screen("Repository work");
+    terminal.wait_for_screen("Snapshot files");
+    terminal.wait_for_screen("Path /");
+    let (_, marked_row) = terminal.text_position_on_line("[ ] photos/", |line| line.contains('›'));
+    assert_eq!(row, marked_row);
+    terminal.send(" ");
     terminal.wait_for_screen("[x] photos/");
     terminal.send("/quarterly\r");
     terminal.wait_for_screen("docs/quarterly");
     terminal.send(" ");
     terminal.wait_for_screen("2 selected");
     terminal.send("\r");
-    terminal.wait_for_screen("Restore review");
+    terminal.wait_for_screen("Confirm restore");
     terminal.wait_for_screen("2 selected paths");
     terminal.wait_for_screen("recovered files");
     terminal.wait_for_screen("docs/quarterly");
     terminal.wait_for_screen("No conflicts");
     assert!(!root.join("recovered files").exists());
 
-    terminal.send("y");
+    terminal.send("\r");
     terminal.wait_for_screen("Restore complete");
     assert_eq!(
         fs::read(root.join("recovered files/docs/quarterly")).unwrap(),
@@ -118,7 +127,13 @@ fn log_dashboard_restores_selected_paths_to_an_edited_target() {
         fs::read(root.join("recovered files/photos/print")).unwrap(),
         b"saved photo"
     );
+    assert_eq!(
+        fs::read(root.join("recovered files/photos/deep/other")).unwrap(),
+        b"nested photo"
+    );
     assert!(!root.join("recovered files/unselected").exists());
+    terminal.send("\x1b");
+    terminal.wait_for_screen("S Restore selected paths");
     terminal.send("\x1b");
     terminal.wait_for_screen("snapshot for partial restore");
     terminal.send("q");
@@ -169,8 +184,10 @@ fn log_dashboard_cancels_between_files_and_returns_to_the_selected_snapshot() {
         cli.current_dir(root);
     });
     terminal.wait_for_screen("snapshot for cancellation");
-    terminal.send("s\t");
-    terminal.wait_for_screen("0-folder/");
+    terminal.send("\r");
+    terminal.wait_for_screen("S Restore selected paths");
+    terminal.send("s");
+    terminal.wait_for_screen("[ ] 0-folder/");
     let (entered, release) = server.hold_next_directory_read();
     terminal.send("\x1b[C");
     entered.recv_timeout(Duration::from_secs(4)).unwrap();
@@ -180,14 +197,17 @@ fn log_dashboard_cancels_between_files_and_returns_to_the_selected_snapshot() {
     release.send(()).unwrap();
     terminal.wait_for_screen("Empty directory");
     terminal.send("\x1b");
-    terminal.wait_for_screen("Restore target");
-    terminal.send("\r");
+    terminal.wait_for_screen("S Restore selected paths");
+    terminal.send("\x1b");
+    terminal.wait_for_screen("snapshot for cancellation");
+    terminal.send("s");
     terminal.wait_for_screen("Approve overwrite");
     let (entered, release) = server.hold_next_pack_read();
     terminal.send("y");
     entered.recv_timeout(Duration::from_secs(4)).unwrap();
     terminal.wait_for_screen("Restoring files");
     terminal.wait_for_screen("0/2 files checked");
+    terminal.wait_for_screen("0%");
 
     terminal.send("qns\x03");
     terminal.wait_for_screen("Canceling restore");

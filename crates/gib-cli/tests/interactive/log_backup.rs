@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn log_backup_reviews_changes_then_selects_the_committed_snapshot() {
+fn log_backup_uses_the_current_directory_then_selects_the_committed_snapshot() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     command(
@@ -42,7 +42,11 @@ fn log_backup_reviews_changes_then_selects_the_committed_snapshot() {
         .unwrap();
     std::fs::create_dir_all(root.join("settings")).unwrap();
     std::fs::create_dir_all(root.join("chosen/ignored")).unwrap();
-    std::fs::write(root.join("chosen/report.txt"), b"from the edited source").unwrap();
+    std::fs::write(
+        root.join("chosen/report.txt"),
+        b"from the current directory",
+    )
+    .unwrap();
     std::fs::write(root.join("chosen/ignored/file.txt"), b"project ignore").unwrap();
     std::fs::write(root.join("chosen/archive/payload"), b"storage data").unwrap();
     std::fs::write(
@@ -58,8 +62,15 @@ fn log_backup_reviews_changes_then_selects_the_committed_snapshot() {
         "--password-file",
         "password",
     ];
-    let mut terminal = Terminal::spawn_with_width(root, &args, 148, |cli| {
-        cli.current_dir(root);
+    let dashboard_args = [
+        "log",
+        "--config",
+        "../settings/backup.toml",
+        "--password-file",
+        "../password",
+    ];
+    let mut terminal = Terminal::spawn_with_width(root, &dashboard_args, 148, |cli| {
+        cli.current_dir(root.join("chosen"));
     });
     terminal.deadline = Instant::now() + Duration::from_secs(30);
     terminal.wait_for_screen("No snapshots yet");
@@ -68,21 +79,10 @@ fn log_backup_reviews_changes_then_selects_the_committed_snapshot() {
     terminal.send("hide results\r");
     terminal.wait_for_screen("N New backup");
     terminal.send("n");
-    terminal.wait_for_screen("settings/initial");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.wait_for_screen("Initial comment");
-    terminal.send("\x01chosen\t\x01Reviewed report\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.wait_for_screen(&format!("Source root {}", root.join("chosen").display()));
-    terminal.wait_for_screen("Storage local");
-    terminal.wait_for_screen("Repository key work");
-    terminal.wait_for_screen("Comment Reviewed report");
     assert_eq!(json_output(root, &args), serde_json::json!([]));
-    terminal.send("\r");
-    terminal.wait_for_screen("New backup");
-    assert_eq!(json_output(root, &args), serde_json::json!([]));
-    terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.send("y");
+    terminal.send("\x01Reviewed report\r");
     terminal.wait_for_screen("Committed snapshot");
     terminal.wait_for_screen("Author Backup Author <backup@example.org>");
     let output = json_output(root, &args);
@@ -114,7 +114,7 @@ fn log_backup_reviews_changes_then_selects_the_committed_snapshot() {
     );
     assert_eq!(
         std::fs::read(root.join("restored/report.txt")).unwrap(),
-        b"from the edited source"
+        b"from the current directory"
     );
     assert!(!root.join("restored/ignored").exists());
     assert!(!root.join("restored/archive").exists());
@@ -202,21 +202,20 @@ fn log_backup_waits_for_cooperative_cancellation_and_returns_to_history() {
     let args = ["log"];
     let before = json_output(root, &args);
     let mut terminal = Terminal::spawn_with(root, &args, |cli| {
-        cli.current_dir(root);
+        cli.current_dir(root.join("source"));
     });
     terminal.deadline = Instant::now() + Duration::from_secs(15);
     terminal.wait_for_screen("Previous backup");
     let (entered, release) = server.hold_next_pack_write();
     terminal.send("n");
-    terminal.wait_for_screen("Source root");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.send("y");
     terminal.wait_for_screen("Storing data");
+    terminal.wait_for_screen("─");
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     terminal.wait_for_screen("Files checked 1");
     terminal.send("qn\x03");
-    terminal.wait_for_screen("Canceling backup. Waiting for the operation to finish");
+    terminal.wait_for_screen("Waiting for the operation to finish");
     release.send(()).unwrap();
     terminal.wait_for_screen("Backup canceled");
     terminal.wait_for_screen("Canceled before publication.");
@@ -224,7 +223,7 @@ fn log_backup_waits_for_cooperative_cancellation_and_returns_to_history() {
     terminal.send("\x1b");
     terminal.wait_for_screen("Previous backup");
     terminal.click_text("N New backup");
-    terminal.wait_for_screen("Source root");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.send("\x1b");
     terminal.wait_for_screen("Previous backup");
     terminal.send("q");

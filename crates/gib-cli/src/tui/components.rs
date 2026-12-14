@@ -172,7 +172,7 @@ pub(super) fn message(
     );
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Select {
     state: ListState,
 }

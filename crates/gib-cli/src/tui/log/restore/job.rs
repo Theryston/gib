@@ -2,12 +2,17 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gib_core::{RestoreOutcome, RestorePhase, RestorePlan, RestoreProgress, SnapshotError};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
 
 use crate::snapshot_command::runtime;
 use crate::terminal::{display_path, size};
 
+use super::super::{super::theme::Theme, progress};
 use super::Worker;
 
 pub(super) struct RunningRestore {
@@ -15,6 +20,7 @@ pub(super) struct RunningRestore {
     latest: Arc<Mutex<Option<Activity>>>,
     activity: Option<Activity>,
     pub(super) canceling: bool,
+    started: Instant,
 }
 
 impl RunningRestore {
@@ -40,13 +46,46 @@ impl RunningRestore {
             latest,
             activity: None,
             canceling: false,
+            started: Instant::now(),
         })
     }
 
-    pub(super) fn label(&self) -> String {
-        self.activity
-            .as_ref()
-            .map_or_else(|| "Opening snapshot…".into(), Activity::label)
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, body: Rect, theme: Theme) {
+        let action = if self.canceling {
+            "Canceling restore…"
+        } else {
+            self.activity
+                .as_ref()
+                .map_or("Opening snapshot…", Activity::label)
+        };
+        let mut lines = Vec::<Line<'static>>::new();
+        let mut fraction = None;
+        if let Some(state) = &self.activity {
+            if state.total > 0 {
+                fraction = Some(state.checked as f64 / state.total as f64);
+            }
+            lines.push(
+                format!(
+                    "{}/{} files checked  ·  {} restored",
+                    state.checked,
+                    state.total,
+                    size(state.bytes)
+                )
+                .into(),
+            );
+            if let Some(path) = &state.path {
+                lines.push(display_path(path).into());
+            }
+        }
+        progress::draw(
+            frame,
+            body,
+            theme,
+            action,
+            fraction,
+            self.started.elapsed(),
+            lines,
+        );
     }
 
     pub(super) fn poll_activity(&mut self) -> bool {
@@ -67,25 +106,14 @@ struct Activity {
 }
 
 impl Activity {
-    fn label(&self) -> String {
-        let action = match self.phase {
+    fn label(&self) -> &'static str {
+        match self.phase {
             RestorePhase::Directory => "Preparing folders",
             RestorePhase::File => "Restoring files",
             RestorePhase::SymbolicLink => "Restoring links",
             RestorePhase::DirectoryMetadata => "Applying folder metadata",
             _ => "Preparing restore",
-        };
-        let mut text = format!(
-            "{action}\n{}/{} files checked · {} restored",
-            self.checked,
-            self.total,
-            size(self.bytes),
-        );
-        if let Some(path) = &self.path {
-            text.push('\n');
-            text.push_str(&display_path(path));
         }
-        text
     }
 }
 

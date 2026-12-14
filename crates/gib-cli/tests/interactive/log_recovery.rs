@@ -13,7 +13,7 @@ fn log_continues_the_same_interrupted_backup() {
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
     terminal.wait_for_screen("Storing data");
     terminal.send("\x03");
-    terminal.wait_for_screen("Canceling backup.");
+    terminal.wait_for_screen("Waiting for the operation to finish");
     release.send(()).unwrap();
     terminal.wait_for_screen("Continue backup");
 
@@ -143,9 +143,9 @@ fn log_checks_an_uncertain_first_clear_backup_with_a_password_file() {
     .unwrap();
     let unused_password = "unused-for-clear-recovery";
     std::fs::write(root.join("password"), unused_password).unwrap();
-    let args = ["log", "--password-file", "password"];
+    let args = ["log", "--password-file", "../password"];
     let mut terminal = Terminal::spawn_with_width(root, &args, 148, |cli| {
-        cli.current_dir(root);
+        cli.current_dir(root.join("source"));
     });
     terminal.deadline = Instant::now() + Duration::from_secs(12);
     terminal.wait_for_screen("N New backup");
@@ -228,7 +228,7 @@ fn set_up_repository(root: &Path, server: &s3::S3Fixture) -> Value {
 
 fn spawn_dashboard(root: &Path) -> Terminal {
     let mut terminal = Terminal::spawn_with_width(root, &["log"], 148, |cli| {
-        cli.current_dir(root);
+        cli.current_dir(root.join("source"));
     });
     terminal.deadline = Instant::now() + Duration::from_secs(20);
     terminal.wait_for_screen("Previous backup");
@@ -237,11 +237,9 @@ fn spawn_dashboard(root: &Path) -> Terminal {
 
 fn start_backup(terminal: &mut Terminal) {
     terminal.send("n");
-    terminal.wait_for_screen("Source root");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.wait_for_screen("Project default");
-    terminal.send("\t\x01Dashboard backup\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.send("y");
+    terminal.send("\x01Dashboard backup\r");
 }
 
 fn pending_backups(root: &Path) -> Vec<Value> {

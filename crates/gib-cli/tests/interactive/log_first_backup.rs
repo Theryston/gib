@@ -3,7 +3,7 @@ use super::*;
 const LOG: &[&str] = &["log"];
 
 #[test]
-fn log_dashboard_creates_its_first_clear_backup_only_after_confirmation() {
+fn log_dashboard_starts_the_first_clear_backup_on_comment_submit() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     register(root);
@@ -15,25 +15,16 @@ fn log_dashboard_creates_its_first_clear_backup_only_after_confirmation() {
     terminal.wait_for_screen("N New backup");
     assert!(!repository.exists());
     terminal.send("n");
-    terminal.wait_for_screen("New backup");
-    terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.wait_for_screen(&format!("Source root {}", root.join("source").display()));
-    terminal.wait_for_screen("Storage local");
-    terminal.wait_for_screen("Repository key work");
-    terminal.wait_for_screen("Protection Clear");
-    terminal.send("\r");
-    terminal.wait_for_screen("New backup");
+    terminal.wait_for_screen("Comment (optional)");
+    assert!(!repository.exists());
     terminal.send("\x1b");
     terminal.wait_for_screen("Repository is uninitialized");
     assert!(!repository.exists());
     assert_error(root, LOG, "repository_error");
 
     terminal.send("n");
-    terminal.wait_for_screen("New backup");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.send("y");
     terminal.wait_for_screen("Committed snapshot");
     let id = snapshot(root, LOG);
     terminal.text_position_on_line("First backup", |line| line.contains('›'));
@@ -50,10 +41,8 @@ fn log_dashboard_confirms_a_hidden_password_and_reopens_its_first_encrypted_snap
     let repository = root.join("storage/work");
     let mut terminal = open(root, LOG);
     terminal.wait_for_screen("N New backup");
-    terminal.send("n");
-    terminal.wait_for_screen("Protection Clear");
-    terminal.send("\t\t ");
-    terminal.wait_for_screen("Protection Encrypted");
+    terminal.send("e");
+    terminal.wait_for_screen("New encrypted backup");
     terminal.send("\r");
     terminal.wait_for_screen("New repository password");
     terminal.send("\r");
@@ -66,25 +55,16 @@ fn log_dashboard_confirms_a_hidden_password_and_reopens_its_first_encrypted_snap
     terminal.wait_for_screen("Passwords do not match");
     assert!(!repository.exists());
     terminal.send(&format!("{password}\r"));
-    terminal.wait_for_screen("Review backup");
-    terminal.wait_for_screen("Protection Encrypted");
-    assert!(!repository.exists());
-    terminal.send("y");
 
     terminal.wait_for_screen("Committed snapshot");
     terminal.wait_for_screen("N New backup");
     terminal.text_position_on_line("First backup", |line| line.contains('›'));
-    terminal.send("b");
+    terminal.send("\r");
     terminal.wait_for_screen("report");
     terminal.send("\x1b");
     terminal.wait_for_screen("N New backup");
     terminal.send("n");
-    terminal.wait_for_screen("New backup");
-    terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.wait_for_screen("Protection Encrypted");
-    terminal.send("\x1b");
-    terminal.wait_for_screen("New backup");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.send("\x1b");
     terminal.wait_for_screen("N New backup");
     terminal.send("q");
@@ -107,14 +87,10 @@ fn log_dashboard_uses_a_password_file_for_explicit_encrypted_creation() {
     let args = ["log", "--password-file", "password"];
     let mut terminal = open(root, &args);
     terminal.wait_for_screen("N New backup");
-    terminal.send("n");
-    terminal.wait_for_screen("Protection Clear");
-    terminal.click_text("Protection Clear");
-    terminal.wait_for_screen("Protection Encrypted");
-    terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
+    terminal.send("e");
+    terminal.wait_for_screen("New encrypted backup");
     assert!(!root.join("storage/work").exists());
-    terminal.send("y");
+    terminal.send("\r");
     terminal.wait_for_screen("Committed snapshot");
     terminal.send("q");
     assert!(terminal.finish().success(), "{}", terminal.output());
@@ -163,14 +139,12 @@ fn log_dashboard_reloads_the_winning_policy_after_concurrent_initialization() {
     register(root);
     let mut terminal = open(root, LOG);
     terminal.wait_for_screen("N New backup");
-    terminal.send("n");
-    terminal.wait_for_screen("Protection Clear");
-    terminal.send("\t\t \r");
+    terminal.send("e");
+    terminal.wait_for_screen("New encrypted backup");
+    terminal.send("\r");
     terminal.wait_for_screen("New repository password");
     terminal.send("competing-password\r");
     terminal.wait_for_screen("Confirm repository password");
-    terminal.send("competing-password\r");
-    terminal.wait_for_screen("Review backup");
 
     let storage = gib_core::Storage::local(root.join("storage/work")).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -179,7 +153,7 @@ fn log_dashboard_reloads_the_winning_policy_after_concurrent_initialization() {
     runtime
         .block_on(gib_core::Repository::init(storage))
         .unwrap();
-    terminal.send("y");
+    terminal.send("competing-password\r");
     terminal.wait_for_screen("Clear repository policy");
     assert_eq!(output(root, LOG), serde_json::json!([]));
 
@@ -187,10 +161,8 @@ fn log_dashboard_reloads_the_winning_policy_after_concurrent_initialization() {
     terminal.wait_for_screen("No snapshots yet");
     terminal.wait_for_screen("N New backup");
     terminal.send("n");
-    terminal.wait_for_screen("New backup");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.send("\r");
-    terminal.wait_for_screen("Protection Clear");
-    terminal.send("y");
     terminal.wait_for_screen("Committed snapshot");
     snapshot(root, LOG);
     terminal.send("q");
@@ -205,15 +177,13 @@ fn log_dashboard_unlocks_the_winning_concurrent_encrypted_repository() {
     register(root);
     let mut terminal = open(root, LOG);
     terminal.wait_for_screen("N New backup");
-    terminal.send("n");
-    terminal.wait_for_screen("Protection Clear");
-    terminal.send("\t\t \r");
+    terminal.send("e");
+    terminal.wait_for_screen("New encrypted backup");
+    terminal.send("\r");
     terminal.wait_for_screen("New repository password");
     let attempted = "first-initializer-password";
     terminal.send(&format!("{attempted}\r"));
     terminal.wait_for_screen("Confirm repository password");
-    terminal.send(&format!("{attempted}\r"));
-    terminal.wait_for_screen("Review backup");
 
     let password = "winning-repository-password";
     let storage = gib_core::Storage::local(root.join("storage/work")).unwrap();
@@ -226,7 +196,7 @@ fn log_dashboard_unlocks_the_winning_concurrent_encrypted_repository() {
         .block_on(gib_core::Repository::init_with_access(storage, &access))
         .unwrap();
 
-    terminal.send("y");
+    terminal.send(&format!("{attempted}\r"));
     terminal.wait_for_screen("Backup failed");
     terminal.send("\r");
     terminal.wait_for_screen("Unlock repository");
@@ -234,10 +204,8 @@ fn log_dashboard_unlocks_the_winning_concurrent_encrypted_repository() {
     terminal.send(&format!("{password}\r"));
     terminal.wait_for_screen("No snapshots yet");
     terminal.send("n");
-    terminal.wait_for_screen("New backup");
+    terminal.wait_for_screen("Comment (optional)");
     terminal.send("\r");
-    terminal.wait_for_screen("Protection Encrypted");
-    terminal.send("y");
     terminal.wait_for_screen("Committed snapshot");
     terminal.send("q");
     assert!(terminal.finish().success(), "{}", terminal.output());
@@ -250,63 +218,22 @@ fn log_dashboard_unlocks_the_winning_concurrent_encrypted_repository() {
 }
 
 #[test]
-fn log_backup_review_exposes_the_destination_and_a_long_source_in_a_short_terminal() {
+fn log_backup_can_submit_an_empty_comment_from_a_compact_modal() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
     register(root);
-    let source = format!("{}/review-source-end", "nested directory/".repeat(34));
-    std::fs::create_dir_all(root.join(&source)).unwrap();
-    std::fs::write(
-        root.join("gib.toml"),
-        format!("[repository]\nstorage='local'\nkey='work'\n[backup]\nroot_path='{source}'\n"),
-    )
-    .unwrap();
     let mut terminal = Terminal::spawn_with_size(root, LOG, (46, 11), |command| {
-        command.current_dir(root);
+        command.current_dir(root.join("source"));
     });
     terminal.wait_for_screen("N New backup");
     terminal.send("n");
-    terminal.wait_for_screen("Source root");
-    terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.wait_for_screen("Storage local");
-    terminal.wait_for_screen("Repository key work");
-    terminal.wait_for_screen("Protection Clear");
-
-    terminal.wait_for_screen("Scroll to review");
-    terminal.send("y\x1b[F");
-    terminal.wait_for_screen("review-source-end");
-    terminal.wait_for_screen("Repository key work");
-    assert!(!root.join("storage/work").exists());
-    terminal.send("y");
+    terminal.wait_for_screen("Comment (optional)");
+    terminal.wait_for_screen("Start backup");
+    terminal.send("\x01\x7f\r");
     terminal.wait_for_screen("Committed snapshot");
+    assert!(output(root, LOG)[0]["comment"].is_null());
     terminal.send("q");
     assert!(terminal.finish().success(), "{}", terminal.output());
-}
-
-#[test]
-fn log_backup_waits_for_room_to_review_the_destination_and_protection() {
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path();
-    register(root);
-    let mut terminal = Terminal::spawn_with_size(root, LOG, (46, 6), |command| {
-        command.current_dir(root);
-    });
-    terminal.wait_for_screen("N New backup");
-    terminal.send("n");
-    terminal.wait_for_screen("New backup");
-    terminal.send("\r");
-    terminal.wait_for_screen("Review backup");
-    terminal.wait_for_screen("Enlarge terminal to approve");
-    terminal.send("\x1b[Fy");
-    terminal.wait_for_screen("Enlarge terminal to approve");
-    terminal.send("\x1b");
-    terminal.wait_for_screen("New backup");
-    terminal.send("\x1b");
-    terminal.wait_for_screen("N New backup");
-    terminal.send("q");
-    assert!(terminal.finish().success(), "{}", terminal.output());
-    assert!(!root.join("storage/work").exists());
 }
 
 fn verify_unavailable(root: &Path, args: &[&str], error: &str) {
@@ -335,8 +262,18 @@ fn register(root: &Path) {
 }
 
 fn open(root: &Path, args: &[&str]) -> Terminal {
-    let mut terminal = Terminal::spawn_with_width(root, args, 128, |command| {
-        command.current_dir(root);
+    let args: Vec<_> = args
+        .iter()
+        .map(|arg| {
+            if *arg == "password" {
+                "../password"
+            } else {
+                arg
+            }
+        })
+        .collect();
+    let mut terminal = Terminal::spawn_with_width(root, &args, 128, |command| {
+        command.current_dir(root.join("source"));
     });
     terminal.deadline = Instant::now() + Duration::from_secs(25);
     terminal

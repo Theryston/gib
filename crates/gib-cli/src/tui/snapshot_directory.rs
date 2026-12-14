@@ -1,8 +1,60 @@
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gib_core::{Repository, RestoreSnapshot, SnapshotDirectoryPage, SnapshotError, SnapshotId};
+use gib_core::{
+    DirectoryEntry, PathEntryType, Repository, RestoreSnapshot, SnapshotDirectoryPage,
+    SnapshotError, SnapshotId,
+};
+
+use super::components::Select;
+use crate::terminal::display_path;
+
+#[derive(Clone)]
+pub(super) struct DirectoryListing {
+    pub(super) path: PathBuf,
+    pub(super) entries: Vec<DirectoryEntry>,
+    pub(super) next: Option<PathBuf>,
+    pub(super) selection: Select,
+}
+
+impl DirectoryListing {
+    pub(super) fn new(path: PathBuf, page: SnapshotDirectoryPage) -> Self {
+        let mut listing = Self {
+            path,
+            entries: page.entries,
+            next: page.next,
+            selection: Select::default(),
+        };
+        if listing.len() > 0 {
+            listing.selection.select(Some(0));
+        }
+        listing
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len() + usize::from(self.next.is_some())
+    }
+
+    pub(super) fn append(&mut self, page: SnapshotDirectoryPage) {
+        self.entries.extend(page.entries);
+        self.next = page.next;
+    }
+}
+
+pub(super) fn entry_label(entry: &DirectoryEntry, with_path: bool) -> String {
+    let name = if with_path {
+        &entry.path
+    } else {
+        entry.path.file_name().map(Path::new).unwrap_or(&entry.path)
+    };
+    let suffix = match entry.entry_type {
+        PathEntryType::Directory => "/",
+        PathEntryType::Symlink => " (link)",
+        _ => "",
+    };
+    format!("{}{suffix}", display_path(name))
+}
 
 pub(super) const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(64).expect("a nonempty page");
 

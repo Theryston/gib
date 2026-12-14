@@ -1,7 +1,9 @@
+use std::path::PathBuf;
 pub(crate) mod backup;
 mod browse;
 mod details;
 mod password;
+mod progress;
 mod restore;
 mod view;
 mod worker;
@@ -24,7 +26,6 @@ use crate::command::{CommandError, CommandOutput};
 use crate::log_command::read_inventory;
 use browse::Browser;
 use password::PasswordPrompt;
-pub(crate) use restore::Defaults as RestoreDefaults;
 use worker::Worker;
 
 pub(crate) fn open(
@@ -33,7 +34,7 @@ pub(crate) fn open(
     storage: Storage,
     access: RepositoryAccess,
     backup_defaults: backup::Defaults,
-    restore_defaults: RestoreDefaults,
+    restore_target: PathBuf,
 ) -> Result<CommandOutput, CommandError> {
     let mut app = App {
         name,
@@ -53,7 +54,7 @@ pub(crate) fn open(
         filter_area: Rect::ZERO,
         screen: View::Inventory,
         browser: None,
-        restore_defaults,
+        restore_target,
         restore: None,
         details_scroll: 0,
         theme: Theme::terminal(),
@@ -88,7 +89,6 @@ struct InventoryRead {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum View {
     Inventory,
-    Details,
     Browse,
     BackupResult,
 }
@@ -100,7 +100,6 @@ enum Target {
     Filter,
     FilterInput,
     ClearFilter,
-    Details,
     DetailsBody,
     Browse,
     BackupResult,
@@ -112,6 +111,7 @@ enum Target {
     Restore,
     Refresh,
     NewBackup,
+    NewEncryptedBackup,
     Back,
     Quit,
     Unlock,
@@ -135,7 +135,7 @@ struct App {
     filter_area: Rect,
     screen: View,
     browser: Option<Browser>,
-    restore_defaults: RestoreDefaults,
+    restore_target: PathBuf,
     restore: Option<restore::DashboardRestore>,
     details_scroll: u16,
     theme: Theme,
@@ -290,19 +290,12 @@ impl App {
         self.refilter(selected);
     }
 
-    fn show_details(&mut self) {
-        if self.selected().is_some() {
-            self.screen = View::Details;
-            self.details_scroll = 0;
-        }
-    }
-
     fn show_browser(&mut self) {
         if self.job.is_some() {
             return;
         }
         if let (Some(repository), Some(selected)) = (&self.repository, self.selected()) {
-            self.browser = Some(Browser::new(repository.clone(), selected.id, self.screen));
+            self.browser = Some(Browser::new(repository.clone(), selected.id));
             self.screen = View::Browse;
         }
     }
@@ -311,10 +304,20 @@ impl App {
         if self.job.is_none()
             && let (Some(repository), Some(snapshot)) = (&self.repository, self.selected())
         {
+            let selection = if self.screen == View::Browse {
+                let Some(selection) = self.browser.as_ref().and_then(Browser::restore_selection)
+                else {
+                    return;
+                };
+                Some(selection)
+            } else {
+                None
+            };
             self.restore = Some(restore::DashboardRestore::new(
                 repository.clone(),
                 snapshot.id,
-                &self.restore_defaults,
+                self.restore_target.clone(),
+                selection,
             ));
         }
     }
@@ -322,7 +325,7 @@ impl App {
     fn back(&mut self) {
         if let Some(browser) = self.browser.as_mut() {
             if browser.back() {
-                self.screen = browser.previous_view;
+                self.screen = View::Inventory;
                 self.browser = None;
             }
         } else {
@@ -336,7 +339,6 @@ impl App {
             Target::Back => self.back(),
             Target::Filter => self.filtering = !self.filtering,
             Target::ClearFilter => self.clear_filter(),
-            Target::Details => self.show_details(),
             Target::Browse => self.show_browser(),
             Target::Restore => self.show_restore(),
             Target::BackupResult if self.backup_outcome.is_some() => {
@@ -360,6 +362,10 @@ impl App {
                     None => backup::Protection::CreateClear,
                 };
                 self.backup.open_editor(protection);
+            }
+            Target::NewEncryptedBackup if self.can_initialize && self.can_start_backup() => {
+                self.backup_outcome = None;
+                self.backup.open_editor(backup::Protection::CreateEncrypted);
             }
             Target::Refresh => self.start_refresh(None),
             _ => {}
@@ -391,8 +397,8 @@ impl App {
                 self.selection.select(Some(index));
                 self.details_scroll = 0;
                 if double {
-                    self.show_details();
                     self.filtering = false;
+                    self.show_browser();
                 }
             }
             Some(Gesture::Click {
@@ -444,10 +450,9 @@ impl App {
 
 impl Screen for App {
     fn draw(&mut self, frame: &mut Frame<'_>) {
+        view::draw(self, frame);
         if let Some(restore) = self.restore.as_mut() {
             restore.draw(frame, self.theme);
-        } else {
-            view::draw(self, frame);
         }
     }
 
@@ -491,13 +496,10 @@ impl Screen for App {
         };
         match (self.screen, key.code) {
             (_, KeyCode::Char('q' | 'Q')) => self.act(Target::Quit),
-            (View::Details | View::Browse | View::BackupResult, KeyCode::Esc | KeyCode::Left) => {
+            (View::Browse | View::BackupResult, KeyCode::Esc | KeyCode::Left) => {
                 self.act(Target::Back)
             }
-            (View::Inventory | View::Details, KeyCode::Char('b' | 'B')) => self.act(Target::Browse),
-            (View::Inventory | View::Details, KeyCode::Char('s' | 'S')) => {
-                self.act(Target::Restore)
-            }
+            (View::Inventory | View::Browse, KeyCode::Char('s' | 'S')) => self.act(Target::Restore),
             (View::Browse, KeyCode::Enter | KeyCode::Right) => self.act(Target::OpenEntry),
             (View::Browse, KeyCode::Char('m' | 'M')) => self.act(Target::MoreEntries),
             (View::Browse, KeyCode::Char('r' | 'R')) => self.act(Target::RetryDirectory),
@@ -507,7 +509,7 @@ impl Screen for App {
                 }
                 true
             }
-            (View::Details | View::BackupResult, code) => {
+            (View::BackupResult, code) => {
                 self.scroll_details(code);
                 true
             }
@@ -521,7 +523,8 @@ impl Screen for App {
             (View::Inventory, KeyCode::Char('/')) => self.act(Target::Filter),
             (View::Inventory, KeyCode::Char('r' | 'R')) => self.act(Target::Refresh),
             (View::Inventory, KeyCode::Char('n' | 'N')) => self.act(Target::NewBackup),
-            (View::Inventory, KeyCode::Enter) => self.act(Target::Details),
+            (View::Inventory, KeyCode::Enter | KeyCode::Right) => self.act(Target::Browse),
+            (View::Inventory, KeyCode::Char('e' | 'E')) => self.act(Target::NewEncryptedBackup),
             (View::Inventory, KeyCode::Char('o' | 'O')) => self.act(Target::BackupResult),
             (View::Inventory, code) => {
                 self.selection

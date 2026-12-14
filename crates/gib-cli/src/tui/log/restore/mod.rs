@@ -4,140 +4,107 @@ mod view;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode};
 use gib_core::{Repository, RestorePlan, RestoreSnapshot, SnapshotDirectoryPage, SnapshotId};
-use ratatui::layout::Rect;
 
-use super::super::components::{Confirm, TextField};
 use super::super::pointer::{Gesture, Pointer};
 use super::super::restore::{PageRequest, Selector, SelectorAction};
-use super::super::snapshot_directory::DirectoryPageRequest;
 use super::{Read, Worker};
 use job::RunningRestore;
-
-#[derive(Clone)]
-pub(crate) struct Defaults {
-    pub(crate) working_directory: PathBuf,
-    pub(crate) target: PathBuf,
-}
 
 pub(super) struct DashboardRestore {
     repository: Repository,
     snapshot: SnapshotId,
-    defaults: Defaults,
-    target: TextField,
-    paths: Option<Vec<PathBuf>>,
+    target: PathBuf,
     phase: Phase,
-    error: Option<String>,
-    confirmation: Confirm,
     pointer: Pointer<Target>,
-    target_area: Rect,
     scroll: u16,
     page_size: u16,
 }
 
 enum Phase {
-    Form,
-    OpeningPaths(Read<(Arc<RestoreSnapshot>, SnapshotDirectoryPage)>),
     Selecting(Box<Selection>),
-    Planning(Read<Review>),
-    Review(Box<Review>),
+    Planning(Read<RestorePlan>),
+    Review(Box<RestorePlan>),
     Running(RunningRestore),
     Result(view::ResultView),
 }
 
-struct Review {
-    plan: RestorePlan,
-    preview: String,
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Target {
-    Input,
-    Review,
-    SelectPaths,
-    AllPaths,
     Approve,
     Back,
-    Cancel,
     Body,
 }
 
 impl DashboardRestore {
-    pub(super) fn new(repository: Repository, snapshot: SnapshotId, defaults: &Defaults) -> Self {
+    pub(super) fn new(
+        repository: Repository,
+        snapshot: SnapshotId,
+        target: PathBuf,
+        selection: Option<(Arc<RestoreSnapshot>, Selector)>,
+    ) -> Self {
+        let phase = if let Some((snapshot, selector)) = selection {
+            Phase::Selecting(Box::new(Selection {
+                snapshot,
+                selector,
+                read: None,
+            }))
+        } else {
+            Self::plan(repository.clone(), snapshot, target.clone(), None)
+        };
         Self {
             repository,
             snapshot,
-            defaults: defaults.clone(),
-            target: TextField::new(defaults.target.to_string_lossy(), false),
-            paths: None,
-            phase: Phase::Form,
-            error: None,
-            confirmation: Confirm::default(),
+            target,
+            phase,
             pointer: Pointer::new(),
-            target_area: Rect::ZERO,
             scroll: 0,
             page_size: 1,
         }
     }
 
+    pub(super) fn is_selecting(&self) -> bool {
+        matches!(self.phase, Phase::Selecting(_))
+    }
+
     pub(super) fn is_loading(&self) -> bool {
         match &self.phase {
-            Phase::OpeningPaths(_) | Phase::Planning(_) | Phase::Running(_) => true,
+            Phase::Planning(_) | Phase::Running(_) => true,
             Phase::Selecting(selection) => selection.read.is_some(),
             _ => false,
         }
     }
 
-    fn select_paths(&mut self) {
-        let repository = self.repository.clone();
-        let id = self.snapshot;
-        self.error = None;
+    fn plan(
+        repository: Repository,
+        snapshot: SnapshotId,
+        target: PathBuf,
+        paths: Option<Vec<PathBuf>>,
+    ) -> Phase {
         match Worker::read(move || async move {
-            DirectoryPageRequest::default()
-                .open_and_fetch(repository, id, None)
-                .await
-        }) {
-            Ok(worker) => self.phase = Phase::OpeningPaths(worker),
-            Err(error) => self.error = Some(format!("Could not open snapshot paths. {error}")),
-        }
-    }
-
-    fn plan(&mut self) {
-        let input = self.target.value();
-        if input.is_empty() {
-            self.error = Some("Enter a restore target.".into());
-            return;
-        }
-        let target = if input == self.defaults.target.to_string_lossy() {
-            self.defaults.target.clone()
-        } else {
-            self.defaults.working_directory.join(input)
-        };
-        let repository = self.repository.clone();
-        let id = self.snapshot;
-        let paths = self.paths.clone();
-        self.error = None;
-        match Worker::read(move || async move {
-            let plan = RestoreSnapshot::open_with_repository(repository, &id.to_string())
+            RestoreSnapshot::open_with_repository(repository, &snapshot.to_string())
                 .await?
                 .plan(target, paths)
-                .await?;
-            let preview = view::review_text(&plan);
-            Ok(Review { plan, preview })
+                .await
         }) {
-            Ok(worker) => self.phase = Phase::Planning(worker),
-            Err(error) => self.error = Some(format!("Could not plan the restore. {error}")),
+            Ok(worker) => Phase::Planning(worker),
+            Err(error) => Phase::Result(view::ResultView::failed(error.to_string())),
         }
     }
 
     fn restore(&mut self) {
-        let Phase::Review(review) = std::mem::replace(&mut self.phase, Phase::Form) else {
+        if !matches!(self.phase, Phase::Review(_)) {
             return;
+        }
+        let Phase::Review(plan) = std::mem::replace(
+            &mut self.phase,
+            Phase::Result(view::ResultView::failed("Could not start restore.".into())),
+        ) else {
+            unreachable!("review contains a restore plan");
         };
-        let plan = review.plan;
         let plan = if plan.collisions().is_empty() {
-            plan
+            *plan
         } else {
             plan.with_overwrite()
         };
@@ -149,21 +116,13 @@ impl DashboardRestore {
     }
 
     fn back(&mut self) -> bool {
-        match &mut self.phase {
-            Phase::Form | Phase::Result(_) => return false,
-            Phase::OpeningPaths(_)
-            | Phase::Selecting(_)
-            | Phase::Planning(_)
-            | Phase::Review(_) => {
-                self.phase = Phase::Form;
-                self.scroll = 0;
-            }
-            Phase::Running(job) => {
-                job.canceling = true;
-                job.worker.cancel();
-            }
+        if let Phase::Running(job) = &mut self.phase {
+            job.canceling = true;
+            job.worker.cancel();
+            true
+        } else {
+            false
         }
-        true
     }
 
     pub(super) fn interrupt(&mut self) -> bool {
@@ -173,40 +132,30 @@ impl DashboardRestore {
     pub(super) fn handle(&mut self, event: Event) -> bool {
         if let Phase::Selecting(selection) = &mut self.phase {
             match selection.handle(event) {
-                SelectorAction::Back => return self.back(),
+                SelectorAction::Back => return false,
                 SelectorAction::Review(paths) => {
-                    self.phase = Phase::Form;
-                    self.paths = Some(paths);
-                    self.plan();
+                    self.phase = Self::plan(
+                        self.repository.clone(),
+                        self.snapshot,
+                        self.target.clone(),
+                        Some(paths),
+                    );
                 }
                 SelectorAction::Read(request) => selection.start(request),
                 SelectorAction::Stay => {}
             }
             return true;
         }
-        if let Event::Mouse(event) = event {
-            match self.pointer.handle(event) {
+        if let Event::Mouse(mouse) = event {
+            match self.pointer.handle(mouse) {
                 Some(Gesture::Click {
-                    target: Some(target),
-                    at,
+                    target: Some(Target::Approve),
                     ..
-                }) => match target {
-                    Target::Input => self.target.place_cursor(self.target_area, at, true),
-                    Target::Review => self.plan(),
-                    Target::SelectPaths => self.select_paths(),
-                    Target::AllPaths => self.paths = None,
-                    Target::Approve => self.restore(),
-                    Target::Back | Target::Cancel => return self.back(),
-                    Target::Body => {}
-                },
-                Some(Gesture::Drag {
-                    target: Target::Input,
-                    from,
-                    to,
-                    began,
-                }) => {
-                    self.target.drag(self.target_area, from, to, began, true);
-                }
+                }) => self.restore(),
+                Some(Gesture::Click {
+                    target: Some(Target::Back),
+                    ..
+                }) => return self.back(),
                 Some(Gesture::Scroll {
                     target: Target::Body,
                     down,
@@ -217,51 +166,19 @@ impl DashboardRestore {
             }
             return true;
         }
-        let key = match event {
-            Event::Key(key) => Some(key),
-            _ => None,
-        };
-        let code = key.map(|key| key.code);
-        if code == Some(KeyCode::Esc) {
+        let Event::Key(key) = event else { return true };
+        if key.code == KeyCode::Esc {
             return self.back();
         }
-        match self.phase {
-            Phase::Form => match key {
-                Some(KeyEvent {
-                    code: KeyCode::Enter,
-                    ..
-                }) => self.plan(),
-                Some(KeyEvent {
-                    code: KeyCode::Tab, ..
-                }) => self.select_paths(),
-                Some(KeyEvent {
-                    code: KeyCode::BackTab,
-                    ..
-                }) => self.paths = None,
-                Some(KeyEvent {
-                    code: KeyCode::Char('a'),
-                    modifiers,
-                    ..
-                }) if modifiers.contains(KeyModifiers::CONTROL) => self.target.select_all(),
-                _ => self.target.handle(&event),
+        match &self.phase {
+            Phase::Review(plan) => match key.code {
+                KeyCode::Enter if plan.collisions().is_empty() => self.restore(),
+                KeyCode::Char('y' | 'Y') => self.restore(),
+                KeyCode::Char('n' | 'N') => return false,
+                code => self.scroll_with(code),
             },
-            Phase::Review(_) => {
-                if let Some(code) = code {
-                    match self.confirmation.handle(code) {
-                        Some(true) => self.restore(),
-                        Some(false) => return self.back(),
-                        None => self.scroll_with(code),
-                    }
-                }
-            }
-            Phase::Result(_) => {
-                if let Some(code) = code {
-                    if code == KeyCode::Enter {
-                        return false;
-                    }
-                    self.scroll_with(code);
-                }
-            }
+            Phase::Result(_) if key.code == KeyCode::Enter => return false,
+            Phase::Result(_) => self.scroll_with(key.code),
             _ => {}
         }
         true
@@ -281,48 +198,19 @@ impl DashboardRestore {
 
     pub(super) fn tick(&mut self) -> bool {
         match &mut self.phase {
-            Phase::OpeningPaths(worker) => {
-                let Some(result) = worker.poll() else {
-                    return false;
-                };
-                self.phase = match result {
-                    Ok(Ok(Some((snapshot, root)))) => Phase::Selecting(Box::new(Selection {
-                        snapshot,
-                        selector: Selector::new(root, self.paths.clone().unwrap_or_default()),
-                        read: None,
-                    })),
-                    Ok(Ok(None)) => Phase::Form,
-                    Ok(Err(error)) => {
-                        self.error = Some(format!("Could not open snapshot paths. {error}"));
-                        Phase::Form
-                    }
-                    Err(_) => {
-                        self.error = Some("The snapshot path worker failed.".into());
-                        Phase::Form
-                    }
-                };
-            }
             Phase::Selecting(selection) => return selection.tick(),
             Phase::Planning(worker) => {
                 let Some(result) = worker.poll() else {
                     return false;
                 };
-                match result {
-                    Ok(Ok(Some(review))) => {
-                        self.confirmation = Confirm::default();
-                        self.scroll = 0;
-                        self.phase = Phase::Review(Box::new(review));
-                    }
-                    Ok(Ok(None)) => self.phase = Phase::Form,
-                    Ok(Err(error)) => {
-                        self.phase = Phase::Form;
-                        self.error = Some(format!("Could not plan the restore. {error}"));
-                    }
-                    Err(_) => {
-                        self.phase = Phase::Form;
-                        self.error = Some("The restore planning worker failed.".into());
-                    }
-                }
+                self.scroll = 0;
+                self.phase = match result {
+                    Ok(Ok(Some(plan))) => Phase::Review(Box::new(plan)),
+                    Ok(Err(error)) => Phase::Result(view::ResultView::failed(error.to_string())),
+                    _ => Phase::Result(view::ResultView::failed(
+                        "Could not plan the restore.".into(),
+                    )),
+                };
             }
             Phase::Running(job) => {
                 if let Some(result) = job.worker.poll() {
@@ -333,7 +221,7 @@ impl DashboardRestore {
                     };
                     self.phase = Phase::Result(result);
                 } else {
-                    return job.poll_activity();
+                    job.poll_activity();
                 }
             }
             _ => return false,
