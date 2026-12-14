@@ -131,17 +131,17 @@ fn actions(app: &App) -> Vec<Shortcut<Target>> {
         }
         View::Browse => {
             actions.push(("Esc", "Back", Target::Back));
-            if let Some(browser) = &app.browser {
-                if !browser.is_loading() {
-                    if browser.can_open() {
-                        actions.push(("Enter", "Open", Target::OpenEntry));
-                    }
-                    if browser.has_more() {
-                        actions.push(("M", "More entries", Target::MoreEntries));
-                    }
-                    if browser.error.is_some() {
-                        actions.push(("R", "Retry directory", Target::RetryDirectory));
-                    }
+            if let Some(browser) = &app.browser
+                && !browser.is_loading()
+            {
+                if browser.can_open() {
+                    actions.push(("Enter", "Open", Target::OpenEntry));
+                }
+                if browser.has_more() {
+                    actions.push(("M", "More entries", Target::MoreEntries));
+                }
+                if browser.error.is_some() {
+                    actions.push(("R", "Retry directory", Target::RetryDirectory));
                 }
             }
         }
