@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use time::{UtcOffset, format_description::well_known::Rfc3339};
 
 use crate::command::{CommandError, CommandOutput};
-use crate::credentials::repository_access;
+use crate::credentials::{PASSWORD_FILE, repository_access};
 use crate::mode::Mode;
 use crate::project_config;
 use crate::snapshot_command::{
@@ -63,7 +63,11 @@ pub(crate) fn log(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Comman
             key,
             storage,
             access,
-            crate::tui::log::backup::Defaults::new(cwd, selection),
+            crate::tui::log::backup::Defaults::new(
+                cwd,
+                selection,
+                args.get_one::<PathBuf>(PASSWORD_FILE).is_some(),
+            ),
             restore,
         );
     }

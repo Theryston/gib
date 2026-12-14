@@ -185,6 +185,9 @@ fn draw_list(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     if app.visible.is_empty() {
         let hint = match (app.repository.is_some(), app.snapshots.is_empty()) {
             (false, _) if app.job.is_some() => return,
+            (false, _) if app.can_initialize && app.error.is_none() => {
+                "Repository is uninitialized"
+            }
             (false, _) => "Snapshot history unavailable",
             (true, true) => "No snapshots yet",
             (true, false) => "No matching snapshots",

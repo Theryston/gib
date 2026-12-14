@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, MouseEvent};
 use gib_core::{
-    Repository, RepositoryAccess, RepositoryKey, SnapshotError, SnapshotId, SnapshotSummary,
-    Storage,
+    Repository, RepositoryAccess, RepositoryKey, RepositoryProtection, SnapshotError, SnapshotId,
+    SnapshotSummary, Storage,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -37,8 +37,11 @@ pub(crate) fn open(
         name,
         key,
         storage,
+        initial_access: access.clone(),
         access,
         repository: None,
+        can_initialize: false,
+        first_backup_started: false,
         snapshots: Vec::new(),
         visible: Vec::new(),
         selection: Select::default(),
@@ -64,7 +67,10 @@ pub(crate) fn open(
 }
 
 type Read<T> = Worker<Result<Option<T>, SnapshotError>>;
-type Inventory = (Repository, Vec<SnapshotSummary>);
+enum Inventory {
+    Initialized(Repository, Vec<SnapshotSummary>),
+    Uninitialized,
+}
 
 struct InventoryRead {
     worker: Read<Inventory>,
@@ -104,8 +110,11 @@ struct App {
     name: String,
     key: RepositoryKey,
     storage: Storage,
+    initial_access: RepositoryAccess,
     access: RepositoryAccess,
     repository: Option<Repository>,
+    can_initialize: bool,
+    first_backup_started: bool,
     snapshots: Vec<SnapshotSummary>,
     visible: Vec<usize>,
     selection: Select,
@@ -159,7 +168,9 @@ impl App {
     }
 
     fn can_start_backup(&self) -> bool {
-        self.repository.is_some() && self.job.is_none()
+        (self.repository.is_some() || self.can_initialize)
+            && self.job.is_none()
+            && self.error.is_none()
     }
 
     fn start_refresh(&mut self, preferred: Option<SnapshotId>) {
@@ -170,7 +181,16 @@ impl App {
         self.backup_committed = preferred.is_some();
         let storage = self.storage.clone();
         let access = self.access.clone();
-        match Worker::read(move || async move { read_inventory(storage, &access).await }) {
+        let initial_access = self.initial_access.clone();
+        match Worker::read(move || async move {
+            let access = match Repository::protection(&storage).await? {
+                RepositoryProtection::Uninitialized => return Ok(Inventory::Uninitialized),
+                RepositoryProtection::Clear => &initial_access,
+                RepositoryProtection::Encrypted => &access,
+            };
+            let (repository, snapshots) = read_inventory(storage, access).await?;
+            Ok(Inventory::Initialized(repository, snapshots))
+        }) {
             Ok(worker) => self.job = Some(InventoryRead { worker, preferred }),
             Err(error) => self.inventory_error(preferred, error),
         }
@@ -178,8 +198,15 @@ impl App {
 
     fn show_inventory(&mut self, result: Inventory, preferred: Option<SnapshotId>) {
         let selected = preferred.or_else(|| self.selected().map(|snapshot| snapshot.id));
-        let (repository, snapshots) = result;
-        self.repository = Some(repository);
+        let (repository, snapshots) = match result {
+            Inventory::Initialized(repository, snapshots) => (Some(repository), snapshots),
+            Inventory::Uninitialized => (None, Vec::new()),
+        };
+        self.can_initialize = repository.is_none();
+        if !repository.as_ref().is_some_and(Repository::is_encrypted) {
+            self.access = self.initial_access.clone();
+        }
+        self.repository = repository;
         self.snapshots = snapshots;
         self.refilter(selected);
         if let Some(id) = preferred
@@ -272,7 +299,12 @@ impl App {
             }
             Target::NewBackup if self.can_start_backup() => {
                 self.backup_committed = false;
-                self.backup.open_editor();
+                let protection = match &self.repository {
+                    Some(repository) if repository.is_encrypted() => backup::Protection::Encrypted,
+                    Some(_) => backup::Protection::Clear,
+                    None => backup::Protection::CreateClear,
+                };
+                self.backup.open_editor(protection);
             }
             Target::Refresh => self.start_refresh(None),
             _ => {}
@@ -372,7 +404,11 @@ impl Screen for App {
             return true;
         }
         if self.backup.is_open() {
-            self.backup.handle(event, &self.storage, &self.access);
+            self.backup.handle(event, &self.storage, &mut self.access);
+            self.first_backup_started |= self.can_initialize && self.backup.is_running();
+            if !self.backup.is_open() && std::mem::take(&mut self.first_backup_started) {
+                self.start_refresh(None);
+            }
             return true;
         }
         if let Event::Mouse(event) = event {
@@ -464,6 +500,7 @@ impl Screen for App {
                 backup::Update::Unchanged => false,
                 backup::Update::Redraw => true,
                 backup::Update::Committed(id) => {
+                    self.first_backup_started = false;
                     self.start_refresh(Some(id));
                     true
                 }

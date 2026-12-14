@@ -46,10 +46,10 @@ pub(crate) fn repository_access(
     .with_custom_confirmation_message("Confirm repository password")
     .with_render_config(prompt_render())
     .with_validator(|input: &str| {
-        Ok(if valid_length(input.len()) {
+        Ok(if valid_password_length(input.len()) {
             Validation::Valid
         } else {
-            Validation::Invalid(length_error().into())
+            Validation::Invalid(password_length_error().into())
         })
     });
     let prompt = if creating {
@@ -84,16 +84,16 @@ fn read_password_file(path: &Path) -> Result<Vec<u8>, CommandError> {
             bytes.pop();
         }
     }
-    if !valid_length(bytes.len()) {
-        return Err(CommandError::Usage(length_error()));
+    if !valid_password_length(bytes.len()) {
+        return Err(CommandError::Usage(password_length_error()));
     }
     Ok(std::mem::take(&mut bytes))
 }
 
-fn valid_length(length: usize) -> bool {
+pub(crate) fn valid_password_length(length: usize) -> bool {
     (1..=MAX_PASSWORD_SIZE).contains(&length)
 }
 
-fn length_error() -> String {
+pub(crate) fn password_length_error() -> String {
     format!("A repository password must contain 1 to {MAX_PASSWORD_SIZE} bytes")
 }

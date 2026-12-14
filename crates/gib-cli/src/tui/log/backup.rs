@@ -1,3 +1,4 @@
+mod password;
 mod running;
 
 use std::path::PathBuf;
@@ -19,18 +20,21 @@ use crate::preferences::Preferences;
 use crate::snapshot_command::{backup_request, runtime};
 use crate::storage_command;
 use crate::terminal::{display_path, visible_text};
+use password::NewPassword;
 use running::{Failure, Running};
 
 pub(crate) struct Defaults {
     cwd: PathBuf,
     selection: Arc<BackupSelection>,
+    password_file: bool,
 }
 
 impl Defaults {
-    pub(crate) fn new(cwd: PathBuf, selection: BackupSelection) -> Self {
+    pub(crate) fn new(cwd: PathBuf, selection: BackupSelection, password_file: bool) -> Self {
         Self {
             cwd,
             selection: Arc::new(selection),
+            password_file,
         }
     }
 }
@@ -43,6 +47,7 @@ pub(super) enum Update {
 
 enum Step {
     Edit(Form),
+    Password(Form, Input, NewPassword),
     Review(Review),
     Running(Running),
     Outcome(Failure),
@@ -52,7 +57,9 @@ enum Step {
 enum Target {
     Source,
     Comment,
+    Protection,
     Review,
+    SetPassword,
     Edit,
     Run,
     Cancel,
@@ -74,8 +81,8 @@ impl DashboardBackup {
         }
     }
 
-    pub(super) fn open_editor(&mut self) {
-        self.step = Some(Step::Edit(Form::new(&self.defaults.selection)));
+    pub(super) fn open_editor(&mut self, protection: Protection) {
+        self.step = Some(Step::Edit(Form::new(&self.defaults.selection, protection)));
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -95,7 +102,12 @@ impl DashboardBackup {
         }
     }
 
-    pub(super) fn handle(&mut self, event: Event, storage: &Storage, access: &RepositoryAccess) {
+    pub(super) fn handle(
+        &mut self,
+        event: Event,
+        storage: &Storage,
+        access: &mut RepositoryAccess,
+    ) {
         let click = match event {
             Event::Mouse(mouse) => match self.pointer.handle(mouse) {
                 Some(Gesture::Click {
@@ -116,19 +128,36 @@ impl DashboardBackup {
             Some(Step::Edit(mut form)) => match (target, code) {
                 (Some(Target::Back), _) | (_, Some(KeyCode::Esc)) => None,
                 (Some(Target::Review), _) | (_, Some(KeyCode::Enter)) => {
-                    if let Some(input) = form.read(&self.defaults) {
-                        Some(Step::Review(Review {
-                            form,
-                            input,
-                            confirm: Confirm::default(),
-                        }))
-                    } else {
-                        Some(Step::Edit(form))
+                    match form.read(&self.defaults) {
+                        Some(input)
+                            if form.protection == Protection::CreateEncrypted
+                                && form.password.is_none()
+                                && !self.defaults.password_file =>
+                        {
+                            Some(Step::Password(form, input, NewPassword::default()))
+                        }
+                        Some(input) => Some(Step::review(form, input)),
+                        None => Some(Step::Edit(form)),
                     }
                 }
                 _ => {
                     form.edit(&event, click);
                     Some(Step::Edit(form))
+                }
+            },
+            Some(Step::Password(mut form, input, mut prompt)) => match (target, code) {
+                (Some(Target::Back), _) | (_, Some(KeyCode::Esc)) => Some(Step::Edit(form)),
+                (Some(Target::SetPassword), _) | (_, Some(KeyCode::Enter)) => {
+                    if let Some(password) = prompt.submit() {
+                        form.password = Some(password);
+                        Some(Step::review(form, input))
+                    } else {
+                        Some(Step::Password(form, input, prompt))
+                    }
+                }
+                _ => {
+                    prompt.edit(event);
+                    Some(Step::Password(form, input, prompt))
                 }
             },
             Some(Step::Review(mut review)) => {
@@ -138,7 +167,18 @@ impl DashboardBackup {
                     _ => code.and_then(|key| review.confirm.handle(key)),
                 };
                 match decision {
-                    Some(true) => Some(self.start(review.input, storage.clone(), access.clone())),
+                    Some(true) => {
+                        if let Some(password) = review.form.password {
+                            *access = password;
+                        }
+                        let access = access.clone();
+                        let access = if review.form.protection == Protection::CreateEncrypted {
+                            access.encrypt_on_creation()
+                        } else {
+                            access
+                        };
+                        Some(self.start(review.input, storage.clone(), access))
+                    }
                     Some(false) => Some(Step::Edit(review.form)),
                     None => Some(Step::Review(review)),
                 }
@@ -234,6 +274,13 @@ impl DashboardBackup {
                     ("Esc", "Back", Target::Back),
                 ],
             ),
+            Step::Password(_, _, prompt) => (
+                prompt.label(),
+                &[
+                    ("Enter", "Continue", Target::SetPassword),
+                    ("Esc", "Edit", Target::Back),
+                ],
+            ),
             Step::Review(review) if review.confirm.accepts() => (
                 "Review backup",
                 &[
@@ -266,11 +313,13 @@ impl DashboardBackup {
         frame.render_widget(border, panel_area);
         match step {
             Step::Edit(form) => form.draw(frame, body, theme, &mut self.pointer),
+            Step::Password(_, _, prompt) => prompt.draw(frame, body, theme),
             Step::Review(review) => {
                 let mut lines = vec![
                     format!("Source root {}", display_path(&review.input.source)).into(),
                     format!("Storage {}", visible_text(storage)).into(),
                     format!("Repository key {key}").into(),
+                    format!("Protection {}", review.form.protection.label()).into(),
                 ];
                 if let Some(comment) = &review.input.comment {
                     lines.push(format!("Comment {}", visible_text(comment)).into());
@@ -288,6 +337,37 @@ impl DashboardBackup {
     }
 }
 
+impl Step {
+    fn review(form: Form, input: Input) -> Self {
+        Self::Review(Review {
+            form,
+            input,
+            confirm: Confirm::default(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Protection {
+    Clear,
+    Encrypted,
+    CreateClear,
+    CreateEncrypted,
+}
+
+impl Protection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Clear | Self::CreateClear => "Clear",
+            Self::Encrypted | Self::CreateEncrypted => "Encrypted",
+        }
+    }
+
+    fn can_change(self) -> bool {
+        matches!(self, Self::CreateClear | Self::CreateEncrypted)
+    }
+}
+
 struct Input {
     source: PathBuf,
     comment: Option<String>,
@@ -300,20 +380,24 @@ struct Review {
 }
 
 struct Form {
+    protection: Protection,
+    password: Option<RepositoryAccess>,
     source: TextField,
     comment: TextField,
-    comment_focused: bool,
+    focus: Target,
     source_area: Rect,
     comment_area: Rect,
     missing_source: bool,
 }
 
 impl Form {
-    fn new(selection: &BackupSelection) -> Self {
+    fn new(selection: &BackupSelection, protection: Protection) -> Self {
         Self {
+            protection,
+            password: None,
             source: TextField::new(selection.source.to_string_lossy(), false),
             comment: TextField::new(selection.message.as_deref().unwrap_or_default(), false),
-            comment_focused: false,
+            focus: Target::Source,
             source_area: Rect::ZERO,
             comment_area: Rect::ZERO,
             missing_source: false,
@@ -324,7 +408,7 @@ impl Form {
         let text = self.source.value();
         self.missing_source = text.is_empty();
         if self.missing_source {
-            self.comment_focused = false;
+            self.focus = Target::Source;
             return None;
         }
         // Keep the original native path when accepting a prefilled, non-UTF-8 source.
@@ -341,37 +425,73 @@ impl Form {
     }
 
     fn edit(&mut self, event: &Event, click: Option<(Target, Position)>) {
-        if let Some((target @ (Target::Source | Target::Comment), at)) = click {
-            self.comment_focused = target == Target::Comment;
-            let area = if self.comment_focused {
-                self.comment_area
-            } else {
-                self.source_area
-            };
-            self.field().place_cursor(area, at, true);
-            return;
-        }
-        match event {
-            Event::Key(key) if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) => {
-                self.comment_focused = !self.comment_focused;
+        match (click, event) {
+            (Some((target @ (Target::Source | Target::Comment), at)), _) => {
+                self.focus = target;
+                let area = if target == Target::Source {
+                    self.source_area
+                } else {
+                    self.comment_area
+                };
+                if let Some(field) = self.field() {
+                    field.place_cursor(area, at, true);
+                }
             }
-            Event::Key(key)
-                if key.code == KeyCode::Char('a')
-                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                self.field().select_all();
+            (Some((Target::Protection, _)), _) => {
+                self.focus = Target::Protection;
+                self.change_protection();
             }
-            _ => self.field().handle(event),
+            (_, Event::Key(key)) if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) => {
+                self.move_focus(key.code == KeyCode::BackTab);
+            }
+            (_, Event::Key(key)) if self.focus == Target::Protection => {
+                if matches!(
+                    key.code,
+                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                ) {
+                    self.change_protection();
+                }
+            }
+            _ => {
+                if let Some(field) = self.field() {
+                    if let Event::Key(key) = event
+                        && key.code == KeyCode::Char('a')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        field.select_all();
+                    } else {
+                        field.handle(event);
+                    }
+                }
+            }
         }
         self.missing_source &= self.source.value().is_empty();
     }
 
-    fn field(&mut self) -> &mut TextField {
-        if self.comment_focused {
-            &mut self.comment
-        } else {
-            &mut self.source
+    fn move_focus(&mut self, backwards: bool) {
+        self.focus = match (self.focus, backwards) {
+            (Target::Source, true) if self.protection.can_change() => Target::Protection,
+            (Target::Comment, false) if self.protection.can_change() => Target::Protection,
+            (Target::Source, _) | (Target::Protection, true) => Target::Comment,
+            _ => Target::Source,
+        };
+    }
+
+    fn field(&mut self) -> Option<&mut TextField> {
+        match self.focus {
+            Target::Source => Some(&mut self.source),
+            Target::Comment => Some(&mut self.comment),
+            _ => None,
         }
+    }
+
+    fn change_protection(&mut self) {
+        self.protection = match self.protection {
+            Protection::CreateClear => Protection::CreateEncrypted,
+            Protection::CreateEncrypted => Protection::CreateClear,
+            existing => existing,
+        };
+        self.password = None;
     }
 
     fn draw(
@@ -381,11 +501,19 @@ impl Form {
         theme: Theme,
         pointer: &mut Pointer<Target>,
     ) {
-        let [source_label, source, comment_label, comment, hint] = Layout::vertical([
+        let [
+            source_label,
+            source,
+            comment_label,
+            comment,
+            hint,
+            protection,
+        ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(u16::from(self.missing_source)),
             Constraint::Min(0),
         ])
         .areas(area);
@@ -395,15 +523,37 @@ impl Form {
             frame,
             source,
             theme,
-            !self.comment_focused,
+            self.focus == Target::Source,
             "Path to back up",
         );
         self.comment
-            .render(frame, comment, theme, self.comment_focused, "");
+            .render(frame, comment, theme, self.focus == Target::Comment, "");
         self.source_area = source;
         self.comment_area = comment;
         pointer.add(source_label.union(source), Target::Source);
         pointer.add(comment_label.union(comment), Target::Comment);
+        if self.protection.can_change() {
+            let row = Rect::new(
+                protection.x,
+                protection.y,
+                protection.width,
+                protection.height.min(1),
+            );
+            let style = if self.focus == Target::Protection {
+                Style::new().fg(theme.text).bg(theme.selected)
+            } else {
+                Style::new().fg(theme.muted)
+            };
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Protection {}  [Space to change]",
+                    self.protection.label()
+                ))
+                .style(style),
+                row,
+            );
+            pointer.add(row, Target::Protection);
+        }
         if self.missing_source {
             frame.render_widget(
                 Paragraph::new("Enter a source root.").style(Style::new().fg(theme.danger)),
