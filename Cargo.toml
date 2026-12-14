@@ -13,4 +13,5 @@ readme = "README.md"
 [workspace.dependencies]
 gib-core = { path = "crates/gib-core", version = "0.1.0" }
 tempfile = "3"
+time = "0.3"
 tokio = { version = "1", features = ["rt"] }

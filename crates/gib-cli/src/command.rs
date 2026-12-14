@@ -57,6 +57,7 @@ pub(crate) fn run(
         }),
         "backup" => crate::snapshot_command::backup(mode, matches),
         "restore" => crate::restore_command::restore(mode, matches),
+        "log" => crate::log_command::log(mode, matches),
         "storage" => crate::storage_command::run(mode, matches),
         _ => unreachable!("unknown parsed command: {name}"),
     }
@@ -71,6 +72,7 @@ pub(crate) enum CommandOutput {
     SnapshotCommitted(BackupOutcome),
     PendingBackups(PendingBackups),
     SnapshotRestored(RestoreOutcome),
+    SnapshotInventory(Vec<serde_json::Value>),
     TuiClosed,
 }
 

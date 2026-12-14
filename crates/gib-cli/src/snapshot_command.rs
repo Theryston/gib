@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use gib_core::storage::{StorageRegistration, StorageRegistrationError};
+use gib_core::storage::{StorageRegistration, StorageRegistrationError, canonical_storage_name};
 use gib_core::{
     BackupCancellation, BackupExclusion, BackupOverrides, BackupRequest, BackupSize,
-    BackupTuningOverrides, ContinueBackupRequest, RepositoryKey, SnapshotError, Storage,
+    BackupTuningOverrides, ContinueBackupRequest, ProjectConfig, RepositoryKey, SnapshotError,
+    Storage,
 };
 
 use crate::command::{CommandError, CommandOutput};
@@ -351,6 +352,45 @@ pub(crate) fn backup(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Com
         ),
     ))?;
     Ok(CommandOutput::SnapshotCommitted(outcome))
+}
+
+pub(crate) fn resolve_query_repository(
+    mode: Mode,
+    command: &str,
+    args: &ArgMatches,
+    project: &ProjectConfig,
+    cwd: &Path,
+) -> Result<(String, RepositoryKey, Storage), CommandError> {
+    let key = project
+        .resolve_repository_key(args.get_one::<RepositoryKey>("key"), cwd)
+        .ok_or_else(|| {
+            CommandError::Usage(
+            "The working directory name cannot be used as a repository key. Specify --key <KEY>."
+                .to_owned(),
+        )
+        })?;
+    let registrations = storage_command::registrations(&Preferences::discover()?)?;
+    let name = match args
+        .get_one::<String>("storage")
+        .map(String::as_str)
+        .or_else(|| project.storage())
+    {
+        Some(name) => canonical_storage_name(name).map_err(invalid_storage_name)?,
+        None if mode.can_prompt() && registrations.is_empty() => {
+            return Err(StorageRegistrationError::NoRegistrations.into());
+        }
+        None => mode.select(
+            "Select storage",
+            command,
+            "--storage <NAME>",
+            registrations
+                .iter()
+                .map(|item| item.name().to_owned())
+                .collect(),
+        )?,
+    };
+    let storage = select_repository(&registrations, &name, &key)?;
+    Ok((name, key, storage))
 }
 
 pub(crate) fn invalid_storage_name(error: StorageRegistrationError) -> CommandError {

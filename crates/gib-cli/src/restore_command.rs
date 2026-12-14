@@ -6,21 +6,18 @@ use std::path::{Path, PathBuf};
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use gib_core::storage::{StorageRegistrationError, canonical_storage_name};
 use gib_core::{
-    Repository, RepositoryKey, RestoreOutcome, RestorePlan, RestoreSnapshot, SnapshotError,
-    SnapshotSummary,
+    Repository, RestoreOutcome, RestorePlan, RestoreSnapshot, SnapshotError, SnapshotSummary,
 };
 use inquire::{Confirm, InquireError};
 
 use crate::command::{CommandError, CommandOutput};
 use crate::credentials::repository_access;
 use crate::mode::Mode;
-use crate::preferences::Preferences;
 use crate::snapshot_command::{
-    invalid_storage_name, path, repository_command, run, select_repository, skip_project_config,
+    path, repository_command, resolve_query_repository, run, skip_project_config,
 };
-use crate::{project_config, storage_command, terminal};
+use crate::{project_config, terminal};
 
 const BARE_ONLY: &str = "\0";
 
@@ -126,35 +123,7 @@ pub(crate) fn restore(mode: Mode, args: &ArgMatches) -> Result<CommandOutput, Co
         .get_one::<PathBuf>("target-path")
         .map(|path| cwd.join(path))
         .unwrap_or_else(|| cwd.clone());
-    let key = project
-        .resolve_repository_key(args.get_one::<RepositoryKey>("key"), &cwd)
-        .ok_or_else(|| {
-            CommandError::Usage(
-            "The working directory name cannot be used as a repository key. Specify --key <KEY>."
-                .to_owned(),
-        )
-        })?;
-    let registrations = storage_command::registrations(&Preferences::discover()?)?;
-    let name = match args
-        .get_one::<String>("storage")
-        .map(String::as_str)
-        .or_else(|| project.storage())
-    {
-        Some(name) => canonical_storage_name(name).map_err(invalid_storage_name)?,
-        None if mode.can_prompt() && registrations.is_empty() => {
-            return Err(StorageRegistrationError::NoRegistrations.into());
-        }
-        None => mode.select(
-            "Select storage",
-            "restore",
-            "--storage <NAME>",
-            registrations
-                .iter()
-                .map(|item| item.name().to_owned())
-                .collect(),
-        )?,
-    };
-    let storage = select_repository(&registrations, &name, &key)?;
+    let (_, _, storage) = resolve_query_repository(mode, "restore", args, &project, &cwd)?;
     let access = repository_access(mode, args, &storage, false)?;
     let repository = run(async { Ok(Repository::open_with_access(storage, &access).await?) })?;
     drop(access);

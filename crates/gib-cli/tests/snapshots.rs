@@ -2,7 +2,10 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+#[path = "../../gib-core/tests/support/clear_snapshot.rs"]
+mod clear_snapshot;
 
 #[test]
 fn backs_up_and_restores_a_local_snapshot_across_cli_processes() {
@@ -45,6 +48,129 @@ fn backs_up_and_restores_a_local_snapshot_across_cli_processes() {
     );
     assert!(!selected.join("summary").exists());
     assert!(!selected.join("empty").exists());
+}
+
+#[test]
+fn logs_committed_snapshots_as_one_json_event_using_project_defaults() {
+    let fixture = Fixture::new();
+    let source = fixture.root().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        fixture.root().join("gib.toml"),
+        "[repository]\nstorage = 'local'\nkey = 'work'\n[backup]\nroot_path = 'source'\n",
+    )
+    .unwrap();
+    let legacy = success(
+        fixture
+            .command()
+            .args(["backup", "--comment", "Older backup"])
+            .output()
+            .unwrap(),
+    );
+    let empty = fixture.backup();
+    fs::write(source.join("report"), b"daily report").unwrap();
+    let second = success(
+        fixture
+            .command()
+            .args(["backup", "--comment", "Second backup"])
+            .output()
+            .unwrap(),
+    );
+    let newest = success(
+        fixture
+            .restore("latest", &fixture.root().join("target"))
+            .output()
+            .unwrap(),
+    );
+    fs::remove_dir_all(source).unwrap();
+    clear_snapshot::edit_manifest(&fixture.root().join("storage/work"), 1, |manifest| {
+        let fields = manifest.as_object_mut().unwrap();
+        fields.remove("created_at");
+        fields.remove("logical_bytes");
+    });
+
+    let snapshots = success(fixture.command().arg("log").output().unwrap());
+    let entries = snapshots.as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[2],
+        json!({
+            "snapshot_id": legacy["snapshot_id"],
+            "comment": "Older backup",
+            "created_at": null,
+            "logical_bytes": null,
+        }),
+    );
+    for (entry, id, comment, bytes) in [
+        (
+            &entries[0],
+            &second["snapshot_id"],
+            json!("Second backup"),
+            12,
+        ),
+        (&entries[1], &empty["snapshot_id"], Value::Null, 0),
+    ] {
+        let date = entry["created_at"].as_str().unwrap();
+        assert!(date.ends_with('Z'));
+        assert!(
+            time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)
+                .is_ok()
+        );
+        assert_eq!(
+            entry,
+            &json!({
+                "snapshot_id": id,
+                "comment": comment,
+                "created_at": date,
+                "logical_bytes": bytes,
+            }),
+        );
+    }
+    assert_eq!(entries[0]["snapshot_id"], newest["snapshot_id"]);
+}
+
+#[test]
+fn log_distinguishes_empty_uninitialized_and_corrupt_repositories() {
+    let fixture = Fixture::new();
+    let root = fixture.root().join("storage/work");
+    assert_eq!(
+        log_error(fixture.log().output().unwrap()),
+        "repository_error"
+    );
+    assert!(!root.exists());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(gib_core::Repository::init(
+            gib_core::Storage::local(&root).unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(success(fixture.log().output().unwrap()), json!([]));
+
+    fs::create_dir(fixture.root().join("source")).unwrap();
+    fixture.backup();
+    let manifest = fs::read_dir(&root)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("snapshot-"))
+        .unwrap();
+    fs::write(manifest.path(), b"corrupt manifest").unwrap();
+    assert_eq!(
+        log_error(fixture.log().output().unwrap()),
+        "snapshot_integrity_error"
+    );
+}
+
+fn log_error(output: Output) -> String {
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    let event: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(event["type"], "error");
+    event["data"]["code"].as_str().unwrap().to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -246,12 +372,36 @@ fn encrypted_repository_unlocks_across_cli_processes_without_persisting_paths() 
         assert!(!bytes.windows(secret.len()).any(|window| window == secret));
     }
 
+    assert_eq!(
+        log_error(fixture.log().output().unwrap()),
+        "repository_password_required"
+    );
+    let inventory = success(
+        fixture
+            .log()
+            .args(["--password-file", "password"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(inventory[0]["snapshot_id"], backup["snapshot_id"]);
+    assert_eq!(inventory[0]["logical_bytes"], contents.len());
+
     let missing_target = fixture.root().join("missing");
     let missing = fixture.restore("latest", &missing_target).output().unwrap();
     assert!(!missing.status.success());
     assert!(!missing_target.exists());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("--password-file"));
     fs::write(fixture.root().join("incorrect"), "wrong-private-password").unwrap();
+    assert_eq!(
+        log_error(
+            fixture
+                .log()
+                .args(["--password-file", "incorrect"])
+                .output()
+                .unwrap(),
+        ),
+        "repository_authentication_failed"
+    );
     let wrong = fixture
         .restore("latest", &missing_target)
         .args(["--password-file", "incorrect"])
@@ -325,6 +475,12 @@ impl Fixture {
                 .output()
                 .unwrap(),
         )
+    }
+
+    fn log(&self) -> Command {
+        let mut command = self.command();
+        command.args(["log", "--no-config", "--storage", "local", "--key", "work"]);
+        command
     }
 
     fn restore(&self, reference: &str, target: &Path) -> Command {

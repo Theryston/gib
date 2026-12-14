@@ -383,7 +383,31 @@ fn restores_full_and_selected_s3_snapshots_in_fresh_cli_processes() {
 
     let backup = success(s3_backup(home.path()).output().unwrap());
     let id = backup["snapshot_id"].as_str().unwrap();
-    server.bucket.lock().unwrap().write_conditions = WriteConditions::Rejected;
+    let requests_before_log = {
+        let mut bucket = server.bucket.lock().unwrap();
+        bucket.write_conditions = WriteConditions::Rejected;
+        bucket.requests.len()
+    };
+    let inventory = success(
+        gib(home.path(), "json")
+            .args(["log", "--no-config", "-s", "casa", "-k", "work"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(inventory.as_array().unwrap().len(), 1);
+    assert_eq!(inventory[0]["snapshot_id"], id);
+    assert_eq!(inventory[0]["logical_bytes"], 27);
+    assert!(
+        server.bucket.lock().unwrap().requests[requests_before_log..]
+            .iter()
+            .all(|(method, key)| {
+                matches!(method.as_str(), "GET" | "HEAD")
+                    && [".gib-repository", "generation-", "snapshot-"]
+                        .iter()
+                        .any(|name| key.contains(name))
+            })
+    );
+
     let full = success(s3_restore(home.path(), id, "full").output().unwrap());
     assert_eq!(full["snapshot_id"], id);
     assert_eq!(full["repository_id"], backup["repository_id"]);

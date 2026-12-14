@@ -309,6 +309,8 @@ pub(super) async fn publish(
                     operation_id: Some(provenance.operation),
                     author: provenance.author,
                     message: provenance.message,
+                    created_at: Some(time::OffsetDateTime::now_utc()),
+                    logical_bytes: Some(captured.logical_bytes),
                     tree,
                     locator,
                     source_inventory,
@@ -456,6 +458,9 @@ pub(super) async fn snapshot_summaries(
         summaries.push(SnapshotSummary {
             id,
             comment: manifest.message,
+            author: manifest.author,
+            created_at: manifest.created_at,
+            logical_bytes: manifest.logical_bytes,
         });
     }
     Ok(summaries)

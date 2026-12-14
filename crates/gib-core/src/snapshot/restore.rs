@@ -12,12 +12,17 @@ use super::{
 };
 use crate::{Repository, RepositoryId, Storage};
 
-/// Identifies a committed snapshot and its optional user comment.
+/// Identifies a committed snapshot and its available manifest metadata.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SnapshotSummary {
     pub id: SnapshotId,
     pub comment: Option<String>,
+    pub author: Option<String>,
+    /// The time recorded by the client when it assembled the manifest.
+    pub created_at: Option<time::OffsetDateTime>,
+    /// Total bytes of regular files counted per path, including reused files.
+    pub logical_bytes: Option<u64>,
 }
 
 /// A committed snapshot pinned for browsing and restore.
@@ -272,7 +277,7 @@ impl Repository {
         publication::snapshot_ids(&self.storage, self.id()).await
     }
 
-    /// Lists committed snapshot IDs and comments in newest-first commit order.
+    /// Lists retained snapshots and their manifest metadata in newest-first commit order.
     pub async fn snapshot_summaries(&self) -> Result<Vec<SnapshotSummary>, SnapshotError> {
         check_storage(&self.storage)?;
         publication::snapshot_summaries(&self.storage, self.id()).await
